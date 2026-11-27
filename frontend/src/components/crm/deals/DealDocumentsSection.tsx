@@ -589,15 +589,31 @@ export const DealDocumentsSection = memo(function DealDocumentsSection({
                               type="button"
                               onClick={() => void handleSyncToElba(doc)}
                               disabled={syncingElbaId === doc.id}
-                              title="Выгрузить счёт в Контур.Эльбу"
-                              className="inline-flex h-7 items-center gap-1 rounded-[6px] border border-[#e5e5e5] bg-white px-2 text-[11px] font-medium text-[#111111] hover:bg-[#f5f5f5] transition-colors cursor-pointer disabled:opacity-50"
+                              title={
+                                doc.elbaSyncError
+                                  ? `Ошибка выгрузки в Контур.Эльбу: ${doc.elbaSyncError}. Нажмите, чтобы повторить`
+                                  : "Выгрузить счёт в Контур.Эльбу"
+                              }
+                              className={cn(
+                                "inline-flex h-7 items-center gap-1 rounded-[6px] border px-2 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-50",
+                                doc.elbaSyncError
+                                  ? "border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100"
+                                  : "border-[#e5e5e5] bg-white text-[#111111] hover:bg-[#f5f5f5]",
+                              )}
                             >
                               {syncingElbaId === doc.id ? (
                                 <Loader2 className="h-3.5 w-3.5 animate-spin text-[#4a38f5]" />
                               ) : (
-                                <CloudUpload className="h-3.5 w-3.5 text-[#4a38f5]" />
+                                <CloudUpload
+                                  className={cn(
+                                    "h-3.5 w-3.5",
+                                    doc.elbaSyncError ? "text-rose-600" : "text-[#4a38f5]",
+                                  )}
+                                />
                               )}
-                              <span className="hidden md:inline">В Эльбу</span>
+                              <span className="hidden md:inline">
+                                {doc.elbaSyncError ? "Повторить Эльбу" : "В Эльбу"}
+                              </span>
                             </button>
                           </Guard>
                         ) : null}

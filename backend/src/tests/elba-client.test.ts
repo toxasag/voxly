@@ -2,6 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   buildCreateBillPayload,
+  buildCreateContractorPayload,
   extractElbaErrorMessage,
   mapVatModeToElbaNds,
 } from "../modules/finance/elba.client.js";
@@ -91,5 +92,25 @@ describe("Kontur.Elba client payload & error parsing", () => {
   it("falls back cleanly when response has no structured error", () => {
     assert.equal(extractElbaErrorMessage(null, 400), "HTTP 400");
     assert.equal(extractElbaErrorMessage({ raw: "Bad Request" }, 400), "Bad Request");
+  });
+
+  it("includes 9-digit KPP for legal entities (10-digit INN) and omits KPP for IP (12-digit INN)", () => {
+    const ooo = buildCreateContractorPayload({
+      name: 'ООО УК "ЭНЕРГОСТРОЙ"',
+      inn: "7715911318",
+      kpp: "772701001",
+      address: "г. Москва",
+    });
+    assert.equal(ooo.inn, "7715911318");
+    assert.equal(ooo.kpp, "772701001");
+    assert.equal(ooo.address, "г. Москва");
+
+    const ip = buildCreateContractorPayload({
+      name: "ИП Иванов И.И.",
+      inn: "505030516451",
+      kpp: "772701001",
+    });
+    assert.equal(ip.inn, "505030516451");
+    assert.equal("kpp" in ip, false);
   });
 });

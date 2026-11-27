@@ -68,6 +68,37 @@ export interface ElbaCreateBillInput {
   warehouseItems: ElbaBillItemInput[];
 }
 
+export interface ElbaCreateContractorInput {
+  name: string;
+  inn?: string;
+  kpp?: string;
+  address?: string;
+}
+
+export function buildCreateContractorPayload(
+  input: ElbaCreateContractorInput,
+): Record<string, unknown> {
+  const safeName = input.name.trim().slice(0, 400);
+  const inn = (input.inn ?? "").replace(/\D+/g, "");
+  const kpp = (input.kpp ?? "").replace(/\D+/g, "");
+
+  const createPayload: Record<string, unknown> = {
+    name: safeName,
+    shortName: safeName,
+  };
+  if (inn.length === 10 || inn.length === 12) {
+    createPayload.inn = inn;
+  }
+  // Для юрлиц (ООО/АО, ИНН 10 цифр) API Контур.Эльбы требует 9-значный КПП
+  if (kpp.length === 9 && inn.length !== 12) {
+    createPayload.kpp = kpp;
+  }
+  if (input.address && input.address.trim()) {
+    createPayload.address = input.address.trim().slice(0, 2000);
+  }
+  return createPayload;
+}
+
 export function buildCreateBillPayload(input: ElbaCreateBillInput): Record<string, unknown> {
   const withNDS = Boolean(input.withNDS);
   const body: Record<string, unknown> = {
@@ -288,7 +319,7 @@ export class ElbaClient {
   async findOrCreateContractor(
     apiKey: string,
     organizationId: string,
-    params: { name: string; inn?: string; address?: string },
+    params: ElbaCreateContractorInput,
   ): Promise<string | undefined> {
     const trimmedName = params.name.trim();
     if (!trimmedName) return undefined;
@@ -344,17 +375,12 @@ export class ElbaClient {
     }
 
     // 2. Create contractor
-    const safeName = trimmedName.slice(0, 400);
-    const createPayload: Record<string, unknown> = {
-      name: safeName,
-      shortName: safeName,
-    };
-    if (inn.length === 10 || inn.length === 12) {
-      createPayload.inn = inn;
-    }
-    if (params.address && params.address.trim()) {
-      createPayload.address = params.address.trim().slice(0, 2000);
-    }
+    const createPayload = buildCreateContractorPayload({
+      name: trimmedName,
+      inn,
+      kpp: params.kpp,
+      address: params.address,
+    });
 
     const created = asRecord(
       await elbaFetch<unknown>(

@@ -1005,13 +1005,55 @@ export class InvoicesService {
     }
 
     try {
+      // Подтягиваем КПП/ИНН/адрес контрагента из карточки компании или ЕГРЮЛ (обязательно для ООО в Контур.Эльбе)
+      let resolvedInn = (inv.companyInn || "").replace(/\D+/g, "");
+      let resolvedKpp = "";
+      let resolvedAddress = (inv.companyAddress || "").trim();
+
+      if (inv.companyId) {
+        const comp = await queryOne<{ inn: string | null; kpp: string | null; legal_address: string | null }>(
+          `SELECT inn, kpp, legal_address FROM companies WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL`,
+          [tenant, inv.companyId],
+        );
+        if (comp) {
+          if (!resolvedInn && comp.inn) resolvedInn = comp.inn.replace(/\D+/g, "");
+          if (comp.kpp) resolvedKpp = comp.kpp.replace(/\D+/g, "");
+          if (!resolvedAddress && comp.legal_address) resolvedAddress = comp.legal_address.trim();
+        }
+      } else if (resolvedInn.length === 10 || resolvedInn.length === 12) {
+        const comp = await queryOne<{ kpp: string | null; legal_address: string | null }>(
+          `SELECT kpp, legal_address FROM companies WHERE tenant_id = $1 AND inn = $2 AND deleted_at IS NULL LIMIT 1`,
+          [tenant, resolvedInn],
+        );
+        if (comp) {
+          if (comp.kpp) resolvedKpp = comp.kpp.replace(/\D+/g, "");
+          if (!resolvedAddress && comp.legal_address) resolvedAddress = comp.legal_address.trim();
+        }
+      }
+
+      if (!resolvedKpp && resolvedInn.length === 10) {
+        try {
+          const { innLookupService } = await import("../integrations/inn-lookup.service.js");
+          const lookedUp = await innLookupService.lookup(resolvedInn);
+          if (lookedUp?.kpp) {
+            resolvedKpp = lookedUp.kpp.replace(/\D+/g, "");
+          }
+          if (!resolvedAddress && lookedUp?.legalAddress) {
+            resolvedAddress = lookedUp.legalAddress.trim();
+          }
+        } catch {
+          // Фоллбэк ЕГРЮЛ не должен блокировать синхронизацию
+        }
+      }
+
       const contractorId = await elbaClient.findOrCreateContractor(
         creds.apiKey,
         creds.organizationId,
         {
           name: inv.companyName || inv.contactName,
-          inn: inv.companyInn,
-          address: inv.companyAddress,
+          inn: resolvedInn || inv.companyInn,
+          kpp: resolvedKpp || undefined,
+          address: resolvedAddress || inv.companyAddress,
         },
       );
 
