@@ -12,6 +12,7 @@
 | Section | Path | Description |
 |---|---|---|
 | **Architecture** | [`docs/01_ARCHITECTURE/`](./01_ARCHITECTURE/) | System overview, database schema, RBAC security model, module system design |
+| **Architecture Map** | [`docs/ARCHITECTURE_MAP.md`](./ARCHITECTURE_MAP.md) | Code-verified map: modules, 12 BullMQ queues, integrations, blast radius, deploy |
 | **PRD & Modules** | [`docs/02_PRD_AND_MODULES/`](./02_PRD_AND_MODULES/) | Product requirements per module: Core CRM, Auth OTP Hub, Service Center, Finance, AI Bots, SaaS Admin |
 | **API Contracts** | [`docs/03_API_CONTRACTS/`](./03_API_CONTRACTS/) | REST API endpoint specifications: request/response schemas, auth, error codes |
 | **Project State** | [`docs/04_PROJECT_STATE/`](./04_PROJECT_STATE/) | Roadmap, atomic task checklist, milestone tracking |
