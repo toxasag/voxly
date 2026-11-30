@@ -13,7 +13,6 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { Guard } from "@/components/shared/Guard";
-import { LeadNotificationChannels } from "@/components/settings/LeadNotificationChannels";
 import { pluralDays, useTenantInfo } from "@/lib/api/use-team";
 import type { Permission } from "@/types";
 
@@ -147,12 +146,6 @@ export default function SettingsIndexPage() {
           ),
         )}
       </div>
-
-      <Guard requiredPermission="tenant:admin">
-        <div className="pt-6 border-t border-[#e5e5e5]">
-          <LeadNotificationChannels />
-        </div>
-      </Guard>
     </div>
   );
 }
