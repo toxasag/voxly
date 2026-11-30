@@ -31,10 +31,17 @@ CREATE TABLE IF NOT EXISTS tenants (
   custom_plan_name TEXT DEFAULT NULL,
   business_niche TEXT DEFAULT NULL,
   custom_notes TEXT DEFAULT NULL,
+  is_partner BOOLEAN NOT NULL DEFAULT false,
+  tenant_type VARCHAR(20) NOT NULL DEFAULT 'client',
+  parent_tenant_id UUID REFERENCES tenants(id) ON DELETE SET NULL,
+  owner_partner_id UUID REFERENCES tenants(id) ON DELETE SET NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   CONSTRAINT tenants_slug_format CHECK (
     slug ~ '^[a-z0-9]([a-z0-9-]{1,61}[a-z0-9])?$'
+  ),
+  CONSTRAINT tenants_tenant_type_check CHECK (
+    tenant_type::text = ANY (ARRAY['partner'::character varying, 'client'::character varying, 'superadmin'::character varying, 'subpartner'::character varying]::text[])
   )
 );
 
@@ -88,12 +95,15 @@ CREATE TABLE IF NOT EXISTS users (
   -- проекте нет (ни multipart, ни S3, ни раздачи статики), поэтому клиент жмёт
   -- изображение в canvas до 256×256 — это ~15–25 КБ.
   avatar_url TEXT,
+  notifications_enabled BOOLEAN NOT NULL DEFAULT true,
   -- Приглашение сотрудника. Токен — только SHA-256, как у refresh_tokens.
   -- Статус («Активен» / «Приглашён») выводится из invited_at/activated_at, а не
   -- хранится отдельной колонкой: два источника истины разошлись бы при входе.
   invite_token_hash TEXT,
   invited_at TIMESTAMPTZ,
   invite_expires_at TIMESTAMPTZ,
+  last_seen_at TIMESTAMPTZ,
+  is_online BOOLEAN NOT NULL DEFAULT false,
   activated_at TIMESTAMPTZ,
   invited_by UUID REFERENCES users(id) ON DELETE SET NULL,
   -- Мягкое удаление: хард-делит невозможен, на users(id) ссылаются deals,
@@ -294,11 +304,18 @@ CREATE TABLE IF NOT EXISTS contacts (
   job_title TEXT NOT NULL DEFAULT '',
   company_name TEXT NOT NULL DEFAULT '',
   company_id UUID,
+  company_inn TEXT,
+  birth_date DATE,
   channel TEXT NOT NULL DEFAULT 'phone',
   -- Twenty: person.linkedinLink, группа social на record page.
   linkedin_link TEXT NOT NULL DEFAULT '',
+  city TEXT NOT NULL DEFAULT '',
+  address TEXT NOT NULL DEFAULT '',
   custom_fields JSONB NOT NULL DEFAULT '{}'::jsonb,
   notes TEXT NOT NULL DEFAULT '',
+  last_seen_at TIMESTAMPTZ,
+  is_online BOOLEAN NOT NULL DEFAULT false,
+  contact_type VARCHAR(32) NOT NULL DEFAULT 'customer',
   -- Twenty: person.createdBy (ActorMetadata), группа system. NULL = система/импорт.
   created_by UUID REFERENCES users(id) ON DELETE SET NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -323,7 +340,8 @@ CREATE TABLE IF NOT EXISTS contacts (
       socials,
       '$[*] ? (@.type() != "object" || !(exists(@.kind ? (@.type() == "string"))) || !(exists(@.value ? (@.type() == "string"))))'
     )
-  )
+  ),
+  CONSTRAINT contacts_contact_type_check CHECK (contact_type IN ('customer', 'vendor'))
 );
 
 CREATE TABLE IF NOT EXISTS companies (
@@ -334,6 +352,7 @@ CREATE TABLE IF NOT EXISTS companies (
   phone TEXT NOT NULL DEFAULT '',
   email TEXT NOT NULL DEFAULT '',
   inn TEXT NOT NULL DEFAULT '',
+  kpp TEXT NOT NULL DEFAULT '',
   ogrn TEXT NOT NULL DEFAULT '',
   bik TEXT NOT NULL DEFAULT '',
   account_number TEXT NOT NULL DEFAULT '',
@@ -399,6 +418,8 @@ CREATE TABLE IF NOT EXISTS deals (
   position DOUBLE PRECISION NOT NULL DEFAULT 0,
   closed_at TIMESTAMPTZ,
   ai_paused_until TIMESTAMPTZ,
+  chat_thread_id TEXT,
+  status TEXT NOT NULL DEFAULT 'active',
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -423,9 +444,11 @@ CREATE TABLE IF NOT EXISTS deal_messages (
   -- `failed` — отказ, причина в `delivery_error`.
   delivery_status TEXT NOT NULL DEFAULT 'neutral',
   delivery_error TEXT,
+  delivered_at TIMESTAMPTZ,
+  read_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   CONSTRAINT deal_messages_delivery_status_valid
-    CHECK (delivery_status IN ('neutral', 'pending', 'sent', 'failed', 'received'))
+    CHECK (delivery_status IN ('neutral', 'pending', 'sent', 'delivered', 'read', 'failed', 'received'))
 );
 
 CREATE TABLE IF NOT EXISTS crm_tasks (
@@ -457,6 +480,7 @@ CREATE TABLE IF NOT EXISTS notes (
   contact_id UUID REFERENCES contacts(id) ON DELETE CASCADE,
   company_id UUID REFERENCES companies(id) ON DELETE CASCADE,
   deal_id UUID REFERENCES deals(id) ON DELETE CASCADE,
+  repair_order_id UUID REFERENCES repair_orders(id) ON DELETE SET NULL,
   created_by UUID REFERENCES users(id) ON DELETE SET NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -583,6 +607,7 @@ CREATE TABLE IF NOT EXISTS repair_orders (
   defect_description TEXT NOT NULL,
   defect_photos TEXT[] NOT NULL DEFAULT '{}',
   status TEXT NOT NULL DEFAULT 'intake',
+  payment_status TEXT NOT NULL DEFAULT 'unpaid',
   priority TEXT NOT NULL DEFAULT 'normal',
   master_id UUID NOT NULL,
   master_name TEXT NOT NULL,
@@ -604,6 +629,8 @@ CREATE TABLE IF NOT EXISTS repair_works (
   description TEXT NOT NULL,
   master_id UUID NOT NULL,
   master_name TEXT NOT NULL,
+  quantity NUMERIC(10, 2) NOT NULL DEFAULT 1,
+  unit_price NUMERIC(12, 2) NOT NULL DEFAULT 0,
   cost NUMERIC NOT NULL DEFAULT 0,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -612,6 +639,8 @@ CREATE TABLE IF NOT EXISTS repair_parts (
   id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
   tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
   repair_order_id UUID NOT NULL REFERENCES repair_orders(id) ON DELETE CASCADE,
+  warehouse_item_id UUID,
+  status TEXT NOT NULL DEFAULT 'used',
   name TEXT NOT NULL,
   article TEXT NOT NULL DEFAULT '',
   quantity INT NOT NULL DEFAULT 1,
@@ -719,7 +748,10 @@ $$;
 CREATE TABLE IF NOT EXISTS cash_accounts (
   id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
   tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  organization_id UUID,
   name TEXT NOT NULL,
+  account_type TEXT NOT NULL DEFAULT 'cash',
+  account_number TEXT NOT NULL DEFAULT '',
   currency TEXT NOT NULL DEFAULT 'RUB',
   balance NUMERIC NOT NULL DEFAULT 0,
   is_default BOOLEAN NOT NULL DEFAULT false,
@@ -744,6 +776,11 @@ CREATE TABLE IF NOT EXISTS transactions (
   tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
   cash_account_id UUID NOT NULL REFERENCES cash_accounts(id),
   category_id UUID REFERENCES finance_categories(id),
+  created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+  repair_order_id UUID REFERENCES repair_orders(id) ON DELETE SET NULL,
+  supplier_order_id UUID REFERENCES supplier_orders(id) ON DELETE SET NULL,
+  supplier_order_receipt_id UUID,
+  is_capitalized_cost BOOLEAN NOT NULL DEFAULT false,
   amount NUMERIC NOT NULL,
   currency TEXT NOT NULL DEFAULT 'RUB',
   direction TEXT NOT NULL,
@@ -843,7 +880,7 @@ CREATE TABLE IF NOT EXISTS ai_agents (
     CHECK (accent IN ('amber', 'sky', 'emerald', 'orange', 'rose')),
   model TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'paused' CHECK (status IN ('active', 'paused')),
-  mode TEXT NOT NULL DEFAULT 'suggester'
+  mode TEXT NOT NULL DEFAULT 'autoreply'
     CHECK (mode IN ('suggester', 'autoreply', 'disabled')),
   temperature NUMERIC(3, 2) NOT NULL DEFAULT 0.7
     CHECK (temperature >= 0 AND temperature <= 1),
@@ -851,6 +888,18 @@ CREATE TABLE IF NOT EXISTS ai_agents (
   -- Промпт в БД, а не в коде (.cursorrules §13).
   system_prompt TEXT NOT NULL,
   context_entities TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+  company_name_override TEXT DEFAULT NULL,
+  consultant_source TEXT NOT NULL DEFAULT 'manual',
+  consultant_name TEXT DEFAULT NULL,
+  consultant_role TEXT DEFAULT NULL,
+  fallback_models TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+  target_page_url TEXT DEFAULT NULL,
+  generated_system_prompt TEXT DEFAULT NULL,
+  knowledge_base_md TEXT NOT NULL DEFAULT '',
+  company_profile_summary TEXT DEFAULT NULL,
+  company_profile_approved BOOLEAN NOT NULL DEFAULT FALSE,
+  company_profile_approved_at TIMESTAMPTZ DEFAULT NULL,
+  feedback_learning_enabled BOOLEAN NOT NULL DEFAULT true,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   deleted_at TIMESTAMPTZ
@@ -963,6 +1012,9 @@ CREATE TABLE IF NOT EXISTS tenant_audit_log (
 );
 
 CREATE INDEX IF NOT EXISTS idx_tenant_audit_log_tenant_id ON tenant_audit_log(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_tenant_audit_log_tenant_created ON tenant_audit_log(tenant_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_tenant_audit_log_created_at ON tenant_audit_log(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_tenant_audit_log_action ON tenant_audit_log(tenant_id, action);
 
 -- Журнал отключений модулей (миграция 0010). Без этой таблицы POST toggle
 -- на чистой установке падает: restore() читает её до любой вставки вкладок.
@@ -992,6 +1044,10 @@ VALUES
    'Контакты, компании, сделки с Kanban-воронкой и хронологией общения.',
    600, 'per_seat', 600, 200, 10, 'пользователь', false, 'crm', 'Users', 14,
    ARRAY['Контакты и компании', 'Воронка сделок', 'Задачи', 'Хронология и чат'], 10),
+  ('products_services', 'Услуги/Товары',
+   'Единый каталог товаров и справочник услуг, остатки и номенклатура, прикрепление позиций к сделкам с авторасчётом бюджета.',
+   0, 'flat', 0, 0, 0, '', false, 'crm', 'PackagePlus', 0,
+   ARRAY['Справочник услуг с описанием', 'Складской учёт товаров', 'Позиции в сделках', 'Авторасчёт бюджета сделки'], 15),
   ('service_center', 'Сервисный центр',
    'Наряд-заказы, диагностика, учёт работ и запчастей.',
    500, 'flat', 500, 0, 0, '', false, 'service', 'Wrench', 14,
@@ -1111,6 +1167,14 @@ CREATE TABLE IF NOT EXISTS channel_accounts (
   -- 0013, секретов не содержали, поэтому признак, а не безусловное шифрование.
   credentials_encrypted BOOLEAN NOT NULL DEFAULT false,
   last_sync_at TIMESTAMPTZ,
+  history_sync_status TEXT NOT NULL DEFAULT 'idle'
+    CHECK (history_sync_status IN ('idle', 'queued', 'syncing', 'completed', 'error')),
+  history_sync_total INT NOT NULL DEFAULT 0,
+  history_sync_processed INT NOT NULL DEFAULT 0,
+  history_sync_messages INT NOT NULL DEFAULT 0,
+  history_sync_error TEXT,
+  history_sync_started_at TIMESTAMPTZ,
+  history_sync_finished_at TIMESTAMPTZ,
   connected_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -1332,12 +1396,14 @@ CREATE INDEX IF NOT EXISTS idx_deals_tenant_id ON deals(tenant_id);
 CREATE INDEX IF NOT EXISTS idx_deal_messages_tenant_id ON deal_messages(tenant_id);
 CREATE INDEX IF NOT EXISTS idx_deal_messages_channel_account_id ON deal_messages(channel_account_id);
 CREATE INDEX IF NOT EXISTS idx_deal_messages_metadata_gin ON deal_messages USING gin (metadata);
+CREATE INDEX IF NOT EXISTS idx_deal_messages_external_id ON deal_messages (tenant_id, deal_id, (metadata->>'external_message_id')) WHERE (metadata->>'external_message_id') IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_contacts_telegram_chat_id ON contacts(tenant_id, telegram_chat_id) WHERE telegram_chat_id IS NOT NULL;
 -- Поиск контакта по любому из его номеров и мессенджеров идёт по JSONB: без GIN
 -- crm-pipeline читал бы таблицу целиком на каждое входящее сообщение.
 CREATE INDEX IF NOT EXISTS idx_contacts_additional_phones ON contacts USING gin (additional_phones jsonb_path_ops);
 CREATE INDEX IF NOT EXISTS idx_contacts_socials ON contacts USING gin (socials jsonb_path_ops);
 CREATE INDEX IF NOT EXISTS idx_contacts_company ON contacts(tenant_id, company_id) WHERE deleted_at IS NULL AND company_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_contacts_tenant_city ON contacts(tenant_id, city) WHERE city <> '';
 CREATE INDEX IF NOT EXISTS idx_deals_owner_id ON deals(owner_id) WHERE owner_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_deals_stage_position ON deals(tenant_id, stage_id, position);
 CREATE INDEX IF NOT EXISTS idx_companies_domain_name ON companies(tenant_id, domain_name) WHERE domain_name <> '';
@@ -1460,6 +1526,44 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql STABLE;
 
+-- Рекурсивная проверка вхождения тенанта в иерархию партнера (N уровней вложенности)
+CREATE OR REPLACE FUNCTION is_tenant_descendant(ancestor_id UUID, target_id UUID)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+STABLE
+AS $$
+DECLARE
+  found_descendant BOOLEAN := false;
+BEGIN
+  IF ancestor_id IS NULL OR target_id IS NULL THEN
+    RETURN false;
+  END IF;
+
+  IF ancestor_id = target_id THEN
+    RETURN true;
+  END IF;
+
+  WITH RECURSIVE hierarchy AS (
+    SELECT id, parent_tenant_id, owner_partner_id, 1 AS depth
+    FROM tenants
+    WHERE (parent_tenant_id = ancestor_id OR owner_partner_id = ancestor_id)
+      AND id <> ancestor_id
+
+    UNION ALL
+
+    SELECT t.id, t.parent_tenant_id, t.owner_partner_id, h.depth + 1
+    FROM tenants t
+    INNER JOIN hierarchy h ON (t.parent_tenant_id = h.id OR t.owner_partner_id = h.id)
+    WHERE h.depth < 20 AND t.id <> h.id
+  )
+  SELECT EXISTS (
+    SELECT 1 FROM hierarchy WHERE id = target_id
+  ) INTO found_descendant;
+
+  RETURN found_descendant;
+END;
+$$;
+
 DO $$
 DECLARE
   target_table TEXT;
@@ -1524,3 +1628,539 @@ CREATE POLICY tenant_isolation ON invoice_items
         AND i.tenant_id = current_tenant_id()
     )
   );
+
+-- Каналы уведомлений и передачи заявок (Email, Telegram, WhatsApp, Битрикс24)
+CREATE TABLE IF NOT EXISTS tenant_notification_channels (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    channel_type VARCHAR(20) NOT NULL CHECK (channel_type IN ('email', 'telegram', 'whatsapp', 'bitrix24')),
+    destination TEXT NOT NULL,
+    extra_meta JSONB NOT NULL DEFAULT '{}'::jsonb,
+    is_active BOOLEAN NOT NULL DEFAULT true,
+    is_verified BOOLEAN NOT NULL DEFAULT true,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_tenant_notification_channels_direct
+    ON tenant_notification_channels (tenant_id, channel_type, destination)
+    WHERE channel_type IN ('email', 'telegram', 'whatsapp');
+
+CREATE INDEX IF NOT EXISTS idx_tenant_notification_channels_active
+    ON tenant_notification_channels (tenant_id, is_active)
+    WHERE is_active = TRUE;
+
+ALTER TABLE tenant_notification_channels ENABLE ROW LEVEL SECURITY;
+ALTER TABLE tenant_notification_channels FORCE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS tenant_isolation ON tenant_notification_channels;
+CREATE POLICY tenant_isolation ON tenant_notification_channels
+    FOR ALL
+    USING (tenant_id = current_tenant_id() OR platform_scope())
+    WITH CHECK (tenant_id = current_tenant_id());
+
+-- Интеграция с Битрикс24 (входящий вебхук crm.lead.add)
+CREATE TABLE IF NOT EXISTS tenant_bitrix24_configs (
+  tenant_id UUID PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
+  webhook_url TEXT NOT NULL DEFAULT '',
+  is_enabled BOOLEAN NOT NULL DEFAULT false,
+  allowed_sources TEXT[] NOT NULL DEFAULT '{}'::TEXT[],
+  selected_widget_ids TEXT[] NOT NULL DEFAULT '{}'::TEXT[],
+  custom_source_id TEXT NOT NULL DEFAULT 'UC_VWN1ZK',
+  send_utm_marks BOOLEAN NOT NULL DEFAULT true,
+  send_geo_data BOOLEAN NOT NULL DEFAULT true,
+  last_lead_id TEXT,
+  last_sync_at TIMESTAMPTZ,
+  last_error TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+ALTER TABLE tenant_bitrix24_configs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE tenant_bitrix24_configs FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_bitrix24_configs_isolation ON tenant_bitrix24_configs;
+CREATE POLICY tenant_bitrix24_configs_isolation ON tenant_bitrix24_configs
+  FOR ALL
+  USING (tenant_id = current_tenant_id() OR platform_scope())
+  WITH CHECK (tenant_id = current_tenant_id());
+
+-- Журнал синхронизации с Битрикс24 (наблюдаемость исходящих лидов)
+CREATE TABLE IF NOT EXISTS bitrix24_sync_logs (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  deal_id UUID REFERENCES deals(id) ON DELETE SET NULL,
+  entity_type VARCHAR(32) NOT NULL DEFAULT 'deal',
+  direction VARCHAR(16) NOT NULL DEFAULT 'outbound',
+  status VARCHAR(32) NOT NULL,
+  bitrix_lead_id VARCHAR(64),
+  webhook_url TEXT,
+  request_payload JSONB,
+  response_status INTEGER,
+  response_body JSONB,
+  error_message TEXT,
+  lead_source VARCHAR(64),
+  widget_id UUID REFERENCES channel_accounts(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_bitrix24_sync_logs_tenant_created ON bitrix24_sync_logs (tenant_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_bitrix24_sync_logs_deal ON bitrix24_sync_logs (deal_id);
+
+ALTER TABLE bitrix24_sync_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE bitrix24_sync_logs FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS bitrix24_sync_logs_isolation ON bitrix24_sync_logs;
+CREATE POLICY bitrix24_sync_logs_isolation ON bitrix24_sync_logs
+  FOR ALL
+  USING (tenant_id = current_tenant_id() OR platform_scope())
+  WITH CHECK (tenant_id = current_tenant_id());
+
+-- Складской учет: Номенклатура
+CREATE TABLE IF NOT EXISTS warehouse_items (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  sku TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL,
+  brand TEXT NOT NULL DEFAULT '',
+  category TEXT NOT NULL DEFAULT '',
+  unit TEXT NOT NULL DEFAULT 'шт',
+  min_stock NUMERIC(10, 2) NOT NULL DEFAULT 0,
+  retail_price NUMERIC(12, 2) NOT NULL DEFAULT 0,
+  cost_price NUMERIC(12, 2) NOT NULL DEFAULT 0,
+  reserved BOOLEAN NOT NULL DEFAULT false,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  deleted_at TIMESTAMPTZ
+);
+
+-- Складской учет: Партии поступления (FIFO)
+CREATE TABLE IF NOT EXISTS warehouse_batches (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  item_id UUID NOT NULL REFERENCES warehouse_items(id) ON DELETE CASCADE,
+  supplier_order_id UUID NULL REFERENCES supplier_orders(id) ON DELETE SET NULL,
+  receipt_id UUID NULL,
+  batch_number TEXT NOT NULL DEFAULT '',
+  supplier_name TEXT NOT NULL DEFAULT '',
+  purchase_price NUMERIC(12, 2) NOT NULL DEFAULT 0,
+  base_purchase_price NUMERIC(12, 2) NOT NULL DEFAULT 0,
+  landed_cost_per_unit NUMERIC(12, 4) NOT NULL DEFAULT 0,
+  landed_cost_total NUMERIC(12, 2) NOT NULL DEFAULT 0,
+  initial_quantity NUMERIC(10, 2) NOT NULL DEFAULT 0,
+  remaining_quantity NUMERIC(10, 2) NOT NULL DEFAULT 0,
+  received_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Складской учет: Резервы
+CREATE TABLE IF NOT EXISTS warehouse_reservations (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  repair_order_id UUID NOT NULL REFERENCES repair_orders(id) ON DELETE CASCADE,
+  item_id UUID NOT NULL REFERENCES warehouse_items(id) ON DELETE CASCADE,
+  batch_id UUID REFERENCES warehouse_batches(id) ON DELETE SET NULL,
+  quantity NUMERIC(10, 2) NOT NULL DEFAULT 1,
+  status TEXT NOT NULL DEFAULT 'reserved',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Складской учет: Журнал движений
+CREATE TABLE IF NOT EXISTS warehouse_movements (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  item_id UUID NOT NULL REFERENCES warehouse_items(id) ON DELETE CASCADE,
+  batch_id UUID REFERENCES warehouse_batches(id) ON DELETE SET NULL,
+  repair_order_id UUID REFERENCES repair_orders(id) ON DELETE SET NULL,
+  type TEXT NOT NULL,
+  quantity NUMERIC(10, 2) NOT NULL,
+  cost_price NUMERIC(12, 2) NOT NULL DEFAULT 0,
+  description TEXT NOT NULL DEFAULT '',
+  created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Складской учет: Настройки
+CREATE TABLE IF NOT EXISTS warehouse_settings (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  allow_negative_stock BOOLEAN NOT NULL DEFAULT false,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT uq_warehouse_settings_tenant UNIQUE (tenant_id)
+);
+
+-- Складской учет: Заявки на закупку
+CREATE TABLE IF NOT EXISTS purchase_requests (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  repair_order_id UUID REFERENCES repair_orders(id) ON DELETE SET NULL,
+  supplier_order_id UUID,
+  item_id UUID REFERENCES warehouse_items(id) ON DELETE SET NULL,
+  item_name TEXT NOT NULL,
+  sku TEXT NOT NULL DEFAULT '',
+  quantity NUMERIC(10, 2) NOT NULL DEFAULT 1,
+  unit TEXT NOT NULL DEFAULT 'шт',
+  estimated_price NUMERIC(12, 2) NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'pending',
+  comment TEXT NOT NULL DEFAULT '',
+  created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Складской учет: Заказы поставщикам
+CREATE TABLE IF NOT EXISTS supplier_orders (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  order_number TEXT NOT NULL,
+  supplier_name TEXT NOT NULL,
+  supplier_company_id UUID REFERENCES companies(id) ON DELETE SET NULL,
+  status VARCHAR(32) NOT NULL DEFAULT 'draft',
+  total_amount NUMERIC(12, 2) NOT NULL DEFAULT 0,
+  cash_account_id UUID REFERENCES cash_accounts(id) ON DELETE SET NULL,
+  finance_transaction_id UUID REFERENCES transactions(id) ON DELETE SET NULL,
+  notes TEXT NOT NULL DEFAULT '',
+  paid_at TIMESTAMPTZ,
+  received_at TIMESTAMPTZ,
+  created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS supplier_order_items (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  supplier_order_id UUID NOT NULL REFERENCES supplier_orders(id) ON DELETE CASCADE,
+  purchase_request_id UUID REFERENCES purchase_requests(id) ON DELETE SET NULL,
+  item_id UUID REFERENCES warehouse_items(id) ON DELETE SET NULL,
+  item_name TEXT NOT NULL,
+  sku TEXT NOT NULL DEFAULT '',
+  requested_quantity NUMERIC(10, 2) NOT NULL DEFAULT 0,
+  extra_quantity NUMERIC(10, 2) NOT NULL DEFAULT 0,
+  repair_order_id UUID REFERENCES repair_orders(id) ON DELETE SET NULL,
+  purchase_request_ids UUID[] DEFAULT '{}',
+  quantity NUMERIC(10, 2) NOT NULL DEFAULT 1,
+  received_quantity NUMERIC(10, 2) NOT NULL DEFAULT 0,
+  unit TEXT NOT NULL DEFAULT 'шт',
+  price NUMERIC(12, 2) NOT NULL DEFAULT 0,
+  total_price NUMERIC(12, 2) NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS supplier_order_receipts (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  supplier_order_id UUID NOT NULL REFERENCES supplier_orders(id) ON DELETE CASCADE,
+  receipt_number TEXT NOT NULL,
+  allocation_method VARCHAR(24) NOT NULL DEFAULT 'by_value',
+  extra_costs_total NUMERIC(12, 2) NOT NULL DEFAULT 0,
+  notes TEXT NOT NULL DEFAULT '',
+  created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS supplier_order_receipt_items (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  receipt_id UUID NOT NULL REFERENCES supplier_order_receipts(id) ON DELETE CASCADE,
+  supplier_order_item_id UUID NOT NULL REFERENCES supplier_order_items(id) ON DELETE CASCADE,
+  batch_id UUID REFERENCES warehouse_batches(id) ON DELETE SET NULL,
+  item_id UUID REFERENCES warehouse_items(id) ON DELETE SET NULL,
+  item_name TEXT NOT NULL,
+  quantity NUMERIC(10, 2) NOT NULL,
+  base_unit_price NUMERIC(12, 2) NOT NULL DEFAULT 0,
+  allocated_extra_cost NUMERIC(12, 2) NOT NULL DEFAULT 0,
+  unit_landed_cost NUMERIC(12, 4) NOT NULL DEFAULT 0,
+  effective_unit_price NUMERIC(12, 2) NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS supplier_order_receipt_costs (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  receipt_id UUID NOT NULL REFERENCES supplier_order_receipts(id) ON DELETE CASCADE,
+  description TEXT NOT NULL DEFAULT '',
+  amount NUMERIC(12, 2) NOT NULL,
+  category_id UUID REFERENCES finance_categories(id) ON DELETE SET NULL,
+  category_name TEXT NOT NULL DEFAULT '',
+  cash_account_id UUID REFERENCES cash_accounts(id) ON DELETE SET NULL,
+  transaction_id UUID REFERENCES transactions(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Конструктор печатных документов
+CREATE TABLE IF NOT EXISTS print_templates (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  slug TEXT NOT NULL,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  document_type VARCHAR(64) NOT NULL DEFAULT 'work_order',
+  page_size TEXT NOT NULL DEFAULT 'A4',
+  orientation TEXT NOT NULL DEFAULT 'portrait',
+  body_template TEXT NOT NULL DEFAULT '',
+  layout_config JSONB NOT NULL DEFAULT '{}'::jsonb,
+  is_default BOOLEAN NOT NULL DEFAULT true,
+  is_custom BOOLEAN NOT NULL DEFAULT false,
+  parent_template_id UUID REFERENCES print_templates(id) ON DELETE SET NULL,
+  is_hidden BOOLEAN NOT NULL DEFAULT false,
+  tool_info TEXT NOT NULL DEFAULT '',
+  client_info TEXT NOT NULL DEFAULT '',
+  comments TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_print_templates_tenant_doctype_default
+  ON print_templates(tenant_id, document_type)
+  WHERE is_default = true;
+
+CREATE INDEX IF NOT EXISTS idx_print_templates_tenant_doctype
+  ON print_templates(tenant_id, document_type);
+
+-- Настройки печати и брендинга документов
+CREATE TABLE IF NOT EXISTS print_template_settings (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  company_name TEXT NOT NULL DEFAULT '',
+  company_address TEXT NOT NULL DEFAULT '',
+  company_phone TEXT NOT NULL DEFAULT '',
+  company_email TEXT NOT NULL DEFAULT '',
+  company_website TEXT NOT NULL DEFAULT '',
+  company_inn TEXT NOT NULL DEFAULT '',
+  company_ogrn TEXT NOT NULL DEFAULT '',
+  working_hours TEXT NOT NULL DEFAULT '',
+  logo_url TEXT NOT NULL DEFAULT '',
+  numbering_format TEXT NOT NULL DEFAULT 'compact',
+  numbering_prefix TEXT NOT NULL DEFAULT '№',
+  intake_terms TEXT NOT NULL DEFAULT '',
+  intake_pdn_consent TEXT NOT NULL DEFAULT '',
+  show_equipment_serial BOOLEAN NOT NULL DEFAULT true,
+  show_appearance BOOLEAN NOT NULL DEFAULT true,
+  show_package_contents BOOLEAN NOT NULL DEFAULT true,
+  show_defect_description BOOLEAN NOT NULL DEFAULT true,
+  show_estimated_cost BOOLEAN NOT NULL DEFAULT true,
+  show_client_tear_off_ticket BOOLEAN NOT NULL DEFAULT true,
+  show_intake_signatures BOOLEAN NOT NULL DEFAULT true,
+  warranty_terms TEXT NOT NULL DEFAULT '',
+  return_policy TEXT NOT NULL DEFAULT '',
+  show_works_table BOOLEAN NOT NULL DEFAULT true,
+  show_parts_table BOOLEAN NOT NULL DEFAULT true,
+  show_completion_signatures BOOLEAN NOT NULL DEFAULT true,
+  show_completion_stamp BOOLEAN NOT NULL DEFAULT true,
+  bank_name TEXT NOT NULL DEFAULT '',
+  bik TEXT NOT NULL DEFAULT '',
+  corr_account TEXT NOT NULL DEFAULT '',
+  settlement_account TEXT NOT NULL DEFAULT '',
+  company_kpp TEXT NOT NULL DEFAULT '',
+  director_name TEXT NOT NULL DEFAULT '',
+  accountant_name TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT uq_print_template_settings_tenant UNIQUE (tenant_id)
+);
+
+-- Индивидуальные квоты и лимиты функций тенанта
+CREATE TABLE IF NOT EXISTS tenant_feature_quotas (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  feature_key VARCHAR(64) NOT NULL,
+  is_unlimited BOOLEAN NOT NULL DEFAULT false,
+  max_limit INT NOT NULL DEFAULT 1,
+  metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT uq_tenant_feature_quotas UNIQUE (tenant_id, feature_key)
+);
+CREATE INDEX IF NOT EXISTS idx_tenant_feature_quotas_tenant ON tenant_feature_quotas(tenant_id);
+
+-- Связь счетов на оплату со множеством наряд-заказов (актов ремонта) сделки
+CREATE TABLE IF NOT EXISTS invoice_repair_orders (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  invoice_id UUID NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+  repair_order_id UUID NOT NULL REFERENCES repair_orders(id) ON DELETE CASCADE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT uq_invoice_repair_orders UNIQUE (tenant_id, invoice_id, repair_order_id)
+);
+CREATE INDEX IF NOT EXISTS idx_invoice_repair_orders_repair ON invoice_repair_orders (tenant_id, repair_order_id);
+CREATE INDEX IF NOT EXISTS idx_invoice_repair_orders_invoice ON invoice_repair_orders (tenant_id, invoice_id);
+
+-- Справочник услуг
+CREATE TABLE IF NOT EXISTS repair_services_catalog (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  default_price NUMERIC NOT NULL DEFAULT 0,
+  unit TEXT NOT NULL DEFAULT 'усл',
+  duration_minutes INT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (tenant_id, name)
+);
+CREATE INDEX IF NOT EXISTS idx_repair_services_catalog_tenant ON repair_services_catalog (tenant_id, name);
+
+-- Позиции в сделках (товары и услуги)
+CREATE TABLE IF NOT EXISTS deal_items (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  deal_id UUID NOT NULL REFERENCES deals(id) ON DELETE CASCADE,
+  item_type TEXT NOT NULL CHECK (item_type IN ('product', 'service')),
+  item_id UUID NULL,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  sku TEXT NOT NULL DEFAULT '',
+  price NUMERIC NOT NULL DEFAULT 0,
+  quantity NUMERIC NOT NULL DEFAULT 1,
+  unit TEXT NOT NULL DEFAULT 'шт',
+  discount_percent NUMERIC NOT NULL DEFAULT 0,
+  discount_amount NUMERIC NOT NULL DEFAULT 0,
+  total_amount NUMERIC NOT NULL DEFAULT 0,
+  cost_price NUMERIC(12, 2) NOT NULL DEFAULT 0,
+  cost_source TEXT NOT NULL DEFAULT 'manual',
+  consumed_at TIMESTAMPTZ NULL,
+  sort_order INT NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_deal_items_tenant_deal ON deal_items (tenant_id, deal_id, sort_order);
+CREATE INDEX IF NOT EXISTS idx_deal_items_item_id ON deal_items (tenant_id, item_id) WHERE item_id IS NOT NULL;
+
+-- Привязка списания запчастей наряда к конкретным складским партиям (FIFO)
+CREATE TABLE IF NOT EXISTS repair_part_batch_allocations (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  repair_order_id UUID NOT NULL REFERENCES repair_orders(id) ON DELETE CASCADE,
+  repair_part_id UUID NOT NULL REFERENCES repair_parts(id) ON DELETE CASCADE,
+  warehouse_item_id UUID NULL REFERENCES warehouse_items(id) ON DELETE SET NULL,
+  batch_id UUID NULL REFERENCES warehouse_batches(id) ON DELETE SET NULL,
+  quantity NUMERIC(10, 2) NOT NULL,
+  unit_cost NUMERIC(12, 2) NOT NULL DEFAULT 0,
+  total_cost NUMERIC(12, 2) NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_rpba_tenant_part ON repair_part_batch_allocations (tenant_id, repair_part_id);
+CREATE INDEX IF NOT EXISTS idx_rpba_tenant_order ON repair_part_batch_allocations (tenant_id, repair_order_id);
+CREATE INDEX IF NOT EXISTS idx_rpba_tenant_created ON repair_part_batch_allocations (tenant_id, created_at DESC);
+ALTER TABLE repair_part_batch_allocations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE repair_part_batch_allocations FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON repair_part_batch_allocations;
+CREATE POLICY tenant_isolation ON repair_part_batch_allocations
+  USING (tenant_id = current_tenant_id() OR platform_scope())
+  WITH CHECK (tenant_id = current_tenant_id());
+
+-- Привязка списания товаров сделки к конкретным складским партиям (FIFO)
+CREATE TABLE IF NOT EXISTS deal_item_batch_allocations (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  deal_id UUID NOT NULL REFERENCES deals(id) ON DELETE CASCADE,
+  deal_item_id UUID NOT NULL REFERENCES deal_items(id) ON DELETE CASCADE,
+  warehouse_item_id UUID NULL REFERENCES warehouse_items(id) ON DELETE SET NULL,
+  batch_id UUID NULL REFERENCES warehouse_batches(id) ON DELETE SET NULL,
+  quantity NUMERIC(10, 2) NOT NULL,
+  unit_cost NUMERIC(12, 2) NOT NULL DEFAULT 0,
+  total_cost NUMERIC(12, 2) NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_diba_tenant_item ON deal_item_batch_allocations (tenant_id, deal_item_id);
+CREATE INDEX IF NOT EXISTS idx_diba_tenant_deal ON deal_item_batch_allocations (tenant_id, deal_id);
+CREATE INDEX IF NOT EXISTS idx_diba_tenant_batch ON deal_item_batch_allocations (tenant_id, batch_id) WHERE batch_id IS NOT NULL;
+ALTER TABLE deal_item_batch_allocations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE deal_item_batch_allocations FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON deal_item_batch_allocations;
+CREATE POLICY tenant_isolation ON deal_item_batch_allocations
+  USING (tenant_id = current_tenant_id() OR platform_scope())
+  WITH CHECK (tenant_id = current_tenant_id());
+
+-- Таблица bots: автоматическая регистрация и управление конфигурациями ботов
+CREATE TABLE IF NOT EXISTS bots (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  name VARCHAR(120) NOT NULL,
+  username VARCHAR(64) NOT NULL,
+  token TEXT NOT NULL,
+  token_encrypted BOOLEAN NOT NULL DEFAULT false,
+  status VARCHAR(32) NOT NULL DEFAULT 'connected' CHECK (status IN ('pending', 'connected', 'error', 'disabled')),
+  channel_account_id UUID REFERENCES channel_accounts(id) ON DELETE SET NULL,
+  agent_id UUID REFERENCES ai_agents(id) ON DELETE SET NULL,
+  config JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_bots_tenant ON bots (tenant_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bots_username ON bots (LOWER(username));
+CREATE INDEX IF NOT EXISTS idx_bots_channel_account ON bots (channel_account_id);
+ALTER TABLE bots ENABLE ROW LEVEL SECURITY;
+ALTER TABLE bots FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS bots_tenant_isolation ON bots;
+CREATE POLICY bots_tenant_isolation ON bots
+  FOR ALL
+  USING (tenant_id = current_tenant_id() OR platform_scope())
+  WITH CHECK (tenant_id = current_tenant_id());
+
+-- -----------------------------------------------------------------------------
+-- Автоматическое каскадное удаление сообщений чата при soft-delete сделки
+-- -----------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION trg_deals_soft_delete_messages()
+RETURNS TRIGGER AS $$
+BEGIN
+  IF NEW.deleted_at IS NOT NULL AND OLD.deleted_at IS NULL THEN
+    DELETE FROM deal_messages WHERE deal_id = NEW.id;
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_deals_soft_delete_messages ON deals;
+
+CREATE TRIGGER trg_deals_soft_delete_messages
+AFTER UPDATE OF deleted_at ON deals
+FOR EACH ROW
+WHEN (NEW.deleted_at IS NOT NULL)
+EXECUTE FUNCTION trg_deals_soft_delete_messages();
+
+-- -----------------------------------------------------------------------------
+-- Настройки уведомлений пользователя (мастер-выключатель и каналы)
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS user_notification_settings (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  notifications_enabled BOOLEAN NOT NULL DEFAULT true,
+  sound_enabled BOOLEAN NOT NULL DEFAULT true,
+  inapp_enabled BOOLEAN NOT NULL DEFAULT true,
+  push_enabled BOOLEAN NOT NULL DEFAULT true,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT uq_user_notification_settings_tenant_user UNIQUE (tenant_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_user_notification_settings_user
+  ON user_notification_settings (tenant_id, user_id);
+ALTER TABLE user_notification_settings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE user_notification_settings FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS user_notification_settings_tenant_isolation ON user_notification_settings;
+CREATE POLICY user_notification_settings_tenant_isolation ON user_notification_settings
+  FOR ALL
+  USING (tenant_id = current_tenant_id() OR platform_scope())
+  WITH CHECK (tenant_id = current_tenant_id());
+
+-- 0139: pg_trgm indexes for multi-word warehouse/repairs search
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+CREATE INDEX IF NOT EXISTS idx_warehouse_items_name_trgm
+  ON warehouse_items USING gin (name gin_trgm_ops)
+  WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_warehouse_items_sku_trgm
+  ON warehouse_items USING gin (sku gin_trgm_ops)
+  WHERE deleted_at IS NULL AND sku <> '';
+CREATE INDEX IF NOT EXISTS idx_warehouse_items_brand_trgm
+  ON warehouse_items USING gin (brand gin_trgm_ops)
+  WHERE deleted_at IS NULL AND brand <> '';
+CREATE INDEX IF NOT EXISTS idx_equipment_models_name_trgm
+  ON equipment_models USING gin (name gin_trgm_ops);
+
+
+
+
+
+

@@ -1,4 +1,7 @@
 import { z } from "zod";
+import { toIso, toIsoOrNull } from "../../lib/date.utils.js";
+
+export { toIso };
 
 // ---------------------------------------------------------------------------
 // Status workflow
@@ -22,9 +25,11 @@ export const repairStatusSchema = z.enum([
 ]);
 
 export const repairPrioritySchema = z.enum(["low", "normal", "high", "urgent"]);
+export const repairPaymentStatusSchema = z.enum(["unpaid", "invoiced", "paid"]);
 
 export type RepairStatus = z.infer<typeof repairStatusSchema>;
 export type RepairPriority = z.infer<typeof repairPrioritySchema>;
+export type RepairPaymentStatus = z.infer<typeof repairPaymentStatusSchema>;
 
 /** Ordered happy path: Принят → Заказ запчастей → Готов → Выдан */
 export const REPAIR_STATUS_FLOW: readonly RepairStatus[] = [
@@ -34,18 +39,29 @@ export const REPAIR_STATUS_FLOW: readonly RepairStatus[] = [
   "issued",
 ] as const;
 
-/** Allowed transitions between statuses */
+/** Allowed transitions between statuses: менеджер может переводить наряд на любой этап степпера без блокировок. */
+const ALL_TRANSITION_TARGETS: readonly RepairStatus[] = [
+  "intake",
+  "diagnostics",
+  "approval",
+  "waiting_parts",
+  "parts_order",
+  "in_progress",
+  "ready",
+  "issued",
+  "rejected",
+];
+
 const ALLOWED_TRANSITIONS: Record<RepairStatus, readonly RepairStatus[]> = {
-  intake: ["waiting_parts", "parts_order", "ready", "issued", "diagnostics", "in_progress", "rejected"],
-  waiting_parts: ["ready", "issued", "intake", "rejected"],
-  parts_order: ["ready", "issued", "intake", "rejected"],
-  ready: ["issued", "waiting_parts", "parts_order", "intake"],
-  issued: ["ready", "intake"],
-  // Legacy
-  diagnostics: ["waiting_parts", "parts_order", "ready", "issued", "approval", "rejected"],
-  approval: ["waiting_parts", "parts_order", "ready", "issued", "in_progress", "rejected"],
-  in_progress: ["waiting_parts", "parts_order", "ready", "issued", "rejected"],
-  rejected: ["intake"],
+  intake: ALL_TRANSITION_TARGETS.filter((s) => s !== "intake"),
+  diagnostics: ALL_TRANSITION_TARGETS.filter((s) => s !== "diagnostics"),
+  approval: ALL_TRANSITION_TARGETS.filter((s) => s !== "approval"),
+  waiting_parts: ALL_TRANSITION_TARGETS.filter((s) => s !== "waiting_parts"),
+  parts_order: ALL_TRANSITION_TARGETS.filter((s) => s !== "parts_order"),
+  in_progress: ALL_TRANSITION_TARGETS.filter((s) => s !== "in_progress"),
+  ready: ALL_TRANSITION_TARGETS.filter((s) => s !== "ready"),
+  issued: ALL_TRANSITION_TARGETS.filter((s) => s !== "issued"),
+  rejected: ALL_TRANSITION_TARGETS.filter((s) => s !== "rejected"),
 };
 
 export function canTransition(from: RepairStatus, to: RepairStatus): boolean {
@@ -89,6 +105,7 @@ export const createRepairSchema = z.object({
   customer_phone: z.string().min(5, "Customer phone is required").max(30),
   customer_email: z.string().email("Invalid email").optional().or(z.literal("")),
   additional_contacts: z.array(additionalContactSchema).optional(),
+  is_company: z.boolean().optional(),
   company_id: optionalUuid,
   company_name: z.string().max(200).optional().or(z.literal("")),
   company_inn: z.string().optional().or(z.literal("")),
@@ -111,10 +128,28 @@ export const createRepairSchema = z.object({
   malfunctions: z.array(z.string()).optional(),
   defect_photos: z.array(z.string().url("Each photo must be a URL")).max(20).optional(),
   priority: repairPrioritySchema.default("normal"),
-  master_id: z.string().uuid("master_id must be a UUID"),
-  master_name: z.string().min(1, "Master name is required").max(200),
+  payment_status: repairPaymentStatusSchema.optional(),
+  master_id: optionalUuid,
+  master_name: z.string().max(200).optional().or(z.literal("")),
   estimated_cost: z.number().nonnegative("Estimated cost cannot be negative").default(0),
   notes: z.string().max(4000).optional().or(z.literal("")),
+}).superRefine((data, ctx) => {
+  const isCompany = Boolean(
+    data.is_company ||
+    (data.company_inn && data.company_inn.trim()) ||
+    (data.company_ogrn && data.company_ogrn.trim()) ||
+    (data.company_bik && data.company_bik.trim()) ||
+    (data.company_account_number && data.company_account_number.trim()) ||
+    (data.company_legal_address && data.company_legal_address.trim())
+  );
+
+  if (isCompany && (!data.company_name || !data.company_name.trim())) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "Укажите название компании",
+      path: ["company_name"],
+    });
+  }
 });
 
 export const equipmentIntakeItemSchema = z.object({
@@ -143,6 +178,7 @@ export const createBatchRepairSchema = z.object({
   customer_phone: z.string().min(5, "Customer phone is required").max(30),
   customer_email: z.string().email("Invalid email").optional().or(z.literal("")),
   additional_contacts: z.array(additionalContactSchema).optional(),
+  is_company: z.boolean().optional(),
   company_id: optionalUuid,
   company_name: z.string().max(200).optional().or(z.literal("")),
   company_inn: z.string().optional().or(z.literal("")),
@@ -153,12 +189,38 @@ export const createBatchRepairSchema = z.object({
   equipments: z.array(equipmentIntakeItemSchema).min(1, "Добавьте хотя бы одно оборудование"),
   defect_photos: z.array(z.string()).optional(),
   priority: repairPrioritySchema.default("normal"),
-  master_id: z.string().uuid("master_id must be a UUID"),
-  master_name: z.string().min(1, "Master name is required").max(200),
+  payment_status: repairPaymentStatusSchema.optional(),
+  master_id: optionalUuid,
+  master_name: z.string().max(200).optional().or(z.literal("")),
   estimated_cost: z.number().nonnegative().default(0),
   notes: z.string().max(4000).optional().or(z.literal("")),
+}).superRefine((data, ctx) => {
+  const isCompany = Boolean(
+    data.is_company ||
+    (data.company_inn && data.company_inn.trim()) ||
+    (data.company_ogrn && data.company_ogrn.trim()) ||
+    (data.company_bik && data.company_bik.trim()) ||
+    (data.company_account_number && data.company_account_number.trim()) ||
+    (data.company_legal_address && data.company_legal_address.trim())
+  );
+
+  if (isCompany && (!data.company_name || !data.company_name.trim())) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "Укажите название компании",
+      path: ["company_name"],
+    });
+  }
 });
 export type CreateBatchRepairPayload = z.infer<typeof createBatchRepairSchema>;
+
+export interface RepairMasterDTO {
+  id: string;
+  fullName: string;
+  email: string | null;
+  phone: string | null;
+  role: string;
+}
 
 export const renameDictionaryItemSchema = z.object({
   name: z.string().min(1, "Наименование не может быть пустым").max(200),
@@ -187,6 +249,7 @@ export const updateRepairSchema = z.object({
   defect_description: z.string().max(4000).optional(),
   malfunctions: z.array(z.string()).optional(),
   priority: repairPrioritySchema.optional(),
+  payment_status: repairPaymentStatusSchema.optional(),
   master_id: optionalUuid,
   master_name: z.string().max(200).optional().or(z.literal("")),
   estimated_cost: z.number().nonnegative().optional(),
@@ -196,7 +259,10 @@ export const updateRepairSchema = z.object({
 
 export const createRepairServiceCatalogSchema = z.object({
   name: z.string().min(1, "Name is required").max(200),
+  description: z.string().max(2000).optional(),
   default_price: z.number().nonnegative("Price cannot be negative").default(0),
+  unit: z.string().max(30).optional(),
+  duration_minutes: z.number().int().nonnegative().nullable().optional(),
 });
 export type CreateRepairServiceCatalogPayload = z.infer<typeof createRepairServiceCatalogSchema>;
 
@@ -204,14 +270,20 @@ export interface RepairServiceCatalogRow {
   id: string;
   tenant_id: string;
   name: string;
+  description?: string | null;
   default_price: string;
+  unit?: string | null;
+  duration_minutes?: number | null;
   created_at: Date | string;
 }
 
 export interface RepairServiceCatalogItemDTO {
   id: string;
   name: string;
+  description: string;
   defaultPrice: number;
+  unit: string;
+  durationMinutes: number | null;
   createdAt: string;
 }
 
@@ -222,24 +294,88 @@ export const changeStatusSchema = z.object({
   diagnostics: diagnosticsSchema.optional(),
 });
 
+export const changePaymentStatusSchema = z.object({
+  payment_status: repairPaymentStatusSchema,
+});
+export type ChangePaymentStatusPayload = z.infer<typeof changePaymentStatusSchema>;
+
 export const createWorkSchema = z.object({
   description: z.string().min(1, "Description is required").max(500),
   master_id: z.string().uuid("master_id must be a UUID"),
   master_name: z.string().min(1, "Master name is required").max(200),
-  cost: z.number().nonnegative("Cost cannot be negative"),
+  quantity: z.number().positive("Quantity must be positive").default(1),
+  unit_price: z.number().nonnegative("Unit price cannot be negative").optional(),
+  cost: z.number().nonnegative("Cost cannot be negative").optional(),
+});
+
+export const createWorksBatchSchema = z.object({
+  items: z
+    .array(createWorkSchema)
+    .min(1, "At least one work item is required")
+    .max(100, "Cannot add more than 100 work items at once"),
 });
 
 export const updateWorkSchema = createWorkSchema.partial();
 
-export const createPartSchema = z.object({
+export const createPartBaseSchema = z.object({
+  warehouse_item_id: z.string().uuid().optional().nullable(),
   name: z.string().min(1, "Part name is required").max(200),
   article: z.string().max(100).optional().or(z.literal("")),
+  sku: z.string().max(100).optional().or(z.literal("")),
   quantity: z.number().int().positive("Quantity must be at least 1").default(1),
-  retail_price: z.number().nonnegative("Retail price cannot be negative"),
+  retail_price: z.number().nonnegative("Retail price cannot be negative").default(0),
+  price: z.number().nonnegative("Price cannot be negative").optional(),
   cost_price: z.number().nonnegative("Cost price cannot be negative").default(0),
+  status: z.enum(["used", "reserved", "needs_purchase"]).optional().default("used"),
+  add_to_purchase_request: z.boolean().optional().default(false),
+  save_to_catalog: z.boolean().optional().default(false),
+  idempotency_key: z.string().max(100).optional(),
 });
 
-export const updatePartSchema = createPartSchema.partial();
+export const updatePartSchema = createPartBaseSchema.partial();
+
+export const createPartSchema = z.preprocess(
+  (val: unknown) => {
+    if (typeof val !== "object" || val === null) return val;
+    const obj = val as Record<string, unknown>;
+    const copy = { ...obj };
+    if (copy.article === undefined && copy.sku !== undefined) {
+      copy.article = copy.sku;
+    }
+    if (copy.retail_price === undefined && copy.price !== undefined) {
+      copy.retail_price = copy.price;
+    }
+    if (typeof copy.quantity === "string") {
+      const parsed = parseInt(copy.quantity, 10);
+      if (!isNaN(parsed)) copy.quantity = parsed;
+    }
+    if (typeof copy.retail_price === "string") {
+      const parsed = parseFloat(copy.retail_price);
+      if (!isNaN(parsed)) copy.retail_price = parsed;
+    }
+    if (typeof copy.price === "string") {
+      const parsed = parseFloat(copy.price);
+      if (!isNaN(parsed)) copy.price = parsed;
+    }
+    if (typeof copy.cost_price === "string") {
+      const parsed = parseFloat(copy.cost_price);
+      if (!isNaN(parsed)) copy.cost_price = parsed;
+    }
+    return copy;
+  },
+  createPartBaseSchema.transform((data) => ({
+    warehouse_item_id: data.warehouse_item_id ?? undefined,
+    name: data.name.trim(),
+    article: (data.article?.trim() || data.sku?.trim() || "Б/А"),
+    quantity: data.quantity,
+    retail_price: data.retail_price ?? data.price ?? 0,
+    cost_price: data.cost_price,
+    status: data.status,
+    add_to_purchase_request: data.add_to_purchase_request,
+    save_to_catalog: data.save_to_catalog,
+    idempotency_key: data.idempotency_key,
+  })),
+);
 
 export const createNoteSchema = z.object({
   content: z.string().min(1, "Note content is required").max(4000),
@@ -254,6 +390,7 @@ export type CreateRepairPayload = z.infer<typeof createRepairSchema>;
 export type UpdateRepairPayload = z.infer<typeof updateRepairSchema>;
 export type ChangeStatusPayload = z.infer<typeof changeStatusSchema>;
 export type CreateWorkPayload = z.infer<typeof createWorkSchema>;
+export type CreateWorksBatchPayload = z.infer<typeof createWorksBatchSchema>;
 export type UpdateWorkPayload = z.infer<typeof updateWorkSchema>;
 export type CreatePartPayload = z.infer<typeof createPartSchema>;
 export type UpdatePartPayload = z.infer<typeof updatePartSchema>;
@@ -293,6 +430,7 @@ export interface RepairOrderRow {
   defect_photos: string[];
   additional_contacts?: AdditionalContact[];
   status: RepairStatus;
+  payment_status?: string | null;
   priority: RepairPriority;
   master_id: string;
   master_name: string;
@@ -309,6 +447,7 @@ export interface RepairOrderRow {
   deal_notes?: string | null;
   deal_budget?: string | number | null;
   deal_stage_name?: string | null;
+  deal_payment_status?: string | null;
   company_id?: string | null;
   company_name?: string | null;
   company_inn?: string | null;
@@ -321,6 +460,8 @@ export interface RepairWorkRow {
   description: string;
   master_id: string;
   master_name: string;
+  quantity?: number | string;
+  unit_price?: number | string;
   cost: string;
   created_at: Date | string;
 }
@@ -328,12 +469,25 @@ export interface RepairWorkRow {
 export interface RepairPartRow {
   id: string;
   repair_order_id: string;
+  warehouse_item_id?: string | null;
+  status?: string | null;
   name: string;
   article: string;
   quantity: number;
   retail_price: string;
   cost_price: string;
+  consumed_at?: Date | string | null;
+  cost_source?: string | null;
   created_at: Date | string;
+}
+
+export interface RepairPartBatchAllocationDTO {
+  batchId: string | null;
+  batchNumber: string;
+  supplierName: string;
+  quantity: number;
+  unitCost: number;
+  totalCost: number;
 }
 
 export interface RepairNoteRow {
@@ -366,12 +520,16 @@ export interface RepairWorkDTO {
   description: string;
   masterId: string;
   masterName: string;
+  quantity: number;
+  unitPrice: number;
   cost: number;
   createdAt: string;
 }
 
 export interface RepairPartDTO {
   id: string;
+  warehouseItemId?: string | null;
+  status?: string | null;
   name: string;
   article: string;
   quantity: number;
@@ -383,6 +541,13 @@ export interface RepairPartDTO {
   costTotal: number;
   /** retailTotal − costTotal */
   margin: number;
+  /** Наценка от себестоимости: (retailTotal − costTotal) / costTotal × 100 */
+  markupPercent?: number;
+  /** Маржа от цены продажи: (retailTotal − costTotal) / retailTotal × 100 */
+  marginPercent?: number;
+  consumedAt?: string | null;
+  costSource?: string;
+  batchAllocations?: RepairPartBatchAllocationDTO[];
   createdAt: string;
 }
 
@@ -390,6 +555,10 @@ export interface RepairNoteDTO {
   id: string;
   authorId: string;
   authorName: string;
+  userId?: string;
+  repairId?: string;
+  repairOrderId?: string;
+  dealId?: string | null;
   kind: string;
   content: string;
   fromStatus: string | null;
@@ -425,6 +594,7 @@ export interface RepairOrderDTO {
   dealNote?: string | null;
   dealBudget?: number | null;
   dealStageName?: string | null;
+  dealPaymentStatus?: RepairPaymentStatus | null;
   companyId?: string | null;
   companyName?: string | null;
   companyInn?: string | null;
@@ -446,6 +616,7 @@ export interface RepairOrderDTO {
   defectPhotos: string[];
   additionalContacts?: AdditionalContact[];
   status: RepairStatus;
+  paymentStatus: RepairPaymentStatus;
   nextStatus: RepairStatus | null;
   allowedTransitions: RepairStatus[];
   priority: RepairPriority;
@@ -474,14 +645,6 @@ export interface RepairOrderDetailDTO extends RepairOrderDTO {
 // Mappers
 // ---------------------------------------------------------------------------
 
-export function toIso(value: Date | string): string {
-  return value instanceof Date ? value.toISOString() : value;
-}
-
-function toIsoOrNull(value: Date | string | null): string | null {
-  return value === null ? null : toIso(value);
-}
-
 export function toRepairOrderDTO(row: RepairOrderRow): RepairOrderDTO {
   return {
     id: row.id,
@@ -491,6 +654,10 @@ export function toRepairOrderDTO(row: RepairOrderRow): RepairOrderDTO {
     dealNote: row.deal_notes ?? null,
     dealBudget: row.deal_budget !== undefined && row.deal_budget !== null ? Number(row.deal_budget) : null,
     dealStageName: row.deal_stage_name ?? null,
+    dealPaymentStatus:
+      (row.deal_payment_status as RepairPaymentStatus) ||
+      (row.payment_status as RepairPaymentStatus) ||
+      "unpaid",
     companyId: row.company_id ?? null,
     companyName: row.company_name ?? null,
     companyInn: row.company_inn ?? null,
@@ -512,6 +679,7 @@ export function toRepairOrderDTO(row: RepairOrderRow): RepairOrderDTO {
     defectPhotos: row.defect_photos,
     additionalContacts: Array.isArray(row.additional_contacts) ? row.additional_contacts : [],
     status: row.status,
+    paymentStatus: (row.payment_status as RepairPaymentStatus) || (row.status === "issued" ? "paid" : "unpaid"),
     nextStatus: nextStatus(row.status),
     allowedTransitions: [...allowedTransitionsFrom(row.status)],
     priority: row.priority,
@@ -530,24 +698,38 @@ export function toRepairOrderDTO(row: RepairOrderRow): RepairOrderDTO {
 }
 
 export function toRepairWorkDTO(row: RepairWorkRow): RepairWorkDTO {
+  const qty = Number(row.quantity ?? 1);
+  const cost = Number(row.cost);
+  const unitPrice =
+    row.unit_price != null ? Number(row.unit_price) : qty > 0 ? cost / qty : cost;
   return {
     id: row.id,
     description: row.description,
     masterId: row.master_id,
     masterName: row.master_name,
-    cost: Number(row.cost),
+    quantity: qty,
+    unitPrice: Math.round(unitPrice * 100) / 100,
+    cost: cost,
     createdAt: toIso(row.created_at),
   };
 }
 
-export function toRepairPartDTO(row: RepairPartRow): RepairPartDTO {
+export function toRepairPartDTO(
+  row: RepairPartRow,
+  batchAllocations?: RepairPartBatchAllocationDTO[],
+): RepairPartDTO {
   const retailPrice = Number(row.retail_price);
   const costPrice = Number(row.cost_price);
-  const retailTotal = retailPrice * row.quantity;
-  const costTotal = costPrice * row.quantity;
+  const retailTotal = Math.round(retailPrice * row.quantity * 100) / 100;
+  const costTotal = Math.round(costPrice * row.quantity * 100) / 100;
+  const margin = Math.round((retailTotal - costTotal) * 100) / 100;
+  const markupPercent = costTotal > 0 ? Math.round((margin / costTotal) * 1000) / 10 : 0;
+  const marginPercent = retailTotal > 0 ? Math.round((margin / retailTotal) * 1000) / 10 : 0;
 
   return {
     id: row.id,
+    warehouseItemId: row.warehouse_item_id ?? null,
+    status: row.status ?? "used",
     name: row.name,
     article: row.article,
     quantity: row.quantity,
@@ -555,16 +737,27 @@ export function toRepairPartDTO(row: RepairPartRow): RepairPartDTO {
     costPrice,
     retailTotal,
     costTotal,
-    margin: retailTotal - costTotal,
+    margin,
+    markupPercent,
+    marginPercent,
+    consumedAt: row.consumed_at ? toIso(row.consumed_at) : null,
+    costSource: row.cost_source ?? "manual",
+    batchAllocations: batchAllocations ?? [],
     createdAt: toIso(row.created_at),
   };
 }
 
-export function toRepairNoteDTO(row: RepairNoteRow): RepairNoteDTO {
+export function toRepairNoteDTO(
+  row: RepairNoteRow & { deal_id?: string | null },
+): RepairNoteDTO {
   return {
     id: row.id,
     authorId: row.author_id,
     authorName: row.author_name,
+    userId: row.author_id,
+    repairId: row.repair_order_id,
+    repairOrderId: row.repair_order_id,
+    dealId: row.deal_id ?? null,
     kind: row.kind,
     content: row.content,
     fromStatus: row.from_status,
@@ -598,6 +791,27 @@ export interface ClientLookupDealDTO {
   ownerName: string | null;
 }
 
+export interface ClientMessengerSourceDTO {
+  channel: "telegram" | "whatsapp" | "max" | "crm";
+  name: string;
+  username?: string;
+  avatarUrl?: string;
+  phone?: string;
+  isVerified?: boolean;
+}
+
+export interface ExistingContactDTO {
+  contactId: string | null;
+  fullName: string;
+  phone?: string | null;
+  email?: string | null;
+  companyId?: string | null;
+  companyName?: string | null;
+  repairsCount: number;
+  activeDealsCount: number;
+  matchedBy?: "phone" | "name" | null;
+}
+
 export interface ClientLookupResultDTO {
   found: boolean;
   client: {
@@ -620,6 +834,14 @@ export interface ClientLookupResultDTO {
     legalAddress: string;
   } | null;
   activeDeals: ClientLookupDealDTO[];
+  suggestedName?: string | null;
+  suggestedSource?: "telegram" | "whatsapp" | "max" | "crm" | null;
+  sources?: ClientMessengerSourceDTO[];
+  channelsChecked?: string[];
+  messengerLookupStatus?: "idle" | "searching" | "found" | "not_found";
+  repairsCount?: number;
+  existsInCrm?: boolean;
+  existingContact?: ExistingContactDTO | null;
 }
 
 export interface DictionaryItemDTO {
@@ -635,6 +857,7 @@ export interface ServiceDictionariesDTO {
   models: DictionaryItemDTO[];
   accessories: DictionaryItemDTO[];
   malfunctions: DictionaryItemDTO[];
+  categories?: DictionaryItemDTO[];
 }
 
 export interface EquipmentHistoryItemDTO {
@@ -673,6 +896,26 @@ export interface EquipmentSearchSerialResultDTO {
   historyCount: number;
   history: EquipmentHistoryItemDTO[];
 }
+
+export interface DealActDTO {
+  id: string;
+  ticketNumber: string;
+  dealId: string | null;
+  equipmentType: string;
+  equipmentBrand: string;
+  equipmentModel: string;
+  equipmentSerial: string;
+  customerName: string;
+  customerPhone: string;
+  status: string;
+  paymentStatus: string;
+  worksTotal: number;
+  partsTotal: number;
+  totalAmount: number;
+  isCurrent: boolean;
+  createdAt: string;
+}
+
 
 /** Sums works and parts into the order's money breakdown. */
 export function calculateTotals(

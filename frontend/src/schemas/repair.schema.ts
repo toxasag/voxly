@@ -13,6 +13,14 @@ export const additionalContactSchema = z.object({
 });
 export type AdditionalContact = z.infer<typeof additionalContactSchema>;
 
+export const repairPaymentStatusSchema = z.enum(["unpaid", "invoiced", "paid"]);
+export type RepairPaymentStatus = z.infer<typeof repairPaymentStatusSchema>;
+
+export const changePaymentStatusSchema = z.object({
+  payment_status: repairPaymentStatusSchema,
+});
+export type ChangePaymentStatusPayload = z.infer<typeof changePaymentStatusSchema>;
+
 export const createRepairSchema = z.object({
   deal_id: z.string().optional().or(z.literal("")),
   customer_id: z.string().optional().or(z.literal("")),
@@ -20,6 +28,7 @@ export const createRepairSchema = z.object({
   customer_phone: z.string().min(5, "Phone is required").max(30),
   customer_email: z.string().email("Invalid email").optional().or(z.literal("")),
   additional_contacts: z.array(additionalContactSchema).optional().default([]),
+  is_company: z.boolean().optional(),
   company_id: z.string().optional().or(z.literal("")),
   company_name: z.string().max(200).optional().or(z.literal("")),
   company_inn: digitsOnly([10, 12], "ИНН").optional().or(z.literal("")),
@@ -38,19 +47,42 @@ export const createRepairSchema = z.object({
   malfunctions: z.array(z.string()).optional().default([]),
   defect_photos: z.array(z.string()).max(20).optional(),
   priority: z.enum(["low", "normal", "high", "urgent"]).default("normal"),
-  master_id: z.string().min(1, "Master is required"),
-  master_name: z.string().min(1, "Master name is required").max(200),
+  payment_status: repairPaymentStatusSchema.optional().default("unpaid"),
+  master_id: z.string().optional().or(z.literal("")),
+  master_name: z.string().max(200).optional().or(z.literal("")),
   estimated_cost: z
     .number({ invalid_type_error: "Cost must be a number" })
     .min(0, "Cost must be positive"),
   notes: z.string().max(1000).optional(),
-}).refine(
-  (data) => (data.malfunctions && data.malfunctions.length > 0) || (data.defect_description && data.defect_description.trim().length >= 3),
-  {
-    message: "Укажите хотя бы одну заявленную неисправность",
-    path: ["malfunctions"],
-  },
-);
+}).superRefine((data, ctx) => {
+  const hasMalfunction =
+    (data.malfunctions && data.malfunctions.length > 0) ||
+    (data.defect_description && data.defect_description.trim().length >= 3);
+  if (!hasMalfunction) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "Укажите хотя бы одну заявленную неисправность",
+      path: ["malfunctions"],
+    });
+  }
+
+  const isCompany = Boolean(
+    data.is_company ||
+    (data.company_inn && data.company_inn.trim()) ||
+    (data.company_ogrn && data.company_ogrn.trim()) ||
+    (data.company_bik && data.company_bik.trim()) ||
+    (data.company_account_number && data.company_account_number.trim()) ||
+    (data.company_legal_address && data.company_legal_address.trim())
+  );
+
+  if (isCompany && (!data.company_name || !data.company_name.trim())) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "Укажите название компании",
+      path: ["company_name"],
+    });
+  }
+});
 
 export type CreateRepairPayload = z.infer<typeof createRepairSchema>;
 
@@ -67,6 +99,7 @@ export const updateRepairSchema = z.object({
   appearance: z.string().max(1000).optional().or(z.literal("")),
   defect_description: z.string().max(2000).optional(),
   malfunctions: z.array(z.string()).optional(),
+  payment_status: repairPaymentStatusSchema.optional(),
   estimated_cost: z.number().min(0).optional(),
   final_cost: z.number().min(0).optional(),
   master_id: z.string().uuid().optional().or(z.literal("")),

@@ -1,15 +1,23 @@
+import { toIsoOrNull as toIso } from "../../lib/date.utils.js";
+import { pluralRu } from "../../lib/string.utils.js";
 import { query, queryOne, withTenant } from "../../db/client.js";
 import { AppError, NotFoundError } from "../../plugins/errorHandler.js";
 import type { ChannelSlug } from "../../types/index.js";
 import { channelLinksService } from "./channel-links.service.js";
-import type {
-  ChannelAccountDTO,
-  ChannelAccountLinksDTO,
-  ChannelStatus,
-  ChannelSummaryDTO,
-  CreateChannelAccountPayload,
-  CustomizeAccountLinksQuery,
-  UpdateChannelAccountPayload,
+import { invalidateMaxBridgeLiveBotsCache, MaxBridgeService } from "./max-bridge.service.js";
+import { messagingRegistry } from "../messaging/messaging-registry.js";
+import { quotaService } from "../quotas/quota.service.js";
+import {
+  isValidDomain,
+  normalizeDomain,
+  type ChannelAccountDTO,
+  type ChannelAccountLinksDTO,
+  type ChannelStatus,
+  type ChannelSummaryDTO,
+  type CloneChannelAccountPayload,
+  type CreateChannelAccountPayload,
+  type CustomizeAccountLinksQuery,
+  type UpdateChannelAccountPayload,
 } from "./channels.types.js";
 
 interface ChannelAccountRow {
@@ -23,6 +31,13 @@ interface ChannelAccountRow {
   credentials?: Record<string, unknown>;
   remote_user_id: string | null;
   last_sync_at: Date | string | null;
+  history_sync_status?: "idle" | "queued" | "syncing" | "completed" | "error";
+  history_sync_total?: number;
+  history_sync_processed?: number;
+  history_sync_messages?: number;
+  history_sync_error?: string | null;
+  history_sync_started_at?: Date | string | null;
+  history_sync_finished_at?: Date | string | null;
   connected_at: Date | string | null;
   created_at: Date | string;
   bound_agent_id?: string | null;
@@ -30,21 +45,13 @@ interface ChannelAccountRow {
   cred_username?: string | null;
   cred_phone?: string | null;
   cred_bot?: string | null;
+  cred_provider?: string | null;
   has_session?: boolean;
-}
-
-function toIso(value: Date | string | null): string | null {
-  if (value === null) return null;
-  return value instanceof Date ? value.toISOString() : value;
 }
 
 /** Склонение в тексте ошибки: «оплачено 1 подключение», а не «1 подключений». */
 function pluralConnections(count: number): string {
-  const mod10 = count % 10;
-  const mod100 = count % 100;
-  if (mod10 === 1 && mod100 !== 11) return "подключение";
-  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return "подключения";
-  return "подключений";
+  return pluralRu(count, ["подключение", "подключения", "подключений"]);
 }
 
 function toDTO(row: ChannelAccountRow): ChannelAccountDTO {
@@ -63,9 +70,17 @@ function toDTO(row: ChannelAccountRow): ChannelAccountDTO {
     is_enabled: row.status === "connected",
     isEnabled: row.status === "connected",
     hasCredentials: row.has_credentials,
+    provider: row.cred_provider ?? null,
     credentials: row.credentials,
     remoteUserId: row.remote_user_id,
     lastSyncAt: toIso(row.last_sync_at),
+    historySyncStatus: row.history_sync_status ?? "idle",
+    historySyncTotal: row.history_sync_total ?? 0,
+    historySyncProcessed: row.history_sync_processed ?? 0,
+    historySyncMessages: row.history_sync_messages ?? 0,
+    historySyncError: row.history_sync_error ?? null,
+    historySyncStartedAt: toIso(row.history_sync_started_at),
+    historySyncFinishedAt: toIso(row.history_sync_finished_at),
     connectedAt: toIso(row.connected_at),
     createdAt: toIso(row.created_at) ?? "",
     boundAgentId: row.bound_agent_id ?? null,
@@ -85,8 +100,11 @@ const SELECT_COLUMNS = `id, channel, label, external_id, status, status_message,
         credentials->>'username' AS cred_username,
         credentials->>'phone' AS cred_phone,
         credentials->>'telegramBot' AS cred_bot,
+        COALESCE(credentials->>'provider', credentials->>'adapter') AS cred_provider,
         (credentials ? 'session') AS has_session,
-        remote_user_id, last_sync_at, connected_at, created_at`;
+        remote_user_id, last_sync_at,
+        history_sync_status, history_sync_total, history_sync_processed, history_sync_messages, history_sync_error, history_sync_started_at, history_sync_finished_at,
+        connected_at, created_at`;
 
 /**
  * Каналы, у которых подключение идёт своим маршрутом авторизации.
@@ -96,7 +114,7 @@ const SELECT_COLUMNS = `id, channel, label, external_id, status, status_message,
  * коду из приложения. Ручное создание оставило бы в списке запись без сессии,
  * которая выглядит подключённой, но не работает и занимает место по тарифу.
  */
-const AUTH_MANAGED_CHANNELS: ReadonlySet<string> = new Set<ChannelSlug>(["telegram"]);
+const AUTH_MANAGED_CHANNELS: ReadonlySet<string> = new Set<ChannelSlug>(["telegram", "max"]);
 
 export class ChannelsService {
   /** Подключения одного канала. Удалённые скрыты: их вернёт только реактивация модуля. */
@@ -108,8 +126,11 @@ export class ChannelsService {
               c.credentials->>'username' AS cred_username,
               c.credentials->>'phone' AS cred_phone,
               c.credentials->>'telegramBot' AS cred_bot,
+              COALESCE(c.credentials->>'provider', c.credentials->>'adapter') AS cred_provider,
               (c.credentials ? 'session') AS has_session,
-              c.remote_user_id, c.last_sync_at, c.connected_at, c.created_at,
+              c.remote_user_id, c.last_sync_at,
+              c.history_sync_status, c.history_sync_total, c.history_sync_processed, c.history_sync_messages, c.history_sync_error, c.history_sync_started_at, c.history_sync_finished_at,
+              c.connected_at, c.created_at,
               b.agent_id AS bound_agent_id,
               a.name AS bound_agent_name
        FROM channel_accounts c
@@ -143,6 +164,7 @@ export class ChannelsService {
               c.credentials->>'username' AS cred_username,
               c.credentials->>'phone' AS cred_phone,
               c.credentials->>'telegramBot' AS cred_bot,
+              COALESCE(c.credentials->>'provider', c.credentials->>'adapter') AS cred_provider,
               (c.credentials ? 'session') AS has_session,
               c.remote_user_id, c.last_sync_at, c.connected_at, c.created_at
        FROM channel_accounts c
@@ -188,9 +210,13 @@ export class ChannelsService {
     const isFreeInPlan = (row?.included_units ?? 0) > 0;
     const trialEndsAt = isFreeInPlan ? null : toIso(row?.trial_ends_at ?? null);
 
+    const featureKey = channel === "webchat" ? "webchat_widgets" : `${channel}_channels`;
+    const quota = await quotaService.checkQuota(tenantId, featureKey);
+    const effectiveQuantity = quota.isUnlimited ? 999999 : (quota.maxLimit ?? row?.quantity ?? 0);
+
     return {
       channel,
-      quantity: row?.quantity ?? 0,
+      quantity: effectiveQuantity,
       connectedCount: Number(row?.connected_count ?? 0),
       total: Number(row?.total ?? 0),
       trialEndsAt,
@@ -198,6 +224,8 @@ export class ChannelsService {
       trialActive: isFreeInPlan
         ? false
         : trialEndsAt !== null && new Date(trialEndsAt).getTime() > Date.now(),
+      is_unlimited: quota.isUnlimited,
+      isUnlimited: quota.isUnlimited,
     };
   }
 
@@ -217,7 +245,9 @@ export class ChannelsService {
       throw new AppError(
         400,
         "CHANNEL_REQUIRES_AUTH_FLOW",
-        "Аккаунт Telegram подключается по коду из приложения: используйте мастер подключения.",
+        channel === "max"
+          ? "Личный аккаунт MAX подключается по QR-коду: используйте мастер подключения."
+          : "Аккаунт Telegram подключается по коду из приложения: используйте мастер подключения.",
       );
     }
 
@@ -257,20 +287,44 @@ export class ChannelsService {
         [tenantId, channel],
       );
 
-      if (Number(used?.total ?? 0) >= module.quantity) {
-        throw new AppError(
-          409,
-          "CHANNEL_LIMIT_REACHED",
-          `По тарифу оплачено ${module.quantity} ${pluralConnections(module.quantity)}. Увеличьте количество в маркетплейсе.`,
-        );
+      const featureKey = channel === "webchat" ? "webchat_widgets" : `${channel}_channels`;
+      const quota = await quotaService.checkQuota(tenantId, featureKey);
+
+      if (!quota.isUnlimited) {
+        const effectiveLimit = quota.maxLimit ?? module.quantity;
+        if (Number(used?.total ?? 0) >= effectiveLimit) {
+          throw new AppError(
+            403,
+            "CHANNEL_LIMIT_REACHED",
+            channel === "webchat"
+              ? `Исчерпан лимит онлайн-виджетов (${effectiveLimit}). Для снятия ограничений обратитесь к администратору платформы.`
+              : `По тарифу оплачено ${effectiveLimit} ${pluralConnections(effectiveLimit)}. Увеличьте количество в маркетплейсе или обратитесь к администратору.`,
+            {
+              limit: [
+                `Лимит: ${effectiveLimit}, текущее количество: ${used?.total ?? 0}`,
+              ],
+            },
+          );
+        }
       }
+
+      const requestedLocale =
+        payload.credentials && (payload.credentials.locale === "en" || payload.credentials.language === "en")
+          ? "en"
+          : "ru";
 
       const defaultCredentials = channel === "webchat" ? {
         accentColor: "#F59E0B",
-        theme: "auto",
-        title: "Онлайн-консультант",
-        greeting: "Здравствуйте! Чем я могу вам помочь?",
-        placeholder: "Напишите сообщение...",
+        theme: "light",
+        locale: requestedLocale,
+        language: requestedLocale,
+        title: requestedLocale === "en" ? "Chat with us" : "Онлайн-консультант",
+        greeting:
+          requestedLocale === "en"
+            ? "Hello! How can we help you today? Feel free to ask any question."
+            : "Здравствуйте! Чем я могу вам помочь?",
+        placeholder: requestedLocale === "en" ? "Type your message..." : "Напишите сообщение...",
+        statusText: requestedLocale === "en" ? "Online" : "Онлайн",
         position: "bottom-right",
         showTelegramBanner: false,
       } : {};
@@ -308,6 +362,80 @@ export class ChannelsService {
       }
 
       return toDTO(row);
+    });
+  }
+
+  /**
+   * Клонирование (дублирование) существующего подключения/виджета.
+   *
+   * Все параметры дизайна, фраз приветствия, маскота, звуков и сценариев AI
+   * копируются 1-в-1 из исходного виджета.
+   * Для нового сайта генерируется отдельная изолированная запись с новым UUID.
+   *
+   * Безопасность:
+   * - Запрос выполняется строго в контексте текущего tenantId (защита от IDOR/RLS).
+   * - Проверяется лимит сайтов по тарифу / квотам (403/409 CHANNEL_LIMIT_REACHED).
+   * - Проверяется отсутствие дубликата домена (409 CHANNEL_ACCOUNT_EXISTS).
+   */
+  async clone(
+    tenantId: string,
+    channel: ChannelSlug,
+    sourceId: string,
+    payload: CloneChannelAccountPayload,
+  ): Promise<ChannelAccountDTO> {
+    const rawDomain = payload.external_id || payload.site_url || payload.domain;
+    if (!rawDomain) {
+      throw new AppError(400, "INVALID_DOMAIN", "Укажите адрес сайта или домен для клонированного виджета");
+    }
+
+    const domain = normalizeDomain(rawDomain);
+    if (!isValidDomain(domain)) {
+      throw new AppError(
+        400,
+        "INVALID_DOMAIN_FORMAT",
+        "Некорректный формат адреса сайта (укажите домен, например: new-shop.ru или sub.company.ru)",
+      );
+    }
+
+    return withTenant(tenantId, async () => {
+      // 1. Получаем исходный виджет строго в контексте тенанта (проверка RLS/IDOR)
+      const source = await this.get(tenantId, channel, sourceId);
+      if (!source) {
+        throw new NotFoundError("Исходный виджет не найден");
+      }
+
+      // 2. Запрет клонирования на точно такой же домен
+      if (normalizeDomain(source.externalId) === domain) {
+        throw new AppError(
+          400,
+          "SAME_DOMAIN_CLONE",
+          "Для клонирования укажите новый адрес сайта, отличный от исходного",
+        );
+      }
+
+      // 3. Формируем название: если не передано, берем "[Название оригинала] (Копия)"
+      const newLabel = payload.label?.trim() || `${source.label} (Копия)`;
+
+      // 4. Привязка AI-ассистента: если явно передана в payload — используем ее, иначе копируем из оригинала
+      const targetAgentId = payload.agent_id !== undefined ? payload.agent_id : source.boundAgentId;
+
+      // 5. Глубокое клонирование всех настроек внешнего вида и параметров виджета
+      const clonedCredentials = source.credentials
+        ? (JSON.parse(JSON.stringify(source.credentials)) as Record<string, unknown>)
+        : {};
+
+      if (payload.locale) {
+        clonedCredentials.locale = payload.locale;
+        clonedCredentials.language = payload.locale;
+      }
+
+      // 6. Создаем новую изолированную запись с новым UUID через create()
+      return this.create(tenantId, channel, {
+        label: newLabel,
+        external_id: domain,
+        credentials: clonedCredentials,
+        agent_id: targetAgentId,
+      });
     });
   }
 
@@ -407,6 +535,23 @@ export class ChannelsService {
       });
     }
 
+    if (payload.credentials && typeof payload.credentials.token === "string" && payload.credentials.token.trim()) {
+      const newToken = payload.credentials.token.trim();
+      await withTenant(tenantId, async (tx) => {
+        await tx.query(
+          `UPDATE bots SET token = $1, updated_at = now() WHERE tenant_id = $2 AND channel_account_id = $3`,
+          [newToken, tenantId, id],
+        ).catch(() => null);
+      });
+      if (channel === "telegram_bot") {
+        const publicApiUrl = process.env.PUBLIC_API_URL || "https://api.getvoxly.ru";
+        const webhookUrl = `${publicApiUrl.replace(/\/+$/, "")}/api/v1/integrations/telegram-bot/webhook/${id}`;
+        const { TelegramBotService } = await import("./telegram-bot.service.js");
+        const tgService = new TelegramBotService();
+        void tgService.setWebhook(newToken, webhookUrl).catch(() => false);
+      }
+    }
+
     const bound = await queryOne<{ agent_id: string; name: string }>(
       `SELECT a.id AS agent_id, a.name
        FROM ai_agent_channel_bindings b
@@ -418,6 +563,26 @@ export class ChannelsService {
     row.bound_agent_id = bound?.agent_id ?? null;
     row.bound_agent_name = bound?.name ?? null;
 
+    if (channel === "max" && statusToSet !== null) {
+      invalidateMaxBridgeLiveBotsCache();
+      const isNative = row.cred_provider === "native-ts" || row.cred_provider === "ts";
+      if (isNative) {
+        const tsAdapter = messagingRegistry.getMaxTsAdapter();
+        if (statusToSet === "disabled") {
+          tsAdapter.disconnectAccount(id);
+        } else if (statusToSet === "connected") {
+          void tsAdapter.connectAccount(tenantId, id).catch(() => {});
+        }
+      } else {
+        const bridge = new MaxBridgeService();
+        if (statusToSet === "disabled") {
+          void bridge.disconnectSession(id).catch(() => {});
+        } else if (statusToSet === "connected") {
+          void bridge.connectSession(id).catch(() => {});
+        }
+      }
+    }
+
     return toDTO(row);
   }
 
@@ -428,13 +593,22 @@ export class ChannelsService {
    * ссылаться сообщения, и жёсткое удаление оставило бы переписку без источника.
    */
   async remove(tenantId: string, channel: ChannelSlug, id: string): Promise<void> {
-    const row = await queryOne<{ id: string }>(
+    const row = await queryOne<{ id: string; cred_provider?: string | null }>(
       `UPDATE channel_accounts SET deleted_at = now()
        WHERE tenant_id = $1 AND channel = $2 AND id = $3 AND deleted_at IS NULL
-       RETURNING id`,
+       RETURNING id, COALESCE(credentials->>'provider', credentials->>'adapter') AS cred_provider`,
       [tenantId, channel, id],
     );
 
     if (row === null) throw new NotFoundError("Подключение не найдено");
+
+    if (channel === "max") {
+      invalidateMaxBridgeLiveBotsCache();
+      if (row.cred_provider === "native-ts" || row.cred_provider === "ts") {
+        messagingRegistry.getMaxTsAdapter().disconnectAccount(id);
+      } else {
+        void new MaxBridgeService().deleteAccount(tenantId, id, false).catch(() => {});
+      }
+    }
   }
 }

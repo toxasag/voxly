@@ -177,12 +177,22 @@ export default async function aiRoutes(app: FastifyInstance): Promise<void> {
     }> = [];
 
     let isProviderConfigured = (_provider: string) => false;
+    let activeProvidersList: Array<{
+      id: string;
+      name: string;
+      baseUrl?: string;
+      providerType: string;
+      chatModel?: string;
+      isActive: boolean;
+      apiKeys: string[];
+    }> = [];
 
     try {
       const effective = await platformConfigService.getEffectiveIntegrations();
       const activeProviders = effective.llmProviders.filter(
         (p) => p.isActive && p.apiKeys.length > 0 && Boolean(p.baseUrl),
       );
+      activeProvidersList = activeProviders;
 
       isProviderConfigured = (targetProvider: string) => {
         const lower = targetProvider.toLowerCase();
@@ -218,8 +228,56 @@ export default async function aiRoutes(app: FastifyInstance): Promise<void> {
       _request.log.warn({ err }, "Не удалось прочитать конфигурацию интеграций для каталога моделей");
     }
 
-    // Запрашиваем РЕАЛЬНО доступные чат-модели у активного провайдера отдельным изолированным вызовом
-    if (activeProvider && activeProvider.isConfigured) {
+    // Запрашиваем РЕАЛЬНО доступные чат-модели у всех активных провайдеров
+    if (activeProvidersList.length > 0) {
+      for (const prov of activeProvidersList) {
+        try {
+          const available = await platformConfigService.fetchAvailableModels({
+            providerId: prov.id,
+            baseUrl: prov.baseUrl,
+          });
+          if (available.success && available.models.length > 0) {
+            const chatOnly = available.models.filter((m) => {
+              if (m.type !== "chat") return false;
+              const id = m.id.toLowerCase();
+              if (id.includes("tts") || id.includes("audio") || id.includes("transcribe")) return false;
+              if (id.includes("banana") || id.includes("robotics") || id.includes("lyria") || id.includes("clip")) return false;
+              if (id === "aqa") return false;
+              return true;
+            });
+
+            for (const m of chatOnly) {
+              if (!dynamicModels.some((dm) => dm.id === m.id)) {
+                dynamicModels.push({
+                  id: m.id,
+                  label: m.name,
+                  provider: prov.providerType || "custom",
+                  contextWindow: 128_000,
+                  costInPer1k: 5,
+                  costOutPer1k: 15,
+                  isConfigured: true,
+                });
+              }
+            }
+          }
+        } catch (err) {
+          _request.log.warn({ err, provId: prov.id }, "Не удалось запросить динамический список моделей от провайдера");
+        }
+
+        // Гарантируем присутствие chatModel провайдера
+        if (prov.chatModel && !dynamicModels.some((m) => m.id === prov.chatModel)) {
+          dynamicModels.push({
+            id: prov.chatModel,
+            label: prov.chatModel,
+            provider: prov.providerType || "custom",
+            contextWindow: 128_000,
+            costInPer1k: 5,
+            costOutPer1k: 15,
+            isConfigured: true,
+          });
+        }
+      }
+    } else if (activeProvider && activeProvider.isConfigured) {
       try {
         const available = await platformConfigService.fetchAvailableModels();
         if (available.success && available.models.length > 0) {
@@ -455,7 +513,17 @@ export default async function aiRoutes(app: FastifyInstance): Promise<void> {
   // Генеративный синтез системного промпта из контекста и URL целевой страницы
   // -------------------------------------------------------------------------
 
-  app.post("/generate-prompt", async (request, reply) => {
+  app.post(
+    "/generate-prompt",
+    {
+      config: {
+        rateLimit: {
+          max: 15,
+          timeWindow: "1 minute",
+        },
+      },
+    },
+    async (request, reply) => {
     let tenantId: string | undefined = request.tenant_id;
     if (!tenantId) {
       let token: string | undefined;
@@ -551,6 +619,12 @@ export default async function aiRoutes(app: FastifyInstance): Promise<void> {
       systemPrompt?: string;
       company_name_override?: string;
       companyNameOverride?: string;
+      consultant_source?: "manual" | "chat_widget";
+      consultantSource?: "manual" | "chat_widget";
+      consultant_name?: string;
+      consultantName?: string;
+      consultant_role?: string;
+      consultantRole?: string;
     } | undefined) ?? {};
 
     const agent = await queryOne<{
@@ -559,11 +633,12 @@ export default async function aiRoutes(app: FastifyInstance): Promise<void> {
       description?: string | null;
       system_prompt: string;
       company_name_override?: string | null;
+      consultant_source?: "manual" | "chat_widget" | null;
       consultant_name?: string | null;
       consultant_role?: string | null;
       wizard_config: Record<string, unknown> | null;
     }>(
-      `SELECT id, name, description, system_prompt, company_name_override, consultant_name, consultant_role, wizard_config
+      `SELECT id, name, description, system_prompt, company_name_override, consultant_source, consultant_name, consultant_role, wizard_config
        FROM ai_agents
        WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL`,
       [request.tenant_id, id],
@@ -654,16 +729,64 @@ export default async function aiRoutes(app: FastifyInstance): Promise<void> {
       tenantName ||
       "Компания";
 
-    const effectiveConsultantName =
-      (agent.consultant_name && agent.consultant_name.trim().length > 0 ? agent.consultant_name.trim() : null) ||
-      (wc.consultantName && wc.consultantName.trim().length > 0 ? wc.consultantName.trim() : null) ||
-      agent.name ||
-      "Консультант";
+    const effectiveConsultantSource =
+      body.consultant_source ??
+      body.consultantSource ??
+      agent.consultant_source ??
+      (wc.consultant_source as "manual" | "chat_widget" | undefined) ??
+      (wc.consultantSource as "manual" | "chat_widget" | undefined) ??
+      "manual";
 
-    const effectiveConsultantRole =
-      (agent.consultant_role && agent.consultant_role.trim().length > 0 ? agent.consultant_role.trim() : null) ||
-      (wc.consultantRole && wc.consultantRole.trim().length > 0 ? wc.consultantRole.trim() : null) ||
-      "онлайн-помощник";
+    const isWidgetSource = effectiveConsultantSource === "chat_widget";
+
+    let widgetConsultantName: string | undefined;
+    let widgetConsultantRole: string | undefined;
+
+    if (isWidgetSource) {
+      try {
+        const webchatAcc = await queryOne<{ label: string; credentials: Record<string, unknown> }>(
+          `SELECT label, credentials FROM channel_accounts
+           WHERE tenant_id = $1 AND channel = 'webchat' AND deleted_at IS NULL
+           ORDER BY CASE WHEN status = 'connected' THEN 0 ELSE 1 END, created_at ASC
+           LIMIT 1`,
+          [request.tenant_id],
+        );
+        if (webchatAcc?.credentials && typeof webchatAcc.credentials === "object") {
+          const creds = webchatAcc.credentials;
+          if (typeof creds.consultantName === "string" && creds.consultantName.trim().length > 0) {
+            widgetConsultantName = creds.consultantName.trim();
+          } else if (typeof creds.botName === "string" && creds.botName.trim().length > 0) {
+            widgetConsultantName = creds.botName.trim();
+          } else if (webchatAcc.label && webchatAcc.label.trim().length > 0) {
+            widgetConsultantName = webchatAcc.label.trim();
+          }
+
+          if (typeof creds.consultantRole === "string" && creds.consultantRole.trim().length > 0) {
+            widgetConsultantRole = creds.consultantRole.trim();
+          } else if (typeof creds.title === "string" && creds.title.trim().length > 0) {
+            widgetConsultantRole = creds.title.trim();
+          }
+        }
+      } catch (err) {
+        app.log.warn({ err, tenantId: request.tenant_id }, "Failed to fetch webchat account for prompt preview");
+      }
+    }
+
+    const bodyConsultantName =
+      (typeof body.consultant_name === "string" && body.consultant_name.trim().length > 0 ? body.consultant_name.trim() : null) ||
+      (typeof body.consultantName === "string" && body.consultantName.trim().length > 0 ? body.consultantName.trim() : null);
+
+    const bodyConsultantRole =
+      (typeof body.consultant_role === "string" && body.consultant_role.trim().length > 0 ? body.consultant_role.trim() : null) ||
+      (typeof body.consultantRole === "string" && body.consultantRole.trim().length > 0 ? body.consultantRole.trim() : null);
+
+    const effectiveConsultantName = isWidgetSource
+      ? (widgetConsultantName || bodyConsultantName || (agent.consultant_name && agent.consultant_name.trim().length > 0 ? agent.consultant_name.trim() : null) || (wc.consultantName && wc.consultantName.trim().length > 0 ? wc.consultantName.trim() : null) || agent.name || "Консультант")
+      : (bodyConsultantName || (agent.consultant_name && agent.consultant_name.trim().length > 0 ? agent.consultant_name.trim() : null) || (wc.consultantName && wc.consultantName.trim().length > 0 ? wc.consultantName.trim() : null) || agent.name || "Консультант");
+
+    const effectiveConsultantRole = isWidgetSource
+      ? (widgetConsultantRole || bodyConsultantRole || (agent.consultant_role && agent.consultant_role.trim().length > 0 ? agent.consultant_role.trim() : null) || (wc.consultantRole && wc.consultantRole.trim().length > 0 ? wc.consultantRole.trim() : null) || "Онлайн-консультант")
+      : (bodyConsultantRole || (agent.consultant_role && agent.consultant_role.trim().length > 0 ? agent.consultant_role.trim() : null) || (wc.consultantRole && wc.consultantRole.trim().length > 0 ? wc.consultantRole.trim() : null) || "онлайн-помощник");
 
     const effectiveBusinessNiche =
       (wc.businessNiche && wc.businessNiche.trim().length > 0 ? wc.businessNiche.trim() : null) ||
@@ -939,6 +1062,7 @@ export default async function aiRoutes(app: FastifyInstance): Promise<void> {
       mimeType: "text/markdown",
       text: extraction.structuredMarkdown,
       category: "website",
+      sourceUrl: url,
     });
 
     return reply.status(201).send({
@@ -1101,8 +1225,14 @@ export default async function aiRoutes(app: FastifyInstance): Promise<void> {
     });
   });
 
+  const crmStatsQuerySchema = z.object({
+    agent_id: z.string().uuid().optional(),
+  });
+
   app.get("/knowledge/crm-stats", { onRequest: readAgents }, async (request, reply) => {
-    const stats = await knowledgeSynthesizerService.getCrmStats(request.tenant_id);
+    const queryParams = crmStatsQuerySchema.safeParse(request.query);
+    const agentId = queryParams.success ? queryParams.data.agent_id : undefined;
+    const stats = await knowledgeSynthesizerService.getCrmStats(request.tenant_id, agentId);
     return reply.send({ data: stats });
   });
 
@@ -1110,6 +1240,66 @@ export default async function aiRoutes(app: FastifyInstance): Promise<void> {
     const { id } = agentParams.parse(request.params);
     const result = await knowledgeSynthesizerService.synthesizeFromCrm(request.tenant_id, id);
     return reply.status(201).send({ data: result });
+  });
+
+  // Паспорт компании (Human-in-the-loop Company Profile Summary)
+  app.get("/agents/:id/company-profile", { onRequest: readAgents }, async (request, reply) => {
+    const { id } = agentParams.parse(request.params);
+    const agent = await queryOne<{
+      company_profile_summary: string | null;
+      company_profile_approved: boolean;
+      company_profile_approved_at: Date | null;
+    }>(
+      `SELECT company_profile_summary, company_profile_approved, company_profile_approved_at
+       FROM ai_agents
+       WHERE id = $1 AND tenant_id = $2`,
+      [id, request.tenant_id],
+    );
+
+    if (!agent) {
+      throw new AppError(404, "AGENT_NOT_FOUND", "Агент не найден");
+    }
+
+    return reply.send({
+      data: {
+        summary: agent.company_profile_summary,
+        isApproved: Boolean(agent.company_profile_approved),
+        approvedAt: agent.company_profile_approved_at,
+      },
+    });
+  });
+
+  app.post("/agents/:id/company-profile/synthesize", { onRequest: writeAgents }, async (request, reply) => {
+    const { id } = agentParams.parse(request.params);
+    const body = z
+      .object({
+        customText: z.string().optional(),
+      })
+      .optional()
+      .parse(request.body ?? {});
+
+    const result = await knowledgeSynthesizerService.synthesizeCompanyProfile({
+      tenantId: request.tenant_id,
+      agentId: id,
+      customText: body?.customText,
+    });
+    return reply.status(200).send({ data: result });
+  });
+
+  app.post("/agents/:id/company-profile/approve", { onRequest: writeAgents }, async (request, reply) => {
+    const { id } = agentParams.parse(request.params);
+    const body = z
+      .object({
+        summary: z.string().min(1, "Текст паспорта компании не может быть пустым"),
+      })
+      .parse(request.body);
+
+    const result = await knowledgeSynthesizerService.approveCompanyProfile({
+      tenantId: request.tenant_id,
+      agentId: id,
+      summary: body.summary,
+    });
+    return reply.status(200).send({ data: result });
   });
 
   app.post("/agents/:id/knowledge/import-whatsapp", { onRequest: writeAgents }, async (request, reply) => {

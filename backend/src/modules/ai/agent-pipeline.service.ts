@@ -14,12 +14,14 @@ import { KnowledgeBaseService } from "./knowledge.service.js";
 import { SalesLearnService } from "./sales-learn.service.js";
 import type { WizardConfig } from "./ai.types.js";
 import { isPlaceholderName } from "../crm/identity-resolution.js";
+import { analyzePhoneInText } from "../crm/channel-identity.js";
 import { aiTraceLogger } from "./ai-trace-logger.js";
 import {
   MessageRefinerService,
   normalizeChannelType,
   getChannelLimit,
 } from "./message-refiner.service.js";
+import { detectMessageLanguage } from "./language-detector.js";
 
 // ---------------------------------------------------------------------------
 // Пайплайн ответа агента на входящее сообщение клиента.
@@ -44,7 +46,7 @@ import {
 const MIN_BALANCE_KOPECKS = 100;
 
 /** Модель по умолчанию, если у агента указана незнакомая. */
-const FALLBACK_MODEL: AiModelId = "gemini-3.5-flash-lite";
+const FALLBACK_MODEL: AiModelId = "glm-4.5";
 
 /**
  * Соответствие моделей каталога идентификаторам шлюза.
@@ -94,6 +96,9 @@ interface AgentRow {
   consultant_role?: string | null;
   fallback_models?: string[] | null;
   knowledge_base_md?: string | null;
+  company_profile_summary?: string | null;
+  company_profile_approved?: boolean | null;
+  company_profile_approved_at?: Date | string | null;
   feedback_learning_enabled?: boolean | null;
   wizard_config: WizardConfig | null;
 }
@@ -140,7 +145,9 @@ export class AgentPipelineService {
       `SELECT a.id, a.name, a.model, a.status, a.mode, a.temperature,
               a.max_tokens, a.system_prompt, a.company_name_override,
               a.consultant_source, a.consultant_name, a.consultant_role,
-              a.fallback_models, a.knowledge_base_md, a.feedback_learning_enabled, a.wizard_config
+              a.fallback_models, a.knowledge_base_md, a.company_profile_summary,
+              a.company_profile_approved, a.company_profile_approved_at,
+              a.feedback_learning_enabled, a.wizard_config
        FROM ai_agent_channel_bindings b
        JOIN ai_agents a ON a.id = b.agent_id
        WHERE b.tenant_id = $1
@@ -167,6 +174,12 @@ export class AgentPipelineService {
     text: string;
     channelType?: string;
     dealId?: string;
+    pageContext?: {
+      pageUrl?: string;
+      pageTitle?: string;
+      pathname?: string;
+      referrer?: string;
+    };
   }): Promise<PipelineOutcome> {
     // 0. Channel Gate: если канал не привязан к агенту (чекбокс снят или привязка удалена),
     // немедленно прерываем обработку без обращения к LLM и без списания токенов.
@@ -182,9 +195,13 @@ export class AgentPipelineService {
       return { kind: "no_agent" };
     }
 
-    // Отвечает только `autoreply`. `suggester` готовит черновики оператору, и
-    // отправлять их клиенту напрямую означало бы игнорировать выбор настройки.
-    if (agent.status !== "active" || agent.mode !== "autoreply") {
+    // Отвечает `autoreply`. В онлайн-чате на сайте агент также отвечает при `suggester`
+    // (в публичном виджете на сайте операторских черновиков не существует, посетитель ждет ответа подключенного бота).
+    // Только `disabled` или `status === 'paused'` блокируют ответ на сайте.
+    const isWebchat = input.channelType === "онлайн-чат на сайте";
+    const isModeAllowed = agent.mode === "autoreply" || (isWebchat && agent.mode !== "disabled");
+
+    if (agent.status !== "active" || !isModeAllowed || agent.mode === "disabled") {
       aiTraceLogger.traceEvent("ai:prepare_reply:blocked", {
         gate: "mode_gate",
         agentId: agent.id,
@@ -348,7 +365,7 @@ export class AgentPipelineService {
               profileParts.push(`Имя клиента: ${fullName}`);
               profileParts.push(`Имя клиента УЖЕ известно (${contactRow.first_name}). Обязательно обращайся к нему по имени и КАТЕГОРИЧЕСКИ НЕ СПРАШИВАЙ его имя повторно!`);
             } else {
-              profileParts.push(`Имя клиента пока неизвестно. Представься сам (Здравствуйте! Меня зовут {{consultant.name}}, менеджер {{tenant.name}}) и вежливо спроси: «Подскажите, как могу к вам обращаться?».`);
+              profileParts.push(`Имя клиента пока неизвестно. Представься сам на языке клиента (в русском: «Здравствуйте! Меня зовут {{consultant.name}}, менеджер {{tenant.name}}», в английском: "Hello! My name is {{consultant.name}}, manager at {{tenant.name}}") и вежливо спроси суть его задачи на языке клиента: «Подскажите, какой вопрос хотите решить?» / "How can I help you today?". Не трать отдельный вопрос на выяснение имени клиента.`);
             }
             if (contactRow.phone) profileParts.push(`Телефон: ${contactRow.phone}`);
             if (contactRow.notes && contactRow.notes.trim()) profileParts.push(`Заметки менеджера: ${contactRow.notes.trim()}`);
@@ -397,12 +414,40 @@ export class AgentPipelineService {
       }
     }
 
+    const rawUserText = input.text.trim();
+    // Очищаем историческое загрязнение [Пользователь на странице: ...] из пользовательского текста
+    const cleanedUserText = rawUserText.replace(/^\[Пользователь на странице:\s*[^\]]+\]\s*/i, "").trim();
+    const effectiveUserText = cleanedUserText.length > 0 ? cleanedUserText : rawUserText;
+
+    const extractedUrlMatch = rawUserText.match(/^\[Пользователь на странице:\s*([^\]]+)\]/i);
+    const matchedUrl = extractedUrlMatch?.[1]?.trim();
+    const effectivePageContext = {
+      ...input.pageContext,
+      pageUrl: input.pageContext?.pageUrl || matchedUrl || undefined,
+    };
+
+    // Сопоставляем контекст страницы с документами базы знаний агента
+    let matchedDoc: { id: string; filename: string; sourceUrl: string | null; matchReason: string; confidence: number } | null = null;
+    if (effectivePageContext.pageUrl || effectivePageContext.pageTitle || effectivePageContext.pathname) {
+      try {
+        matchedDoc = await this.knowledge.findDocumentByPageContext({
+          tenantId: input.tenantId,
+          agentId: agent.id,
+          pageUrl: effectivePageContext.pageUrl,
+          pageTitle: effectivePageContext.pageTitle,
+          pathname: effectivePageContext.pathname,
+        });
+      } catch (err) {
+        this.log.warn({ err, agentId: agent.id }, "Failed to find document by page context");
+      }
+    }
+
     const recentUserContext = conversationHistory
       .filter((m) => m.role === "user")
       .map((m) => m.content)
       .slice(-2)
       .join(" ");
-    const searchQuestion = recentUserContext ? `${recentUserContext} ${input.text}` : input.text;
+    const searchQuestion = recentUserContext ? `${recentUserContext} ${effectiveUserText}` : effectiveUserText;
 
     // Параллельный 4-слойный поиск: база знаний + закрытые сделки CRM + имя компании
     const [contextChunks, salesExamples, tenantRow] = await Promise.all([
@@ -411,6 +456,7 @@ export class AgentPipelineService {
           tenantId: input.tenantId,
           agentId: agent.id,
           question: searchQuestion,
+          priorityDocumentId: matchedDoc?.id,
         })
         .catch((error: unknown) => {
           this.log.warn(
@@ -492,12 +538,42 @@ export class AgentPipelineService {
       wc?.consultant_source === "chat_widget" ||
       wc?.consultantSource === "chat_widget";
 
+    if (isWidgetSource && !widgetConsultantName) {
+      try {
+        const webchatAcc = await queryOne<{ label: string; credentials: Record<string, unknown> }>(
+          `SELECT label, credentials FROM channel_accounts
+           WHERE tenant_id = $1 AND channel = 'webchat' AND deleted_at IS NULL
+           ORDER BY CASE WHEN status = 'connected' THEN 0 ELSE 1 END, created_at ASC
+           LIMIT 1`,
+          [input.tenantId],
+        );
+        if (webchatAcc?.credentials && typeof webchatAcc.credentials === "object") {
+          const creds = webchatAcc.credentials;
+          if (typeof creds.consultantName === "string" && creds.consultantName.trim().length > 0) {
+            widgetConsultantName = creds.consultantName.trim();
+          } else if (typeof creds.botName === "string" && creds.botName.trim().length > 0) {
+            widgetConsultantName = creds.botName.trim();
+          } else if (webchatAcc.label && webchatAcc.label.trim().length > 0) {
+            widgetConsultantName = webchatAcc.label.trim();
+          }
+
+          if (typeof creds.consultantRole === "string" && creds.consultantRole.trim().length > 0) {
+            widgetConsultantRole = creds.consultantRole.trim();
+          } else if (typeof creds.title === "string" && creds.title.trim().length > 0) {
+            widgetConsultantRole = creds.title.trim();
+          }
+        }
+      } catch (err) {
+        this.log.warn({ err, tenantId: input.tenantId }, "Failed to fetch webchat account for widget consultant");
+      }
+    }
+
     const effectiveConsultantName = isWidgetSource
       ? (widgetConsultantName || agent.consultant_name || wc?.consultantName || "Консультант")
       : (agent.consultant_name || wc?.consultantName || widgetConsultantName || "Консультант");
 
     const effectiveConsultantRole = isWidgetSource
-      ? (widgetConsultantRole || agent.consultant_role || wc?.consultantRole || "менеджер")
+      ? (widgetConsultantRole || agent.consultant_role || wc?.consultantRole || "Онлайн-консультант")
       : (agent.consultant_role || wc?.consultantRole || widgetConsultantRole || "менеджер");
 
     const variables: Record<string, string> = {
@@ -513,6 +589,16 @@ export class AgentPipelineService {
       variables["contact.name"] = knownContactName;
     }
 
+    if (effectivePageContext.pageUrl) {
+      variables["current_page.url"] = effectivePageContext.pageUrl;
+    }
+    if (effectivePageContext.pageTitle) {
+      variables["current_page.title"] = effectivePageContext.pageTitle;
+    }
+    if (matchedDoc) {
+      variables["current_page.topic"] = matchedDoc.filename;
+    }
+
     if (wc) {
       if (wc.businessNiche) variables["business.niche"] = wc.businessNiche;
       if (wc.clientProfile || (wc as Record<string, unknown>).client_profile) {
@@ -523,9 +609,26 @@ export class AgentPipelineService {
       if (wc.handoffSpecialist) variables["handoff.specialist"] = wc.handoffSpecialist;
     }
 
+    let currentPageContextBlock = "";
+    if (effectivePageContext.pageUrl || effectivePageContext.pageTitle || matchedDoc) {
+      const lines: string[] = ["<current_page_context>"];
+      lines.push("Посетитель сайта сейчас находится на странице:");
+      if (effectivePageContext.pageUrl) lines.push(`- URL страницы: ${effectivePageContext.pageUrl}`);
+      if (effectivePageContext.pageTitle) lines.push(`- Заголовок страницы: ${effectivePageContext.pageTitle}`);
+      if (matchedDoc) lines.push(`- Связанный раздел / документ базы знаний: «${matchedDoc.filename}»`);
+      lines.push("");
+      lines.push("ПРАВИЛА ЗАЗЕМЛЕНИЯ (GROUNDING):");
+      lines.push("1. Твои ответы, презентация программ и рекомендации должны строго соответствовать тематике ЭТОЙ страницы.");
+      lines.push("2. Если клиент спрашивает «на какой я странице?», «что тут написано?», «какая программа?», «дай pdf/расчет» — отвечай ИМЕННО по тематике текущей страницы и предлагай материалы именно по ней.");
+      lines.push("3. Если в URL содержится техническое название, но заголовок и содержание страницы явно посвящены другой программе/услуге (например, клонированный лендинг), безусловный приоритет имеет ЗАГОЛОВОК и содержание документа, а не фрагмент URL.");
+      lines.push("</current_page_context>");
+      currentPageContextBlock = lines.join("\n");
+    }
+
     const systemPrompt = buildSystemPrompt({
       agentPrompt: agent.system_prompt,
       knowledgeBaseMd: agent.knowledge_base_md || "",
+      approvedCompanySummary: agent.company_profile_approved && agent.company_profile_summary ? agent.company_profile_summary : undefined,
       contextChunks: contextChunks.map((hit) => ({
         content: hit.content,
         filename: hit.filename,
@@ -536,12 +639,15 @@ export class AgentPipelineService {
         agentReply: ex.agentReply,
       })),
       contactProfile: contactProfileContext,
+      currentPageContext: currentPageContextBlock,
     });
 
     try {
       const fallbackList = [
         ...(agent.fallback_models ?? []),
         ...(wc?.fallback_models ?? wc?.fallbackModels ?? []),
+        "gemini-3.5-flash",
+        "gemini-3.5-flash-lite",
       ].filter((m): m is string => typeof m === "string" && m.trim().length > 0);
 
       aiTraceLogger.traceEvent("ai:prepare_reply:start", {
@@ -552,7 +658,7 @@ export class AgentPipelineService {
         contactId: contactId ?? null,
         chatId: input.chatId,
         channelType: input.channelType ?? "unknown",
-        incomingMessage: input.text,
+        incomingMessage: effectiveUserText,
         model,
         ragChunksCount: contextChunks.length,
         ragChunks: contextChunks.map((c) => ({
@@ -561,6 +667,9 @@ export class AgentPipelineService {
           similarity: Math.max(0, 1 - c.distance),
           preview: c.content.slice(0, 150),
         })),
+        matchedDoc: matchedDoc ? { id: matchedDoc.id, filename: matchedDoc.filename, matchReason: matchedDoc.matchReason } : null,
+        currentPageUrl: effectivePageContext.pageUrl,
+        currentPageTitle: effectivePageContext.pageTitle,
         fewShotCount: salesExamples.length,
         historyDepth: conversationHistory.length,
         systemPromptLength: systemPrompt.length,
@@ -578,17 +687,46 @@ export class AgentPipelineService {
         })),
       });
 
-      const userContent = retrievedFacts
-        ? `${retrievedFacts}\n\n${input.text}`
-        : input.text;
+      const userLang = detectMessageLanguage(effectiveUserText, {
+        pageUrl: effectivePageContext.pageUrl,
+        pageTitle: effectivePageContext.pageTitle,
+      });
+
+      // Собираем сообщения для чат-модели с поддержкой роли system для переключения языка
+      const chatMessages: Array<{ role: "system" | "user" | "assistant"; content: string }> = [
+        { role: "system", content: systemPrompt },
+        ...conversationHistory,
+      ];
+
+      // Динамический переключатель языка при смене языка в ходе диалога:
+      // Если клиент переключился на другой язык относительно предыдущей истории,
+      // вставляем явную директиву, предотвращающую авторегрессионную инерцию.
+      const historyHasDifferentLanguage = conversationHistory.some((m) => {
+        if (userLang.lang === "en") return /[\u0400-\u04FF]/.test(m.content);
+        if (userLang.lang === "ru") return /[a-zA-Z]{4,}/.test(m.content);
+        return false;
+      });
+
+      if (historyHasDifferentLanguage && userLang.lang !== "other") {
+        chatMessages.push({
+          role: "system",
+          content: `[LANGUAGE SWITCH DIRECTIVE]: The user's incoming message is in ${userLang.label.toUpperCase()}. Even though previous turns were in another language, you MUST respond to this message strictly in ${userLang.label.toUpperCase()}.`,
+        });
+      }
+
+      let userContent = retrievedFacts
+        ? `${retrievedFacts}\n\n[USER INCOMING MESSAGE]:\n${effectiveUserText}`
+        : `[USER INCOMING MESSAGE]:\n${effectiveUserText}`;
+
+      if (userLang.directive) {
+        userContent += `\n\n[CRITICAL LANGUAGE DIRECTIVE]: ${userLang.directive}`;
+      }
+
+      chatMessages.push({ role: "user", content: userContent });
 
       const completion = await this.chat.complete({
         model: GATEWAY_MODEL[model] ?? model,
-        messages: [
-          { role: "system", content: systemPrompt },
-          ...conversationHistory,
-          { role: "user", content: userContent },
-        ],
+        messages: chatMessages,
         temperature: Number(agent.temperature),
         maxTokens: agent.max_tokens,
         jsonMode: true,
@@ -598,22 +736,118 @@ export class AgentPipelineService {
 
       const reply = parseAgentReply(completion.content);
 
-      // Серверный предохранитель от преждевременного отключения бота (Узел 5):
-      // Если модель выставила handoff_required: true, но клиент еще не сообщил телефон
-      // и не требовал оператора/человека (бот просто задал уточняющий вопрос или спросил номер),
-      // предотвращаем ложную эскалацию, чтобы бот не уходил в 24-часовую заморозку.
-      if (reply !== null && reply.handoff_required) {
-        const phoneRegex = /(?:\+7|8)[\s\-()]*\d{3}[\s\-()]*\d{3}[\s\-()]*\d{2}[\s\-()]*\d{2}|\b\d{10,11}\b/;
-        const escalationRegex = /(?:человек|оператор|менеджер|живой|позови|соедини|переведи|специалист|претензи|жалоб|верните деньги|юрист|суд)/i;
-        const hasPhoneInMessage = phoneRegex.test(input.text);
-        const hasEscalationIntent = escalationRegex.test(input.text);
+      // Серверный предохранитель от преждевременного отключения бота и ложной фиксации контактов (Узел 5):
+      // 1. Если клиент ввел фиктивный/тестовый номер (+79111111111, все одинаковые цифры) — жестко блокируем
+      // и запрашиваем реальный номер.
+      // 2. Если модель выставила handoff_required: true, но клиент еще не сообщил валидный номер телефона
+      // и не требовал оператора/человека — предотвращаем ложную эскалацию.
+      // 3. Если модель галлюцинирует («номер зафиксировал / передал специалисту»), но клиент ввел
+      // неполный или ошибочный номер — перехватываем и заменяем на вежливую просьбу исправить номер.
+      if (reply !== null) {
+        const phoneAnalysis = analyzePhoneInText(effectiveUserText);
+        const hasValidPhoneInMessage = phoneAnalysis.isValid && phoneAnalysis.phone !== null;
+        const escalationRegex = /(?:человек|оператор|менеджер|живой|позови|соедини|переведи|претензи|жалоб|верните деньги|юрист|суд)/i;
+        const hasEscalationIntent = escalationRegex.test(effectiveUserText);
 
-        if (!hasPhoneInMessage && !hasKnownPhone && !hasEscalationIntent) {
+        // Проверяем, не утверждает ли ответ бота, что номер записан / заявка передана
+        const phoneConfirmationRegex = /(?:номер\s+(?:зафиксировал|записал|принял|сохранен)|(?:зафиксировал|записал|принял)\s+номер|передал(?:\s+в\s+работу)?\s+(?:старшему|специалист|коллег)|коллега\s+свяжется|специалист\s+свяжется|набер[её]т(?:\s+вам)?)/i;
+        const replyClaimsPhoneRecorded = reply.messages.some((msg) => phoneConfirmationRegex.test(msg));
+
+        if (phoneAnalysis.hasAttempt && phoneAnalysis.issue === "fake_number") {
           this.log.warn(
-            { agentId: agent.id, dealId: input.dealId, text: input.text },
-            "[AgentPipeline] Prevented premature handoff_required: client has not provided phone and did not request escalation",
+            { agentId: agent.id, dealId: input.dealId, text: effectiveUserText, candidate: phoneAnalysis.rawCandidate },
+            "[AgentPipeline] Rejected fake/dummy phone number, asking for valid contact",
           );
           reply.handoff_required = false;
+          reply.session_pause = false;
+          reply.messages = [
+            "Похоже, указан тестовый или некорректный номер телефона. Пожалуйста, укажите ваш действующий номер для связи со специалистом.",
+          ];
+        } else if (!hasValidPhoneInMessage && !hasKnownPhone && !hasEscalationIntent) {
+          if (reply.handoff_required) {
+            this.log.warn(
+              { agentId: agent.id, dealId: input.dealId, text: effectiveUserText, issue: phoneAnalysis.issue },
+              "[AgentPipeline] Prevented premature handoff_required: client has not provided valid phone and did not request escalation",
+            );
+            reply.handoff_required = false;
+          }
+
+          if (replyClaimsPhoneRecorded) {
+            let correctionMessage: string;
+            if (phoneAnalysis.hasAttempt) {
+              if (phoneAnalysis.issue === "too_short") {
+                correctionMessage = "Похоже, в номере опечатка — не хватает цифр (для связи со специалистом нужен полный 11-значный номер). Пожалуйста, проверьте и напишите верный номер телефона.";
+              } else if (phoneAnalysis.issue === "too_long") {
+                correctionMessage = "Похоже, в номере опечатка — указаны лишние цифры. Пожалуйста, проверьте и напишите верный номер телефона.";
+              } else {
+                correctionMessage = "Похоже, в номере опечатка. Пожалуйста, проверьте и напишите правильный номер телефона для связи.";
+              }
+            } else {
+              correctionMessage = "Подскажите, на какой номер специалист сможет перезвонить вам для детального разбора ситуации?";
+            }
+
+            this.log.warn(
+              {
+                agentId: agent.id,
+                dealId: input.dealId,
+                inputText: effectiveUserText,
+                originalReply: reply.messages,
+                correctionMessage,
+              },
+              "[AgentPipeline] Intercepted false phone recording claim on invalid phone input; replaced with phone correction prompt",
+            );
+
+            reply.messages = [correctionMessage];
+            reply.handoff_required = false;
+          }
+        }
+
+        // Гарантия отсутствия дуплетов (SLA: 1 логическое сообщение на 1 входящее):
+        // Если модель разбила ответ на несколько частей, объединяем в одну связную реплику.
+        if (reply.messages.length > 1) {
+          reply.messages = [reply.messages.join(" ")];
+        }
+
+        // Серверный предохранитель Language Mirroring (Defense-in-depth):
+        // Если клиент написал на английском/латинице, а модель ответила на русском (кириллица),
+        // или наоборот — автоматически переводим ответ в целевой язык клиента перед отправкой.
+        const replyHasCyrillic = reply.messages.some((m) => /[\u0400-\u04FF]/.test(m));
+        const replyHasLatin = reply.messages.some((m) => /[a-zA-Z]{3,}/.test(m));
+
+        if (userLang.lang === "en" && replyHasCyrillic) {
+          this.log.warn(
+            { agentId: agent.id, userText: effectiveUserText, originalMessages: reply.messages },
+            "[AgentPipeline] Language guard triggered: user asked in English but agent replied in Russian. Auto-translating to English...",
+          );
+          try {
+            const translated = await this.translateMessages({
+              messages: reply.messages,
+              targetLanguage: "natural English",
+              tenantId: input.tenantId,
+            });
+            if (translated && translated.length > 0) {
+              reply.messages = translated;
+            }
+          } catch (translateErr) {
+            this.log.error({ err: translateErr }, "[AgentPipeline] Failed to auto-translate language mismatch");
+          }
+        } else if (userLang.lang === "ru" && !replyHasCyrillic && replyHasLatin) {
+          this.log.warn(
+            { agentId: agent.id, userText: effectiveUserText, originalMessages: reply.messages },
+            "[AgentPipeline] Language guard triggered: user asked in Russian but agent replied in English. Auto-translating to Russian...",
+          );
+          try {
+            const translated = await this.translateMessages({
+              messages: reply.messages,
+              targetLanguage: "живой русский язык",
+              tenantId: input.tenantId,
+            });
+            if (translated && translated.length > 0) {
+              reply.messages = translated;
+            }
+          } catch (translateErr) {
+            this.log.error({ err: translateErr }, "[AgentPipeline] Failed to auto-translate language mismatch");
+          }
         }
       }
 
@@ -630,7 +864,7 @@ export class AgentPipelineService {
             originalMessage: msg,
             channelLimit,
             channelType,
-            contextBrief: input.text,
+            contextBrief: effectiveUserText,
             tenantId: input.tenantId,
           });
           refinedMessages.push(refinedResult.refinedMessage);
@@ -805,6 +1039,12 @@ export class AgentPipelineService {
     message: string;
     history?: Array<{ role: "user" | "assistant"; content: string }>;
     channelType?: string;
+    pageContext?: {
+      pageUrl?: string;
+      pageTitle?: string;
+      pathname?: string;
+      referrer?: string;
+    };
   }): Promise<{ reply: string; messages: string[]; tokens: number; latencyMs: number }> {
     const agent = await queryOne<AgentRow>(
       `SELECT a.id, a.name, a.model, a.status, a.mode, a.temperature,
@@ -823,12 +1063,39 @@ export class AgentPipelineService {
       throw new Error("Агент не найден или удалён");
     }
 
+    const rawMessage = input.message.trim();
+    const cleanMessage = rawMessage.replace(/^\[Пользователь на странице:\s*[^\]]+\]\s*/i, "").trim();
+    const effectiveMessage = cleanMessage.length > 0 ? cleanMessage : rawMessage;
+
+    const extractedUrlMatch = rawMessage.match(/^\[Пользователь на странице:\s*([^\]]+)\]/i);
+    const matchedUrl = extractedUrlMatch?.[1]?.trim();
+    const effectivePageContext = {
+      ...input.pageContext,
+      pageUrl: input.pageContext?.pageUrl || matchedUrl || undefined,
+    };
+
+    let matchedDoc: { id: string; filename: string; sourceUrl: string | null; matchReason: string; confidence: number } | null = null;
+    if (effectivePageContext.pageUrl || effectivePageContext.pageTitle || effectivePageContext.pathname) {
+      try {
+        matchedDoc = await this.knowledge.findDocumentByPageContext({
+          tenantId: input.tenantId,
+          agentId: agent.id,
+          pageUrl: effectivePageContext.pageUrl,
+          pageTitle: effectivePageContext.pageTitle,
+          pathname: effectivePageContext.pathname,
+        });
+      } catch (err) {
+        this.log.warn({ err, agentId: agent.id }, "Failed to find document by page context in test chat");
+      }
+    }
+
     const [contextChunks, salesExamples, tenantRow] = await Promise.all([
       this.knowledge
         .search({
           tenantId: input.tenantId,
           agentId: agent.id,
-          question: input.message,
+          question: effectiveMessage,
+          priorityDocumentId: matchedDoc?.id,
         })
         .catch((error: unknown) => {
           this.log.warn({ error, agentId: agent.id }, "Knowledge search failed in test chat");
@@ -837,7 +1104,7 @@ export class AgentPipelineService {
       this.salesLearn
         .findRelevantSalesExamples({
           tenantId: input.tenantId,
-          query: input.message,
+          query: effectiveMessage,
           limit: 2,
         })
         .catch(() => []),
@@ -855,15 +1122,51 @@ export class AgentPipelineService {
       (tenantRow?.name && tenantRow.name.trim().length > 0 ? tenantRow.name.trim() : null) ||
       "Компания";
 
-    const effectiveConsultantName =
-      agent.consultant_name ||
-      wc?.consultantName ||
-      "Консультант";
+    const isWidgetSource =
+      agent.consultant_source === "chat_widget" ||
+      wc?.consultant_source === "chat_widget" ||
+      wc?.consultantSource === "chat_widget";
 
-    const effectiveConsultantRole =
-      agent.consultant_role ||
-      wc?.consultantRole ||
-      "менеджер";
+    let widgetConsultantName: string | undefined;
+    let widgetConsultantRole: string | undefined;
+
+    if (isWidgetSource) {
+      try {
+        const webchatAcc = await queryOne<{ label: string; credentials: Record<string, unknown> }>(
+          `SELECT label, credentials FROM channel_accounts
+           WHERE tenant_id = $1 AND channel = 'webchat' AND deleted_at IS NULL
+           ORDER BY CASE WHEN status = 'connected' THEN 0 ELSE 1 END, created_at ASC
+           LIMIT 1`,
+          [input.tenantId],
+        );
+        if (webchatAcc?.credentials && typeof webchatAcc.credentials === "object") {
+          const creds = webchatAcc.credentials;
+          if (typeof creds.consultantName === "string" && creds.consultantName.trim().length > 0) {
+            widgetConsultantName = creds.consultantName.trim();
+          } else if (typeof creds.botName === "string" && creds.botName.trim().length > 0) {
+            widgetConsultantName = creds.botName.trim();
+          } else if (webchatAcc.label && webchatAcc.label.trim().length > 0) {
+            widgetConsultantName = webchatAcc.label.trim();
+          }
+
+          if (typeof creds.consultantRole === "string" && creds.consultantRole.trim().length > 0) {
+            widgetConsultantRole = creds.consultantRole.trim();
+          } else if (typeof creds.title === "string" && creds.title.trim().length > 0) {
+            widgetConsultantRole = creds.title.trim();
+          }
+        }
+      } catch (err) {
+        this.log.warn({ err, tenantId: input.tenantId }, "Failed to fetch webchat account for widget consultant in test chat");
+      }
+    }
+
+    const effectiveConsultantName = isWidgetSource
+      ? (widgetConsultantName || agent.consultant_name || wc?.consultantName || "Консультант")
+      : (agent.consultant_name || wc?.consultantName || widgetConsultantName || "Консультант");
+
+    const effectiveConsultantRole = isWidgetSource
+      ? (widgetConsultantRole || agent.consultant_role || wc?.consultantRole || "Онлайн-консультант")
+      : (agent.consultant_role || wc?.consultantRole || widgetConsultantRole || "менеджер");
 
     const variables: Record<string, string> = {
       "tenant.name": effectiveTenantName,
@@ -874,6 +1177,16 @@ export class AgentPipelineService {
       "current_time": new Date().toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" }),
     };
 
+    if (effectivePageContext.pageUrl) {
+      variables["current_page.url"] = effectivePageContext.pageUrl;
+    }
+    if (effectivePageContext.pageTitle) {
+      variables["current_page.title"] = effectivePageContext.pageTitle;
+    }
+    if (matchedDoc) {
+      variables["current_page.topic"] = matchedDoc.filename;
+    }
+
     if (wc) {
       if (wc.businessNiche) variables["business.niche"] = wc.businessNiche;
       if (wc.clientProfile || (wc as Record<string, unknown>).client_profile) {
@@ -882,6 +1195,22 @@ export class AgentPipelineService {
       if (wc.targetAction) variables["target.action"] = wc.targetAction;
       if (wc.constraints) variables["constraints"] = wc.constraints;
       if (wc.handoffSpecialist) variables["handoff.specialist"] = wc.handoffSpecialist;
+    }
+
+    let currentPageContextBlock = "";
+    if (effectivePageContext.pageUrl || effectivePageContext.pageTitle || matchedDoc) {
+      const lines: string[] = ["<current_page_context>"];
+      lines.push("Посетитель сайта сейчас находится на странице:");
+      if (effectivePageContext.pageUrl) lines.push(`- URL страницы: ${effectivePageContext.pageUrl}`);
+      if (effectivePageContext.pageTitle) lines.push(`- Заголовок страницы: ${effectivePageContext.pageTitle}`);
+      if (matchedDoc) lines.push(`- Связанный раздел / документ базы знаний: «${matchedDoc.filename}»`);
+      lines.push("");
+      lines.push("ПРАВИЛА ЗАЗЕМЛЕНИЯ (GROUNDING):");
+      lines.push("1. Твои ответы, презентация программ и рекомендации должны строго соответствовать тематике ЭТОЙ страницы.");
+      lines.push("2. Если клиент спрашивает «на какой я странице?», «что тут написано?», «какая программа?», «дай pdf/расчет» — отвечай ИМЕННО по тематике текущей страницы и предлагай материалы именно по ней.");
+      lines.push("3. Если в URL содержится техническое название, но заголовок и содержание страницы явно посвящены другой программе/услуге (например, клонированный лендинг), безусловный приоритет имеет ЗАГОЛОВОК и содержание документа, а не фрагмент URL.");
+      lines.push("</current_page_context>");
+      currentPageContextBlock = lines.join("\n");
     }
 
     const systemPrompt = buildSystemPrompt({
@@ -896,6 +1225,7 @@ export class AgentPipelineService {
         customerQuery: ex.customerQuery,
         agentReply: ex.agentReply,
       })),
+      currentPageContext: currentPageContextBlock,
     });
 
     const model = isAiModelId(agent.model) ? agent.model : FALLBACK_MODEL;
@@ -923,9 +1253,18 @@ export class AgentPipelineService {
       })),
     });
 
-    const userMessageContent = retrievedFacts
-      ? `${retrievedFacts}\n\n${input.message}`
-      : input.message;
+    const userLang = detectMessageLanguage(effectiveMessage, {
+      pageUrl: effectivePageContext.pageUrl,
+      pageTitle: effectivePageContext.pageTitle,
+    });
+
+    let userMessageContent = retrievedFacts
+      ? `${retrievedFacts}\n\n[USER INCOMING MESSAGE]:\n${effectiveMessage}`
+      : `[USER INCOMING MESSAGE]:\n${effectiveMessage}`;
+
+    if (userLang.directive) {
+      userMessageContent += `\n\n[CRITICAL LANGUAGE DIRECTIVE]: ${userLang.directive}`;
+    }
 
     chatMessages.push({ role: "user", content: userMessageContent });
 
@@ -993,6 +1332,39 @@ export class AgentPipelineService {
     }
 
     if (messages.length > 0) {
+      const replyHasCyrillic = messages.some((m) => /[\u0400-\u04FF]/.test(m));
+      const replyHasLatin = messages.some((m) => /[a-zA-Z]{3,}/.test(m));
+
+      if (userLang.lang === "en" && replyHasCyrillic) {
+        try {
+          const translated = await this.translateMessages({
+            messages,
+            targetLanguage: "natural English",
+            tenantId: input.tenantId,
+          });
+          if (translated && translated.length > 0) {
+            messages = translated;
+          }
+        } catch (translateErr) {
+          this.log.error({ err: translateErr }, "[AgentPipeline] Failed to auto-translate language mismatch in test chat");
+        }
+      } else if (userLang.lang === "ru" && !replyHasCyrillic && replyHasLatin) {
+        try {
+          const translated = await this.translateMessages({
+            messages,
+            targetLanguage: "живой русский язык",
+            tenantId: input.tenantId,
+          });
+          if (translated && translated.length > 0) {
+            messages = translated;
+          }
+        } catch (translateErr) {
+          this.log.error({ err: translateErr }, "[AgentPipeline] Failed to auto-translate language mismatch in test chat");
+        }
+      }
+    }
+
+    if (messages.length > 0) {
       const channelType = normalizeChannelType(input.channelType);
       const channelLimit = getChannelLimit(channelType);
       const refinedMessages: string[] = [];
@@ -1052,4 +1424,45 @@ export class AgentPipelineService {
     };
   }
 
+  /**
+   * Быстрый отказоустойчивый переводчик сообщений при несовпадении языка (Language Guard).
+   */
+  private async translateMessages(params: {
+    messages: string[];
+    targetLanguage: string;
+    tenantId?: string;
+  }): Promise<string[]> {
+    try {
+      const completion = await this.chat.complete({
+        model: "gemini/gemini-3.5-flash-lite",
+        messages: [
+          {
+            role: "system",
+            content: `You are an expert customer service translator.
+Translate the following chat messages into ${params.targetLanguage}.
+Rules:
+1. Preserve the exact meaning, polite tone, and any markdown links [text](url).
+2. Return STRICT JSON: { "messages": ["translated message 1", ...] }
+3. No commentary, markdown wrappers or preamble.`,
+          },
+          {
+            role: "user",
+            content: JSON.stringify({ messages: params.messages }),
+          },
+        ],
+        temperature: 0.1,
+        maxTokens: 512,
+        jsonMode: true,
+        tenantId: params.tenantId,
+      });
+
+      const parsed = JSON.parse(completion.content) as { messages?: string[] };
+      if (Array.isArray(parsed.messages) && parsed.messages.length > 0) {
+        return parsed.messages.filter((m) => typeof m === "string" && m.trim().length > 0);
+      }
+    } catch (err) {
+      this.log.warn({ err }, "[AgentPipeline] Translation helper error");
+    }
+    return params.messages;
+  }
 }

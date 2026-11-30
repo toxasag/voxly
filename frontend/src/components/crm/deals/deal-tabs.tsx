@@ -40,6 +40,7 @@ import {
   Wrench,
 } from "lucide-react";
 import { TagPill } from "@/components/ui/tag";
+import { formatOrderNumber } from "@/components/repairs/RepairsTable";
 import { EmptyState } from "@/components/shared/EmptyState";
 import { Skeleton } from "@/components/shared/Skeleton";
 import { Guard } from "@/components/shared/Guard";
@@ -69,12 +70,14 @@ import { RecordTimelineTab } from "@/components/crm/shared/RecordTimelineTab";
 import { RecordTasksTab } from "@/components/crm/shared/RecordTasksTab";
 import { DealContactHistoryTab } from "./DealContactHistoryTab";
 import { DealAnalyticsTab } from "./DealAnalyticsTab";
+import { DealProductsServicesTab } from "./DealProductsServicesTab";
+import { DealEconomicsCard } from "./DealEconomicsCard";
 import { SourceMetadataTab } from "@/components/crm/shared/SourceMetadataTab";
 import { CrmChatView } from "@/components/crm/shared/CrmChatView";
 import type { DealDTO, PipelineDTO } from "@/lib/api/use-deals";
 import type { TenantUserDTO } from "@/lib/api/use-tenant-users";
 import { stageTagColor } from "@/components/crm/deals/stage-colors";
-import { cn, timeAgo } from "@/lib/utils";
+import { cn, formatDateTime, timeAgo } from "@/lib/utils";
 import { toast } from "sonner";
 
 // ---------------------------------------------------------------------------
@@ -206,6 +209,7 @@ function HomeTab({
 
   // Редактирование даты закрытия
   const [isEditingCloseDate, setIsEditingCloseDate] = useState(false);
+  const [isEditingCreatedAt, setIsEditingCreatedAt] = useState(false);
 
   // Поповеры выбора: "stage" | "company" | "contact" | "owner"
   const [activePicker, setActivePicker] = useState<"stage" | "company" | "contact" | "owner" | null>(null);
@@ -314,6 +318,7 @@ function HomeTab({
     companyName: deal.companyName ?? "",
     companyId: deal.companyId ?? null,
     channel: "phone" as ContactChannel,
+    contactType: "customer",
     linkedinLink: "",
     customFields: {},
     notes: "",
@@ -689,12 +694,19 @@ function HomeTab({
           </button>
           {filteredContacts.map((contact) => {
             const isSelected = contact.id === deal.contactId;
+            const isVendor = contact.contactType === "vendor";
             const name = contactFullName(contact);
             return (
               <button
                 key={contact.id}
                 type="button"
+                disabled={isVendor}
+                title={isVendor ? "Поставщик: создание и привязка сделок недоступны" : undefined}
                 onClick={() => {
+                  if (isVendor) {
+                    toast.error("Нельзя привязать сделку к поставщику");
+                    return;
+                  }
                   if (contact.id !== deal.contactId) {
                     updateDeal.mutate(
                       { id: deal.id, pipelineId: deal.pipelineId, payload: { contact_id: contact.id } },
@@ -707,7 +719,10 @@ function HomeTab({
                   setActivePicker(null);
                 }}
                 className={cn(
-                  "flex w-full items-center justify-between rounded-[6px] px-2 py-1.5 text-xs text-[#111111] hover:bg-[#f5f5f5] transition-colors cursor-pointer",
+                  "flex w-full items-center justify-between rounded-[6px] px-2 py-1.5 text-xs text-[#111111] transition-colors",
+                  isVendor
+                    ? "cursor-not-allowed opacity-60 bg-amber-50/40 text-[#888888]"
+                    : "hover:bg-[#f5f5f5] cursor-pointer",
                   isSelected && "bg-[#f5f5f5] font-medium",
                 )}
               >
@@ -722,7 +737,14 @@ function HomeTab({
                   </span>
                   <span className="truncate">{name}</span>
                 </div>
-                {isSelected && <Check className="h-3.5 w-3.5 text-[#111111] shrink-0" />}
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {isVendor && (
+                    <span className="rounded-[4px] bg-[#fef9c3] px-1.5 py-0.5 text-[10px] font-medium text-[#a16207]">
+                      Поставщик
+                    </span>
+                  )}
+                  {isSelected && <Check className="h-3.5 w-3.5 text-[#111111] shrink-0" />}
+                </div>
               </button>
             );
           })}
@@ -1027,6 +1049,9 @@ function HomeTab({
           </div>
         )}
       </div>
+
+      {/* Экономика сделки: выручка, себестоимость, прямые расходы и чистая прибыль */}
+      <DealEconomicsCard deal={deal} />
 
       {/* Accordion Group: Данные визита и аналитика (Twenty CRM Light Canvas) */}
       {(() => {
@@ -1359,11 +1384,53 @@ function HomeTab({
         {systemOpen && (
           <div className="space-y-0.5 py-0.5">
             <FieldRow icon={Calendar} label="Дата создания">
-              <span title={fullDate(deal.createdAt)} className="text-[#111111]">
-                {timeAgo(deal.createdAt)}
-              </span>
+              {isEditingCreatedAt ? (
+                <div className="inline-flex items-center gap-2">
+                  <input
+                    type="datetime-local"
+                    defaultValue={
+                      deal.createdAt
+                        ? new Date(new Date(deal.createdAt).getTime() - new Date().getTimezoneOffset() * 60000)
+                            .toISOString()
+                            .slice(0, 16)
+                        : ""
+                    }
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (!val) return;
+                      const dateIso = new Date(val).toISOString();
+                      updateDeal.mutate(
+                        { id: deal.id, pipelineId: deal.pipelineId, payload: { created_at: dateIso } },
+                        {
+                          onSuccess: () => toast.success("Дата создания обновлена"),
+                          onError: (err) => toast.error(err.message || "Ошибка"),
+                        },
+                      );
+                      setIsEditingCreatedAt(false);
+                    }}
+                    onBlur={() => setIsEditingCreatedAt(false)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") setIsEditingCreatedAt(false);
+                    }}
+                    className="rounded-[6px] border border-[#3b82f6] px-2 py-0.5 text-xs text-[#111111] outline-none"
+                    autoFocus
+                  />
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  title="Нажмите для редактирования даты создания"
+                  onClick={() => setIsEditingCreatedAt(true)}
+                  className="group/btn inline-flex items-center gap-1.5 rounded-[4px] px-1 py-0.5 -mx-1 text-left hover:bg-[#f5f5f5] transition-colors cursor-pointer"
+                >
+                  <span title={fullDate(deal.createdAt)} className="text-[#111111]">
+                    {formatDateTime(deal.createdAt)}
+                  </span>
+                  <Pencil className="h-3 w-3 text-[#999999] opacity-0 group-hover/btn:opacity-100 transition-opacity" />
+                </button>
+              )}
             </FieldRow>
-            <FieldRow icon={Bot} label="Создано">
+            <FieldRow icon={Bot} label="Кем создано">
               <span title={`Создано: ${creator !== undefined ? creator.fullName : "System"}`} className="inline-flex items-center gap-1.5 text-[#111111]">
                 <Bot className="h-3 w-3 text-[#888888]" />
                 <span>{creator !== undefined ? creator.fullName : "System"}</span>
@@ -2512,7 +2579,7 @@ function DealRepairsTab({ deal }: { deal: DealDTO }) {
                         <tr key={order.id} className="hover:bg-[#fafafa] transition-colors">
                           <td className="py-2.5 px-3 font-mono font-medium text-[#4a38f5]">
                             <Link href={`/repairs/${order.id}`} className="hover:underline">
-                              №{order.ticketNumber}
+                              {formatOrderNumber(order.ticketNumber)}
                             </Link>
                           </td>
                           <td className="py-2.5 px-3">
@@ -2570,6 +2637,7 @@ export const DEAL_TAB_IDS = [
   "home",
   "chat",
   "repairs",
+  "products_services",
   "timeline",
   "analytics",
   "source",
@@ -2611,6 +2679,7 @@ export function dealTabContents(
       </Guard>
     ),
     repairs: <DealRepairsTab deal={deal} />,
+    products_services: <DealProductsServicesTab deal={deal} />,
     timeline: <RecordTimelineTab recordType="deal" recordId={deal.id} />,
     analytics: <DealAnalyticsTab deal={deal} />,
     source: <SourceMetadataTab deal={deal} />,

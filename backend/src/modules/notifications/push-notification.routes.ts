@@ -5,12 +5,21 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { authenticatePlugin } from "../../plugins/authenticate.js";
+import { registerSseStream } from "../../infrastructure/sse-registry.js";
 import {
   pushNotificationService,
   notificationEventBus,
   type InAppNotificationDTO,
 } from "./push-notification.service.js";
 import { notificationQueue } from "./notification.queue.js";
+import { notificationPreferencesService } from "./notification-preferences.service.js";
+
+const updatePreferencesSchema = z.object({
+  notifications_enabled: z.boolean().optional(),
+  sound_enabled: z.boolean().optional(),
+  inapp_enabled: z.boolean().optional(),
+  push_enabled: z.boolean().optional(),
+});
 
 const subscribeSchema = z.object({
   endpoint: z.string().url("Некорректный endpoint подписки"),
@@ -37,13 +46,16 @@ const idParamSchema = z.object({
 
 export async function pushNotificationRoutes(app: FastifyInstance): Promise<void> {
   // Публичный эндпоинт VAPID-ключа (для регистрации Service Worker до или после авторизации)
-  app.get("/notifications/vapid-public-key", async (_request, reply) => {
+  const sendVapidKey = async (_request: FastifyRequest, reply: FastifyReply) => {
     return reply.send({
       data: {
         publicKey: pushNotificationService.getVapidPublicKey(),
       },
     });
-  });
+  };
+
+  app.get("/notifications/vapid-public-key", sendVapidKey);
+  app.get("/notifications/vapid-key", sendVapidKey);
 
   // Авторизованная группа
   await app.register(async (authApp) => {
@@ -76,17 +88,19 @@ export async function pushNotificationRoutes(app: FastifyInstance): Promise<void
       },
     );
 
-    // Список in-app уведомлений
+    // Список in-app уведомлений (по умолчанию только непрочитанные)
     authApp.get(
       "/notifications",
       async (request: FastifyRequest, reply: FastifyReply) => {
-        const query = request.query as { limit?: string };
+        const query = request.query as { limit?: string; include_read?: string };
         const limit = Math.min(parseInt(query.limit ?? "30", 10) || 30, 100);
+        const includeRead = query.include_read === "true" || query.include_read === "1";
 
         const result = await pushNotificationService.listInAppNotifications(
           request.tenant_id,
           request.authUser.id,
           limit,
+          { includeRead },
         );
 
         return reply.send({
@@ -107,6 +121,45 @@ export async function pushNotificationRoutes(app: FastifyInstance): Promise<void
           request.authUser.id,
         );
         return reply.send({ data: { success: true, count } });
+      },
+    );
+
+    // Пометить прочитанными все уведомления по конкретной сущности (сделка, контакт, задача, наряд)
+    authApp.post(
+      "/notifications/read-by-entity",
+      async (request: FastifyRequest, reply: FastifyReply) => {
+        const body = z
+          .object({
+            entity_type: z.enum(["deal", "lead", "chat", "task", "repair", "invoice", "contact", "system"]),
+            entity_id: z.string().min(1).max(120),
+            categories: z
+              .array(z.enum(["message", "lead", "task", "repair", "payment", "system"]))
+              .optional(),
+          })
+          .parse(request.body ?? {});
+
+        const ids =
+          body.entity_type === "contact"
+            ? await pushNotificationService.markContactNotificationsRead(
+                request.tenant_id,
+                request.authUser.id,
+                body.entity_id,
+                body.categories,
+              )
+            : await pushNotificationService.markEntityNotificationsRead(
+                request.tenant_id,
+                request.authUser.id,
+                {
+                  entityTypes:
+                    body.entity_type === "deal" || body.entity_type === "chat" || body.entity_type === "lead"
+                      ? ["deal", "chat", "lead"]
+                      : [body.entity_type],
+                  entityIds: [body.entity_id],
+                  categories: body.categories,
+                },
+              );
+
+        return reply.send({ data: { success: true, count: ids.length, ids } });
       },
     );
 
@@ -146,6 +199,55 @@ export async function pushNotificationRoutes(app: FastifyInstance): Promise<void
       },
     );
 
+    // Получение настроек пользователя (мастер-выключатель, звук, in-app, push)
+    authApp.get(
+      "/notifications/preferences",
+      async (request: FastifyRequest, reply: FastifyReply) => {
+        const prefs = await notificationPreferencesService.getUserPreferences(
+          request.tenant_id,
+          request.authUser.id,
+        );
+        return reply.send({ data: prefs, ...prefs });
+      },
+    );
+
+    authApp.patch(
+      "/notifications/preferences",
+      async (request: FastifyRequest, reply: FastifyReply) => {
+        const body = updatePreferencesSchema.parse(request.body ?? {});
+        const updated = await notificationPreferencesService.updateUserPreferences(
+          request.tenant_id,
+          request.authUser.id,
+          body,
+        );
+        return reply.send({ data: updated, ...updated });
+      },
+    );
+
+    authApp.get(
+      "/notifications/settings",
+      async (request: FastifyRequest, reply: FastifyReply) => {
+        const prefs = await notificationPreferencesService.getUserPreferences(
+          request.tenant_id,
+          request.authUser.id,
+        );
+        return reply.send({ data: prefs, ...prefs });
+      },
+    );
+
+    authApp.patch(
+      "/notifications/settings",
+      async (request: FastifyRequest, reply: FastifyReply) => {
+        const body = updatePreferencesSchema.parse(request.body ?? {});
+        const updated = await notificationPreferencesService.updateUserPreferences(
+          request.tenant_id,
+          request.authUser.id,
+          body,
+        );
+        return reply.send({ data: updated, ...updated });
+      },
+    );
+
     // Realtime SSE поток уведомлений для активных вкладок браузера (In-App Toaster & Bell badge)
     authApp.get(
       "/notifications/stream",
@@ -160,28 +262,53 @@ export async function pushNotificationRoutes(app: FastifyInstance): Promise<void
 
         reply.raw.write(`: connected\n\n`);
 
-        const onNotification = (notification: InAppNotificationDTO) => {
-          if (!reply.raw.destroyed) {
+        const onNotification = async (notification: InAppNotificationDTO) => {
+          if (reply.raw.destroyed) return;
+          try {
+            const isEnabled = await notificationPreferencesService.isUserNotificationsEnabled(
+              tenantId,
+              userId,
+              "inapp",
+            );
+            if (!isEnabled) {
+              return; // Пользователь отключил уведомления
+            }
             reply.raw.write(`event: notification\ndata: ${JSON.stringify(notification)}\n\n`);
+          } catch {
+            // Безопасный перехват
           }
         };
 
-        const unsubUser = notificationEventBus.subscribeUser(tenantId, userId, onNotification);
-        const unsubTenant = notificationEventBus.subscribeTenant(tenantId, (n) => {
-          // Если это broadcast-уведомление без конкретного userId
-          onNotification(n);
+        const unsubUser = notificationEventBus.subscribeUser(tenantId, userId, (n) => {
+          void onNotification(n);
         });
+        const unsubTenant = notificationEventBus.subscribeTenant(tenantId, (n) => {
+          void onNotification(n);
+        });
+        const unsubRead = notificationEventBus.subscribeRead(tenantId, userId, (evt) => {
+          if (reply.raw.destroyed) return;
+          try {
+            reply.raw.write(`event: read\ndata: ${JSON.stringify(evt)}\n\n`);
+          } catch {
+            // Безопасный перехват
+          }
+        });
+
+        const unregisterStream = registerSseStream(reply.raw);
 
         const pingInterval = setInterval(() => {
           if (!reply.raw.destroyed) {
             reply.raw.write(`: ping\n\n`);
           }
         }, 15_000);
+        pingInterval.unref?.();
 
         request.raw.on("close", () => {
           clearInterval(pingInterval);
           unsubUser();
           unsubTenant();
+          unsubRead();
+          unregisterStream();
         });
 
         return reply;

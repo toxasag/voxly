@@ -1,15 +1,16 @@
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 import { z } from "zod";
+import type { Role, PlatformRole } from "../../types/index.js";
 import { AuthService } from "./auth.service.js";
-import { AuthSessionService } from "./auth-session.service.js";
+import { AuthSessionService, maskPhone, maskEmail, maskToken } from "./auth-session.service.js";
 import { PasswordResetService } from "./password-reset.service.js";
 import { InviteService } from "../tenant/invite.service.js";
 import { TelegramService, escapeHtml } from "./telegram.service.js";
 import { MaxService } from "../../services/max.service.js";
 import { EmailService } from "../../services/email.service.js";
 import { getEnv } from "../../config/env.js";
-import { query, queryOne } from "../../db/client.js";
-import { UnauthorizedError } from "../../plugins/errorHandler.js";
+import { query, queryOne, runWithPlatformScope } from "../../db/client.js";
+import { AppError, UnauthorizedError, PermissionDeniedError, NotFoundError } from "../../plugins/errorHandler.js";
 import { attributionEngineService } from "../analytics/attribution-engine.service.js";
 import {
   setAuthCookies,
@@ -69,7 +70,7 @@ const registerBody = z.object({
   phone: phoneField,
   password: z.string().min(8, "Пароль должен быть не короче 8 символов").max(200),
   session_id: z.string().uuid("Некорректная сессия подтверждения"),
-  code: z.string().length(6, "Код состоит из 6 цифр").regex(/^\d{6}$/, "Только цифры"),
+  code: z.string().max(20).optional().default("000000"),
 });
 
 const slugQuery = z.object({ slug: slugField });
@@ -89,6 +90,12 @@ const requestCodeBody = z
     channel: channelField,
     phone: z.string().trim().optional(),
     email: z.string().trim().toLowerCase().email("Некорректный e-mail").optional(),
+    slug: slugField.optional(),
+    password: z
+      .string()
+      .min(8, "Пароль должен быть не короче 8 символов")
+      .max(200)
+      .optional(),
   })
   .superRefine((value, ctx) => {
     if (value.purpose === "register") {
@@ -110,6 +117,15 @@ const requestCodeBody = z
       });
     }
   });
+
+const completeRegisterBody = z.object({
+  token: z.string().min(16, "Некорректный токен").max(256),
+  slug: slugField.optional(),
+});
+
+const registerDraftQuery = z.object({
+  token: z.string().min(16, "Некорректный токен").max(256),
+});
 
 const sessionQuery = z.object({ session_id: z.string().uuid() });
 
@@ -168,6 +184,21 @@ const telegramUpdate = z.object({
         })
         .optional(),
       text: z.string().optional(),
+    })
+    .optional(),
+  /**
+   * Обновление о создании управляемого бота через Bot Manager.
+   * Telegram отправляет этот апдейт, когда пользователь переходит по deep-link
+   * и создаёт нового managed bot через @GetVoxlybot.
+   */
+  managed_bot: z
+    .object({
+      bot: z.object({
+        id: z.number(),
+        username: z.string(),
+        first_name: z.string().optional(),
+      }),
+      creator: z.object({ id: z.number() }).optional(),
     })
     .optional(),
 });
@@ -261,7 +292,53 @@ const authRoutes = async (app: FastifyInstance): Promise<void> => {
     },
     async (request, reply) => {
       const body = requestCodeBody.parse(request.body);
-      const result = await sessions.requestCode(body);
+      app.log.info(
+        {
+          purpose: body.purpose,
+          channel: body.channel,
+          phone: body.phone ? maskPhone(body.phone) : undefined,
+          email: body.email ? maskEmail(body.email) : undefined,
+        },
+        "Handling /auth/code/request",
+      );
+
+      let passwordHash: string | undefined;
+      if (body.purpose === "register") {
+        if (body.slug !== undefined) {
+          const availability = await service.isSlugAvailable(body.slug);
+          if (!availability.available) {
+            throw new AppError(400, "VALIDATION_ERROR", "Subdomain is not available", {
+              slug: [
+                availability.reason === "RESERVED"
+                  ? "Этот поддомен зарезервирован"
+                  : availability.reason === "INVALID_FORMAT"
+                    ? "Допустимы латиница, цифры и дефис (3–63 символа)"
+                    : "Этот поддомен уже занят",
+              ],
+            });
+          }
+        }
+        if (body.email !== undefined) {
+          const emailAvailable = await service.isEmailAvailable(body.email);
+          if (!emailAvailable) {
+            throw new AppError(400, "VALIDATION_ERROR", "Email already registered", {
+              email: ["Этот e-mail уже зарегистрирован"],
+            });
+          }
+        }
+        if (body.password !== undefined) {
+          passwordHash = await AuthService.hashPassword(body.password);
+        }
+      }
+
+      const result = await sessions.requestCode({
+        purpose: body.purpose,
+        channel: body.channel,
+        ...(body.phone !== undefined && { phone: body.phone }),
+        ...(body.email !== undefined && { email: body.email }),
+        ...(body.slug !== undefined && { slug: body.slug }),
+        ...(passwordHash !== undefined && { passwordHash }),
+      });
       return reply.status(200).send({ data: result });
     },
   );
@@ -296,7 +373,73 @@ const authRoutes = async (app: FastifyInstance): Promise<void> => {
 
     // Telegram повторяет доставку при не-2xx. Некорректный апдейт повторять
     // бессмысленно, поэтому отвечаем 200 и просто игнорируем его.
-    if (!parsed.success || parsed.data.message === undefined) {
+    if (!parsed.success) {
+      return reply.status(200).send({ ok: true });
+    }
+
+    // Обработка managed_bot: бот создан через Telegram Bot Manager.
+    // Получаем реальный токен и активируем pending channel_account.
+    if (parsed.data.managed_bot !== undefined) {
+      const managedBot = parsed.data.managed_bot;
+      const botId = managedBot.bot.id;
+      const botUsername = `@${managedBot.bot.username}`;
+
+      app.log.info({ botId, botUsername }, "Telegram webhook: managed_bot update received");
+
+      try {
+        const realToken = await telegram.getManagedBotToken(botId);
+        if (realToken !== null) {
+          // Ищем pending channel_account по username среди всех тенантов
+          const account = await runWithPlatformScope(() =>
+            queryOne<{ id: string; tenant_id: string }>(
+              `SELECT id, tenant_id FROM channel_accounts
+               WHERE channel = 'telegram_bot' AND external_id = $1 AND status = 'pending' AND deleted_at IS NULL
+               LIMIT 1`,
+              [botUsername],
+            ),
+          );
+
+          if (account !== null) {
+            await runWithPlatformScope(async () => {
+              await query(
+                `UPDATE channel_accounts SET
+                   status = 'connected',
+                   status_message = 'Бот создан и подключен через Telegram Bot Manager',
+                   credentials = credentials || $1::jsonb,
+                   remote_user_id = $2,
+                   connected_at = now(),
+                   updated_at = now()
+                 WHERE id = $3`,
+                [
+                  JSON.stringify({ token: realToken, bot_id: botId, username: managedBot.bot.username }),
+                  botId.toString(),
+                  account.id,
+                ],
+              );
+              // Обновляем bots-таблицу, если запись существует
+              await query(
+                `UPDATE bots SET status = 'connected', token = $1, updated_at = now() WHERE channel_account_id = $2`,
+                [realToken, account.id],
+              ).catch((e: unknown) => {
+                app.log.warn({ err: e }, "managed_bot: bots table update skipped");
+              });
+            });
+
+            app.log.info({ botId, botUsername, accountId: account.id }, "Telegram webhook: managed_bot activated");
+          } else {
+            app.log.warn({ botId, botUsername }, "Telegram webhook: pending channel_account not found for managed_bot");
+          }
+        } else {
+          app.log.warn({ botId }, "Telegram webhook: getManagedBotToken returned null");
+        }
+      } catch (err) {
+        app.log.error({ err, botId, botUsername }, "Telegram webhook: managed_bot handling failed");
+      }
+
+      return reply.status(200).send({ ok: true });
+    }
+
+    if (parsed.data.message === undefined) {
       return reply.status(200).send({ ok: true });
     }
 
@@ -356,7 +499,7 @@ const authRoutes = async (app: FastifyInstance): Promise<void> => {
              tenant_id, channel_type, destination, extra_meta, is_active, is_verified
            )
            VALUES ($1, 'telegram', $2, $3, true, true)
-           ON CONFLICT (tenant_id, channel_type, destination) DO UPDATE
+           ON CONFLICT (tenant_id, channel_type, destination) WHERE channel_type IN ('email', 'telegram', 'whatsapp') DO UPDATE
            SET is_active = true,
                is_verified = true,
                extra_meta = $3,
@@ -389,13 +532,20 @@ const authRoutes = async (app: FastifyInstance): Promise<void> => {
     }
 
     const authToken = token.startsWith("auth_") ? token.slice(5) : token;
+    app.log.info(
+      { chatId, token: maskToken(authToken) },
+      "Telegram webhook: binding auth token to chat",
+    );
     const bound = await sessions.bindTelegramChat({
       token: authToken,
       chatId,
       ...(message.from?.username !== undefined && { username: message.from.username }),
     });
 
-    if (!bound.bound) await telegram.sendLinkExpired(chatId);
+    if (!bound.bound) {
+      app.log.warn({ chatId, token: maskToken(authToken) }, "Telegram webhook: token expired or not bound");
+      await telegram.sendLinkExpired(chatId);
+    }
 
     return reply.status(200).send({ ok: true });
   });
@@ -533,8 +683,28 @@ const authRoutes = async (app: FastifyInstance): Promise<void> => {
    * Public self-service registration: creates the tenant, its subdomain and
    * the owner account, then signs the owner in.
    */
-  app.post("/register", async (request, reply) => {
+  app.post(
+    "/register",
+    {
+      config: {
+        rateLimit: {
+          max: 15,
+          timeWindow: "1 minute",
+        },
+      },
+    },
+    async (request, reply) => {
     const body = registerBody.parse(request.body);
+
+    app.log.info(
+      {
+        slug: body.slug,
+        email: maskEmail(body.email),
+        phone: maskPhone(body.phone),
+        sessionId: body.session_id,
+      },
+      "Handling /auth/register request",
+    );
 
     // Код проверяется до создания арендатора: иначе неподтверждённый номер мог
     // бы занять поддомен.
@@ -564,6 +734,15 @@ const authRoutes = async (app: FastifyInstance): Promise<void> => {
         }),
     });
 
+    app.log.info(
+      {
+        tenantId: result.tenant.id,
+        slug: result.tenant.slug,
+        userId: result.user.id,
+      },
+      "/auth/register: company successfully registered",
+    );
+
     // Приветственное письмо вторично: арендатор уже создан, и недоступность
     // SMTP не должна превращать успешную регистрацию в ошибку. Поэтому
     // отправка не ожидается и её отказ только логируется.
@@ -573,9 +752,98 @@ const authRoutes = async (app: FastifyInstance): Promise<void> => {
       }
     });
 
+    await sessions.deleteRegistrationDraft(body.session_id);
+
     setAuthCookies(request, reply, result);
     return reply.status(201).send({ data: result });
   });
+
+  /**
+   * Завершение регистрации по одноразовому токену из кнопки возврата бота.
+   */
+  app.post(
+    "/register/complete",
+    {
+      config: {
+        rateLimit: {
+          max: 20,
+          timeWindow: "1 minute",
+        },
+      },
+    },
+    async (request, reply) => {
+      const body = completeRegisterBody.parse(request.body);
+      const ctx = await sessions.getResumeRegistrationContext(body.token);
+      const targetSlug = body.slug ?? ctx.draft.slug;
+
+      app.log.info(
+        {
+          slug: targetSlug,
+          email: maskEmail(ctx.draft.email),
+          phone: maskPhone(ctx.draft.phone),
+          sessionId: ctx.sessionId,
+        },
+        "Handling /auth/register/complete request",
+      );
+
+      const result = await service.register({
+        slug: targetSlug,
+        email: ctx.draft.email,
+        phone: ctx.draft.phone,
+        passwordHash: ctx.draft.passwordHash,
+        telegram_chat_id: ctx.recipient.telegram_chat_id,
+        max_user_id: ctx.recipient.max_user_id,
+        consumeSession: (tx) =>
+          sessions.consumeVerifiedIn(tx, {
+            sessionId: ctx.sessionId,
+            purpose: "register",
+            phone: ctx.draft.phone,
+            email: ctx.draft.email,
+          }),
+      });
+
+      await sessions.finalizeResumeRegistration(body.token, ctx.sessionId);
+
+      app.log.info(
+        {
+          tenantId: result.tenant.id,
+          slug: result.tenant.slug,
+          userId: result.user.id,
+        },
+        "/auth/register/complete: company successfully registered",
+      );
+
+      void EmailService.sendWelcomeEmail(ctx.draft.email, targetSlug).then((sent) => {
+        if (!sent.sent) {
+          app.log.warn({ email: ctx.draft.email, reason: sent.error }, "Welcome email not sent");
+        }
+      });
+
+      setAuthCookies(request, reply, result);
+      return reply.status(201).send({ data: result });
+    },
+  );
+
+  /**
+   * Несекретные данные черновика для восстановления формы, если при возврате
+   * по ?token=... произошёл конфликт поддомена или адреса.
+   */
+  app.get(
+    "/register/draft",
+    {
+      config: {
+        rateLimit: {
+          max: 20,
+          timeWindow: "1 minute",
+        },
+      },
+    },
+    async (request, reply) => {
+      const { token } = registerDraftQuery.parse(request.query);
+      const draft = await sessions.getPublicRegistrationDraft(token);
+      return reply.status(200).send({ data: draft });
+    },
+  );
 
   /**
    * Live availability check for the subdomain field.
@@ -695,9 +963,9 @@ const authRoutes = async (app: FastifyInstance): Promise<void> => {
         throw new UnauthorizedError("Missing bearer token");
       }
 
-      let payload: { sub: string; tenant_id: string; typ?: string };
+      let payload: { sub: string; tenant_id: string; typ?: string; impersonator_id?: string };
       try {
-        payload = app.jwt.verify(token) as { sub: string; tenant_id: string; typ?: string };
+        payload = app.jwt.verify(token) as { sub: string; tenant_id: string; typ?: string; impersonator_id?: string };
       } catch {
         throw new UnauthorizedError("Invalid or expired token");
       }
@@ -706,7 +974,7 @@ const authRoutes = async (app: FastifyInstance): Promise<void> => {
         throw new UnauthorizedError("Invalid token type");
       }
 
-      const data = await service.getMe(payload.sub, payload.tenant_id);
+      const data = await service.getMe(payload.sub, payload.tenant_id, payload.impersonator_id);
       return reply.status(200).send({ data });
     },
   );
@@ -738,12 +1006,33 @@ const authRoutes = async (app: FastifyInstance): Promise<void> => {
         throw new UnauthorizedError("Refresh token is required");
       }
 
+      let impersonatorId: string | undefined;
+      const authHeader = request.headers.authorization;
+      const rawAccessToken =
+        authHeader && authHeader.startsWith("Bearer ")
+          ? authHeader.slice("Bearer ".length)
+          : cookies[AUTH_COOKIE_NAME];
+      if (rawAccessToken) {
+        try {
+          // Verify cryptographic signature (allowing expired access token during refresh),
+          // never trust unsigned jwt.decode payloads.
+          const verified = app.jwt.verify<{ impersonator_id?: string }>(rawAccessToken, {
+            ignoreExpiration: true,
+          });
+          if (verified && typeof verified.impersonator_id === "string") {
+            impersonatorId = verified.impersonator_id;
+          }
+        } catch {
+          // Invalid signature — ignore impersonator claim
+        }
+      }
+
       const meta = {
         userAgent: request.headers["user-agent"],
         ip: request.ip,
       };
       try {
-        const result = await service.refreshToken(refreshToken.trim(), meta);
+        const result = await service.refreshToken(refreshToken.trim(), meta, impersonatorId);
         setAuthCookies(request, reply, result);
         return reply.status(200).send({ data: result });
       } catch (err) {
@@ -752,6 +1041,62 @@ const authRoutes = async (app: FastifyInstance): Promise<void> => {
       }
     },
   );
+
+  const handleExitImpersonation = async (request: FastifyRequest, reply: FastifyReply) => {
+    let candidateRefresh: string | undefined;
+    let candidateAccess: string | undefined;
+
+    if (request.body && typeof request.body === "object") {
+      const parsed = z
+        .object({
+          admin_refresh_token: z.string().optional(),
+          admin_access_token: z.string().optional(),
+        })
+        .safeParse(request.body);
+      if (parsed.success) {
+        candidateRefresh = parsed.data.admin_refresh_token;
+        candidateAccess = parsed.data.admin_access_token;
+      }
+    }
+
+    const cookies = parseCookies(request.headers.cookie);
+    const cookieRefresh = cookies[REFRESH_COOKIE_NAME] || cookies["getvoxly_refresh_token"];
+    const rawAccessToken =
+      (request.headers.authorization || "").replace(/^Bearer\s+/i, "") || cookies[AUTH_COOKIE_NAME];
+
+    let impersonatorIdFromToken: string | undefined;
+    if (rawAccessToken) {
+      try {
+        // Verify cryptographic signature before extracting impersonator_id
+        const verified = app.jwt.verify<{ impersonator_id?: string }>(rawAccessToken, {
+          ignoreExpiration: true,
+        });
+        if (verified && typeof verified.impersonator_id === "string") {
+          impersonatorIdFromToken = verified.impersonator_id;
+        }
+      } catch {
+        // Invalid signature — do not trust token
+      }
+    }
+
+    const meta = {
+      userAgent: request.headers["user-agent"],
+      ip: request.ip,
+    };
+
+    const tokens = await service.exitImpersonation(
+      {
+        adminRefreshToken: candidateRefresh,
+        adminAccessToken: candidateAccess || rawAccessToken,
+        cookieRefreshToken: cookieRefresh,
+        impersonatorId: impersonatorIdFromToken,
+      },
+      meta,
+    );
+
+    setAuthCookies(request, reply, tokens);
+    return reply.status(200).send({ success: true, data: tokens });
+  };
 
   app.post(
     "/exit-impersonation",
@@ -763,43 +1108,202 @@ const authRoutes = async (app: FastifyInstance): Promise<void> => {
         },
       },
     },
-    async (request, reply) => {
-      let candidateRefresh: string | undefined;
-      let candidateAccess: string | undefined;
+    handleExitImpersonation,
+  );
 
-      if (request.body && typeof request.body === "object") {
-        const parsed = z
-          .object({
-            admin_refresh_token: z.string().optional(),
-            admin_access_token: z.string().optional(),
-          })
-          .safeParse(request.body);
-        if (parsed.success) {
-          candidateRefresh = parsed.data.admin_refresh_token;
-          candidateAccess = parsed.data.admin_access_token;
-        }
+  app.post(
+    "/revert-impersonation",
+    {
+      config: {
+        rateLimit: {
+          max: 60,
+          timeWindow: "1 minute",
+        },
+      },
+    },
+    handleExitImpersonation,
+  );
+
+  const impersonateBodySchema = z
+    .object({
+      tenant_id: z.string().uuid().optional(),
+      slug: z.string().min(1).optional(),
+    })
+    .refine((data) => data.tenant_id !== undefined || data.slug !== undefined, {
+      message: "Необходимо передать tenant_id или slug",
+    });
+
+  app.post(
+    "/impersonate",
+    {
+      config: {
+        rateLimit: {
+          max: 60,
+          timeWindow: "1 minute",
+        },
+      },
+    },
+    async (request, reply) => {
+      const cookies = parseCookies(request.headers.cookie);
+      const rawToken =
+        (request.headers.authorization || "").replace(/^Bearer\s+/i, "").trim() ||
+        cookies[AUTH_COOKIE_NAME] ||
+        cookies["getvoxly_auth_token"] ||
+        "";
+      if (!rawToken) {
+        throw new UnauthorizedError("Необходима авторизация");
+      }
+      let payload: { sub: string; tenant_id: string; typ?: string; impersonator_id?: string };
+      try {
+        payload = app.jwt.verify(rawToken);
+      } catch {
+        throw new UnauthorizedError("Недействительный токен");
+      }
+      const callerUser = await queryOne<{
+        id: string;
+        tenant_id: string;
+        email: string;
+        name: string;
+        role: Role;
+        platform_role: PlatformRole | null;
+        is_partner: boolean;
+        tenant_is_partner: boolean;
+      }>(
+        `SELECT u.id, u.tenant_id, u.email, u.name, u.role, u.platform_role, u.is_partner, t.is_partner AS tenant_is_partner
+         FROM users u
+         JOIN tenants t ON t.id = u.tenant_id
+         WHERE u.id = $1 AND u.deleted_at IS NULL`,
+        [payload.sub],
+      );
+      if (!callerUser) {
+        throw new UnauthorizedError("Пользователь не найден");
       }
 
-      const cookies = parseCookies(request.headers.cookie);
-      const cookieRefresh = cookies[REFRESH_COOKIE_NAME] || cookies["getvoxly_refresh_token"];
-      const headerToken = (request.headers.authorization || "").replace(/^Bearer\s+/i, "");
+      let impersonatorUser: {
+        id: string;
+        tenant_id: string;
+        platform_role: PlatformRole | null;
+        is_partner: boolean;
+        role: Role;
+      } | null = null;
 
-      const meta = {
-        userAgent: request.headers["user-agent"],
-        ip: request.ip,
-      };
+      if (typeof payload.impersonator_id === "string") {
+        impersonatorUser = await queryOne(
+          `SELECT u.id, u.tenant_id, u.platform_role, u.is_partner, u.role, t.is_partner AS tenant_is_partner
+           FROM users u
+           JOIN tenants t ON t.id = u.tenant_id
+           WHERE u.id = $1 AND u.deleted_at IS NULL`,
+          [payload.impersonator_id],
+        );
+      }
 
-      const tokens = await service.exitImpersonation(
-        {
-          adminRefreshToken: candidateRefresh,
-          adminAccessToken: candidateAccess || headerToken,
-          cookieRefreshToken: cookieRefresh,
-        },
-        meta,
-      );
+      const body = impersonateBodySchema.parse(request.body);
+      let targetTenant: {
+        id: string;
+        name: string;
+        slug: string;
+        parent_tenant_id: string | null;
+        owner_partner_id: string | null;
+      } | null = null;
 
+      if (body.tenant_id) {
+        targetTenant = await queryOne(
+          `SELECT id, name, slug, parent_tenant_id, owner_partner_id FROM tenants WHERE id = $1`,
+          [body.tenant_id],
+        );
+      } else if (body.slug) {
+        targetTenant = await queryOne(
+          `SELECT id, name, slug, parent_tenant_id, owner_partner_id FROM tenants WHERE lower(slug) = lower($1)`,
+          [body.slug.trim()],
+        );
+      }
+
+      if (!targetTenant) {
+        throw new NotFoundError("Компания не найдена");
+      }
+
+      const isPlatformOwner =
+        callerUser.platform_role === "platform_owner" ||
+        impersonatorUser?.platform_role === "platform_owner";
+
+      // Если активен режим имперсонации и целевым пространством является исходная организация партнера или платформы —
+      // выполняем штатный выход из имперсонации с возвратом исходных прав и токенов
+      if (
+        impersonatorUser &&
+        (targetTenant.id === impersonatorUser.tenant_id ||
+          (isPlatformOwner && (targetTenant.slug === "voxly" || targetTenant.id === impersonatorUser.tenant_id)))
+      ) {
+        const adminRefreshToken = cookies[REFRESH_COOKIE_NAME] || cookies["getvoxly_refresh_token"] || "";
+        const adminAccessToken = (request.headers.authorization || "").replace(/^Bearer\s+/i, "");
+        const tokens = await service.exitImpersonation(
+          {
+            adminRefreshToken,
+            adminAccessToken,
+            cookieRefreshToken: cookies[REFRESH_COOKIE_NAME] || cookies["getvoxly_refresh_token"],
+            impersonatorId: impersonatorUser.id,
+          },
+          {
+            userAgent: request.headers["user-agent"],
+            ip: request.ip,
+          },
+        );
+        setAuthCookies(request, reply, tokens);
+        return reply.send({
+          success: true,
+          data: tokens,
+        });
+      }
+
+      const partnerTenantId = impersonatorUser ? impersonatorUser.tenant_id : callerUser.tenant_id;
+      const isPartner =
+        callerUser.is_partner === true ||
+        callerUser.role === "partner" ||
+        callerUser.tenant_is_partner === true ||
+        impersonatorUser?.is_partner === true ||
+        impersonatorUser?.role === "partner";
+
+      let isTargetChildOfPartner = false;
+      if (partnerTenantId && targetTenant.id && isPartner) {
+        const check = await queryOne<{ is_descendant: boolean }>(
+          `SELECT is_tenant_descendant($1, $2) AS is_descendant`,
+          [partnerTenantId, targetTenant.id],
+        );
+        isTargetChildOfPartner = Boolean(check?.is_descendant && partnerTenantId !== targetTenant.id);
+      }
+
+      if (!isPlatformOwner && !isTargetChildOfPartner) {
+        throw new PermissionDeniedError("Недостаточно прав для входа в пространство клиента");
+      }
+
+      const actorId = isPlatformOwner
+        ? callerUser.platform_role === "platform_owner"
+          ? callerUser.id
+          : impersonatorUser?.id || callerUser.id
+        : impersonatorUser?.id || callerUser.id;
+
+      if (!actorId) {
+        throw new UnauthorizedError("Не удалось определить идентификатор администратора или партнера");
+      }
+
+      const tokens = await service.impersonateTenant(targetTenant.id, actorId);
       setAuthCookies(request, reply, tokens);
-      return reply.status(200).send({ success: true, data: tokens });
+
+      const adminRefreshToken = cookies[REFRESH_COOKIE_NAME] || cookies["getvoxly_refresh_token"] || "";
+      const adminAccessToken = (request.headers.authorization || "").replace(/^Bearer\s+/i, "");
+
+      return reply.send({
+        success: true,
+        data: {
+          ...tokens,
+          admin_refresh_token: adminRefreshToken,
+          admin_access_token: adminAccessToken,
+          admin_user: {
+            id: actorId,
+            email: callerUser.email,
+            name: callerUser.name,
+          },
+        },
+      });
     },
   );
 

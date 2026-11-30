@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import {
@@ -21,17 +21,21 @@ import {
   Trash2,
 } from "lucide-react";
 import { createRepairSchema, type CreateRepairPayload } from "@/schemas/repair.schema";
+import { useCurrentUser } from "@/lib/auth/use-auth";
 import { useTeamMembers } from "@/lib/api/use-team";
 import { useDeal } from "@/lib/api/use-deals";
 import {
   useRepairDictionaries,
+  useRepairMasters,
   useSearchEquipmentBySerial,
   type CreateBatchRepairPayload,
   type EquipmentIntakeItem,
   type ServiceDictionariesDTO,
 } from "@/lib/api/use-repairs";
 import { Sheet, SheetHeader, SheetContent } from "@/components/ui/sheet";
+import { ConfirmDialog } from "@/components/shared/ConfirmDialog";
 import { toast } from "sonner";
+import type { RepairTicket } from "@/lib/repairs/repairs.types";
 import { RepairClientSection } from "./RepairClientSection";
 import { DictionarySelectField } from "./DictionarySelectField";
 import { EquipmentRepairHistorySheet } from "./EquipmentRepairHistorySheet";
@@ -68,6 +72,44 @@ function createEmptyEquipment(): EquipmentCardItem {
     defect_description: "",
     estimated_cost: 0,
   };
+}
+
+function serializeIntakeSnapshot(
+  values: Partial<CreateRepairPayload>,
+  equipments: EquipmentCardItem[],
+  photoCount: number,
+): string {
+  return JSON.stringify({
+    deal_id: (values.deal_id ?? "").trim(),
+    customer_id: (values.customer_id ?? "").trim(),
+    customer_name: (values.customer_name ?? "").trim(),
+    customer_phone: (values.customer_phone ?? "").trim(),
+    customer_email: (values.customer_email ?? "").trim(),
+    additional_contacts: values.additional_contacts ?? [],
+    is_company: Boolean(values.is_company),
+    company_id: (values.company_id ?? "").trim(),
+    company_name: (values.company_name ?? "").trim(),
+    company_inn: (values.company_inn ?? "").trim(),
+    company_ogrn: (values.company_ogrn ?? "").trim(),
+    company_bik: (values.company_bik ?? "").trim(),
+    company_account_number: (values.company_account_number ?? "").trim(),
+    company_legal_address: (values.company_legal_address ?? "").trim(),
+    priority: values.priority ?? "normal",
+    notes: (values.notes ?? "").trim(),
+    equipments: equipments.map((eq) => ({
+      equipment_type: eq.equipment_type.trim(),
+      equipment_brand: eq.equipment_brand.trim(),
+      equipment_model: eq.equipment_model.trim(),
+      equipment_serial: eq.equipment_serial.trim(),
+      package_contents: eq.package_contents.trim(),
+      package_contents_items: eq.package_contents_items,
+      appearance: eq.appearance.trim(),
+      malfunctions: eq.malfunctions,
+      defect_description: eq.defect_description.trim(),
+      estimated_cost: Number(eq.estimated_cost || 0),
+    })),
+    photoCount,
+  });
 }
 
 interface EquipmentCardProps {
@@ -277,6 +319,18 @@ function EquipmentCard({
         />
       </div>
 
+      {/* Внешний вид */}
+      <div className="space-y-1">
+        <label className="text-xs font-medium text-slate-700">Внешний вид</label>
+        <input
+          type="text"
+          placeholder="Например: Б/У, потертости корпуса, без видимых повреждений..."
+          value={item.appearance}
+          onChange={(e) => onChange({ ...item, appearance: e.target.value })}
+          className="h-9 w-full rounded-lg border border-[#e5e5e5] bg-white px-3 text-xs text-[#111111] placeholder:text-slate-400 focus:border-[#4a38f5] focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/20"
+        />
+      </div>
+
       {/* Заявленные неисправности */}
       <div className="space-y-3 rounded-lg border border-[#e5e5e5] p-3.5 bg-white shadow-2xs mt-2">
         <DictionarySelectField
@@ -321,6 +375,7 @@ export interface RepairIntakeModalProps {
   onSubmit: (payload: CreateRepairPayload & { equipments?: EquipmentIntakeItem[] }, photos: File[]) => void | Promise<void>;
   initialCustomerId?: string;
   initialDealId?: string | null;
+  copyFromTicket?: RepairTicket | null;
   isSubmitting?: boolean;
 }
 
@@ -330,6 +385,7 @@ export function RepairIntakeModal({
   onSubmit,
   initialCustomerId,
   initialDealId,
+  copyFromTicket,
   isSubmitting = false,
 }: RepairIntakeModalProps) {
   const { data: initialDeal } = useDeal(initialDealId ?? null);
@@ -341,9 +397,46 @@ export function RepairIntakeModal({
   // Список карточек оборудования (мульти-приёмка)
   const [equipments, setEquipments] = useState<EquipmentCardItem[]>([createEmptyEquipment()]);
   const [equipmentErrors, setEquipmentErrors] = useState<Record<string, Record<string, string>>>({});
+  const [closeConfirmOpen, setCloseConfirmOpen] = useState(false);
 
+  const baselineSnapshotRef = useRef<string | null>(null);
+  const appliedDealIdRef = useRef<string | null>(null);
+  const equipmentsRef = useRef<EquipmentCardItem[]>(equipments);
+  const photosCountRef = useRef<number>(photos.length);
+  const isSubmittingRef = useRef<boolean>(isSubmitting);
+
+  useEffect(() => {
+    equipmentsRef.current = equipments;
+  }, [equipments]);
+
+  useEffect(() => {
+    photosCountRef.current = photos.length;
+  }, [photos.length]);
+
+  useEffect(() => {
+    isSubmittingRef.current = isSubmitting;
+  }, [isSubmitting]);
+
+  const currentUser = useCurrentUser();
+  const mastersQuery = useRepairMasters();
   const teamQuery = useTeamMembers();
-  const teamMembers = teamQuery.data?.members ?? [];
+
+  // Список мастеров: только активные сотрудники компании (status === 'active')
+  const teamMembers = useMemo(() => {
+    if (mastersQuery.data && mastersQuery.data.length > 0) {
+      return mastersQuery.data;
+    }
+    const members = teamQuery.data?.members ?? [];
+    return members
+      .filter((m) => m.status === "active" && m.role !== "viewer")
+      .map((m) => ({
+        id: m.id,
+        fullName: m.fullName,
+        email: m.email,
+        phone: m.phone,
+        role: m.role,
+      }));
+  }, [mastersQuery.data, teamQuery.data]);
 
   const dictionariesQuery = useRepairDictionaries();
   const dictionaries: ServiceDictionariesDTO = dictionariesQuery.data ?? {
@@ -363,6 +456,7 @@ export function RepairIntakeModal({
       customer_phone: "",
       customer_email: "",
       additional_contacts: [],
+      is_company: false,
       company_id: "",
       company_name: "",
       company_inn: "",
@@ -394,50 +488,208 @@ export function RepairIntakeModal({
   useEffect(() => {
     if (selectedMasterId) {
       const master = teamMembers.find((m) => m.id === selectedMasterId);
-      if (master) {
+      if (master && form.getValues("master_name") !== master.fullName) {
         form.setValue("master_name", master.fullName, { shouldValidate: true });
       }
     }
   }, [selectedMasterId, teamMembers, form]);
 
-  // Сброс при открытии
+  // Автовыбор мастера при загрузке участников команды или открытии
+  useEffect(() => {
+    if (!open) return;
+    const currentId = form.getValues("master_id");
+    if (!currentId && (teamMembers.length > 0 || currentUser)) {
+      const self = teamMembers.find(
+        (m) => (currentUser ? m.id === currentUser.id : false),
+      );
+      const defaultMaster = self || teamMembers[0];
+      if (defaultMaster) {
+        form.setValue("master_id", defaultMaster.id, { shouldValidate: true });
+        form.setValue("master_name", defaultMaster.fullName, { shouldValidate: true });
+      } else if (currentUser?.id) {
+        form.setValue("master_id", currentUser.id, { shouldValidate: true });
+        form.setValue("master_name", currentUser.name || "Сотрудник", { shouldValidate: true });
+      }
+    }
+  }, [open, teamMembers, currentUser, form]);
+
+  // Сброс при открытии (без сброса при асинхронной догрузке initialDeal / teamMembers)
   useEffect(() => {
     if (open) {
+      appliedDealIdRef.current = null;
       form.reset();
-      setEquipments([createEmptyEquipment()]);
+      const initialEquipments = [createEmptyEquipment()];
+      setEquipments(initialEquipments);
       setEquipmentErrors({});
       setPhotos([]);
       setPhotoPreviews([]);
       setIsHistorySheetOpen(false);
       setHistorySerial("");
+      setCloseConfirmOpen(false);
+
+      // Предвыбор мастера (если список уже загружен; иначе сработает отдельный эффект ниже)
+      const self = teamMembers.find(
+        (m) => (currentUser ? m.id === currentUser.id : false),
+      );
+      const defaultMaster = self || teamMembers[0];
+      if (defaultMaster) {
+        form.setValue("master_id", defaultMaster.id, { shouldValidate: true });
+        form.setValue("master_name", defaultMaster.fullName, { shouldValidate: true });
+      } else if (currentUser?.id) {
+        form.setValue("master_id", currentUser.id, { shouldValidate: true });
+        form.setValue("master_name", currentUser.name || "Сотрудник", { shouldValidate: true });
+      }
+
+      if (copyFromTicket) {
+        if (copyFromTicket.customer_id) {
+          form.setValue("customer_id", copyFromTicket.customer_id, { shouldValidate: true });
+        }
+        if (copyFromTicket.customer_name) {
+          form.setValue("customer_name", copyFromTicket.customer_name, { shouldValidate: true });
+        }
+        if (copyFromTicket.customer_phone) {
+          form.setValue("customer_phone", copyFromTicket.customer_phone, { shouldValidate: true });
+        }
+        if (copyFromTicket.customer_email) {
+          form.setValue("customer_email", copyFromTicket.customer_email, { shouldValidate: true });
+        }
+        if (copyFromTicket.company_id || copyFromTicket.company_name || copyFromTicket.company_inn) {
+          form.setValue("is_company", true, { shouldValidate: true });
+        }
+        if (copyFromTicket.company_id) {
+          form.setValue("company_id", copyFromTicket.company_id, { shouldValidate: true });
+        }
+        if (copyFromTicket.company_name) {
+          form.setValue("company_name", copyFromTicket.company_name, { shouldValidate: true });
+        }
+        if (copyFromTicket.company_inn) {
+          form.setValue("company_inn", copyFromTicket.company_inn, { shouldValidate: true });
+        }
+        if (copyFromTicket.master_id) {
+          form.setValue("master_id", copyFromTicket.master_id, { shouldValidate: true });
+        }
+        if (copyFromTicket.master_name) {
+          form.setValue("master_name", copyFromTicket.master_name, { shouldValidate: true });
+        }
+        if (copyFromTicket.priority) {
+          form.setValue("priority", copyFromTicket.priority, { shouldValidate: true });
+        }
+        if (copyFromTicket.notes) {
+          form.setValue("notes", copyFromTicket.notes, { shouldValidate: true });
+        }
+        if (copyFromTicket.deal_id) {
+          form.setValue("deal_id", copyFromTicket.deal_id, { shouldValidate: true });
+        }
+        if (copyFromTicket.additional_contacts && copyFromTicket.additional_contacts.length > 0) {
+          form.setValue("additional_contacts", copyFromTicket.additional_contacts, { shouldValidate: true });
+        }
+      }
+
       if (initialCustomerId) {
         form.setValue("customer_id", initialCustomerId, { shouldValidate: true });
       }
-      if (initialDeal) {
-        form.setValue("deal_id", initialDeal.id, { shouldValidate: true });
-        if (initialDeal.contactId) {
-          form.setValue("customer_id", initialDeal.contactId, { shouldValidate: true });
-        }
-        if (initialDeal.contactName) {
-          form.setValue("customer_name", initialDeal.contactName, { shouldValidate: true });
-        }
-        if (initialDeal.contactPhone) {
-          form.setValue("customer_phone", initialDeal.contactPhone, { shouldValidate: true });
-        }
-        if (initialDeal.contactEmail) {
-          form.setValue("customer_email", initialDeal.contactEmail, { shouldValidate: true });
-        }
-        if (initialDeal.companyId) {
-          form.setValue("company_id", initialDeal.companyId, { shouldValidate: true });
-        }
-        if (initialDeal.companyName) {
-          form.setValue("company_name", initialDeal.companyName, { shouldValidate: true });
-        }
-      } else if (initialDealId) {
+      if (initialDealId) {
         form.setValue("deal_id", initialDealId, { shouldValidate: true });
       }
+
+      baselineSnapshotRef.current = serializeIntakeSnapshot(
+        form.getValues(),
+        initialEquipments,
+        0,
+      );
+    } else {
+      appliedDealIdRef.current = null;
+      baselineSnapshotRef.current = null;
+      setCloseConfirmOpen(false);
     }
-  }, [open, form, initialCustomerId, initialDeal, initialDealId]);
+    // teamMembers и currentUser намеренно исключены: автовыбор мастера работает в отдельном эффекте,
+    // а повторный form.reset() стирал бы введённые пользователем данные.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, form, copyFromTicket, initialCustomerId, initialDealId]);
+
+  // Автозаполнение клиента и компании из сделки после её загрузки (без сброса формы)
+  useEffect(() => {
+    if (!open || !initialDeal || copyFromTicket) return;
+    if (appliedDealIdRef.current === initialDeal.id) return;
+
+    const wasUntouched =
+      baselineSnapshotRef.current !== null &&
+      serializeIntakeSnapshot(
+        form.getValues(),
+        equipmentsRef.current,
+        photosCountRef.current,
+      ) === baselineSnapshotRef.current;
+
+    appliedDealIdRef.current = initialDeal.id;
+
+    form.setValue("deal_id", initialDeal.id, { shouldValidate: true });
+    if (initialDeal.contactId && !form.getValues("customer_id")) {
+      form.setValue("customer_id", initialDeal.contactId, { shouldValidate: true });
+    }
+    if (initialDeal.contactName && !form.getValues("customer_name")) {
+      form.setValue("customer_name", initialDeal.contactName, { shouldValidate: true });
+    }
+    const dealPhone = initialDeal.contactPhone || initialDeal.contactWhatsapp || initialDeal.companyPhone;
+    if (dealPhone && !form.getValues("customer_phone")) {
+      form.setValue("customer_phone", dealPhone, { shouldValidate: true });
+    }
+    if (initialDeal.contactEmail && !form.getValues("customer_email")) {
+      form.setValue("customer_email", initialDeal.contactEmail, { shouldValidate: true });
+    }
+    if ((initialDeal.companyId || initialDeal.companyName) && !form.getValues("company_id") && !form.getValues("company_name")) {
+      form.setValue("is_company", true, { shouldValidate: true });
+      if (initialDeal.companyId) {
+        form.setValue("company_id", initialDeal.companyId, { shouldValidate: true });
+      }
+      if (initialDeal.companyName) {
+        form.setValue("company_name", initialDeal.companyName, { shouldValidate: true });
+      }
+    }
+
+    if (wasUntouched) {
+      baselineSnapshotRef.current = serializeIntakeSnapshot(
+        form.getValues(),
+        equipmentsRef.current,
+        photosCountRef.current,
+      );
+    }
+  }, [open, initialDeal, copyFromTicket, form]);
+
+  const hasUnsavedChanges = useCallback((): boolean => {
+    if (!baselineSnapshotRef.current) return false;
+    const currentSnapshot = serializeIntakeSnapshot(
+      form.getValues(),
+      equipmentsRef.current,
+      photosCountRef.current,
+    );
+    return currentSnapshot !== baselineSnapshotRef.current;
+  }, [form]);
+
+  const handleAttemptClose = useCallback(() => {
+    if (isSubmittingRef.current) return;
+    if (hasUnsavedChanges()) {
+      setCloseConfirmOpen(true);
+      return;
+    }
+    onClose();
+  }, [hasUnsavedChanges, onClose]);
+
+  const handleConfirmDiscardAndClose = useCallback(() => {
+    setCloseConfirmOpen(false);
+    onClose();
+  }, [onClose]);
+
+  useEffect(() => {
+    if (!open) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (isSubmittingRef.current) return;
+      if (!hasUnsavedChanges()) return;
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+  }, [open, hasUnsavedChanges]);
 
   // Копирование карточки оборудования
   const handleCopyEquipment = useCallback((idx: number) => {
@@ -515,23 +767,65 @@ export function RepairIntakeModal({
         e.stopPropagation();
       }
 
-      // Валидация полей карточек оборудования
+      // 1. Обеспечиваем гарантированный выбор мастера перед валидацией
+      let currentMasterId = form.getValues("master_id");
+      let currentMasterName = form.getValues("master_name");
+      if (!currentMasterId) {
+        const self = teamMembers.find(
+          (m) => (currentUser ? m.id === currentUser.id : false),
+        );
+        const defaultMaster = self || teamMembers[0];
+        if (defaultMaster) {
+          currentMasterId = defaultMaster.id;
+          currentMasterName = defaultMaster.fullName;
+          form.setValue("master_id", currentMasterId, { shouldValidate: true });
+          form.setValue("master_name", currentMasterName, { shouldValidate: true });
+        } else if (currentUser?.id) {
+          currentMasterId = currentUser.id;
+          currentMasterName = currentUser.name || "Сотрудник";
+          form.setValue("master_id", currentMasterId, { shouldValidate: true });
+          form.setValue("master_name", currentMasterName, { shouldValidate: true });
+        }
+      }
+
+      // 2. Синхронизируем первую карточку оборудования в форму
+      const firstEq = equipments[0] ?? createEmptyEquipment();
+      form.setValue("equipment_type", firstEq.equipment_type);
+      form.setValue("equipment_brand", firstEq.equipment_brand);
+      form.setValue("equipment_model", firstEq.equipment_model);
+      form.setValue("equipment_serial", firstEq.equipment_serial);
+      form.setValue("package_contents", firstEq.package_contents);
+      form.setValue("package_contents_items", firstEq.package_contents_items);
+      form.setValue("malfunctions", firstEq.malfunctions);
+      form.setValue("defect_description", firstEq.defect_description);
+      form.setValue("appearance", firstEq.appearance);
+      form.setValue("estimated_cost", firstEq.estimated_cost);
+
+      // 3. Валидация карточек оборудования
       const newErrors: Record<string, Record<string, string>> = {};
-      let hasError = false;
+      const missingFields: string[] = [];
 
       equipments.forEach((eq, idx) => {
         const itemErr: Record<string, string> = {};
+        const prefix = equipments.length > 1 ? `[№${idx + 1}] ` : "";
         if (!eq.equipment_type.trim()) {
           itemErr.equipment_type = "Укажите тип оборудования";
-          hasError = true;
+          missingFields.push(`${prefix}Тип оборудования`);
         }
         if (!eq.equipment_brand.trim()) {
           itemErr.equipment_brand = "Укажите бренд";
-          hasError = true;
+          missingFields.push(`${prefix}Бренд`);
         }
         if (!eq.equipment_model.trim()) {
           itemErr.equipment_model = "Укажите модель";
-          hasError = true;
+          missingFields.push(`${prefix}Модель`);
+        }
+        const hasMalfunction =
+          (eq.malfunctions && eq.malfunctions.length > 0) ||
+          (eq.defect_description && eq.defect_description.trim().length >= 3);
+        if (!hasMalfunction) {
+          itemErr.malfunctions = "Укажите неисправность";
+          missingFields.push(`${prefix}Заявленная неисправность`);
         }
         if (Object.keys(itemErr).length > 0) {
           newErrors[eq.id] = itemErr;
@@ -540,14 +834,59 @@ export function RepairIntakeModal({
 
       setEquipmentErrors(newErrors);
 
-      // Валидация полей клиента и мастера через react-hook-form
-      const formValid = await form.trigger(["customer_name", "customer_phone", "master_id"]);
-      if (!formValid || hasError) {
+      // 4. Валидация полей клиента и мастера через react-hook-form
+      const fieldsToTrigger: (keyof CreateRepairPayload)[] = [
+        "customer_name",
+        "customer_phone",
+        "customer_email",
+        "master_id",
+      ];
+      if (form.getValues("is_company") || Boolean(form.getValues("company_name") || form.getValues("company_inn"))) {
+        fieldsToTrigger.push("company_name");
+      }
+      const formValid = await form.trigger(fieldsToTrigger);
+      const formErrors = form.formState.errors;
+
+      if (formErrors.company_name) {
+        missingFields.push("Название компании");
+      }
+      if (formErrors.customer_name) {
+        missingFields.push("ФИО клиента");
+      }
+      if (formErrors.customer_phone) {
+        missingFields.push("Телефон клиента");
+      }
+      if (formErrors.customer_email) {
+        missingFields.push("Корректный Email");
+      }
+      if (formErrors.master_id) {
+        missingFields.push("Ответственный мастер");
+      }
+
+      if (!formValid || Object.keys(newErrors).length > 0 || missingFields.length > 0) {
+        const uniqueErrors = Array.from(new Set(missingFields));
+        const errorText =
+          uniqueErrors.length > 0
+            ? `Заполните обязательные поля: ${uniqueErrors.slice(0, 4).join(", ")}${uniqueErrors.length > 4 ? ` и ещё ${uniqueErrors.length - 4}` : ""}`
+            : "Пожалуйста, проверьте заполнение формы";
+
+        toast.error(errorText);
+
+        setTimeout(() => {
+          const firstErrorEl = document.querySelector(
+            ".border-rose-500, [aria-invalid='true'], input:invalid",
+          );
+          if (firstErrorEl) {
+            firstErrorEl.scrollIntoView({ behavior: "smooth", block: "center" });
+            if (firstErrorEl instanceof HTMLElement && typeof firstErrorEl.focus === "function") {
+              firstErrorEl.focus();
+            }
+          }
+        }, 100);
         return;
       }
 
       const formValues = form.getValues();
-      const firstEq = equipments[0] ?? createEmptyEquipment();
 
       const batchEquipments: EquipmentIntakeItem[] = equipments.map((eq) => ({
         equipment_type: eq.equipment_type,
@@ -565,6 +904,8 @@ export function RepairIntakeModal({
 
       const finalPayload: CreateRepairPayload & { equipments?: EquipmentIntakeItem[] } = {
         ...formValues,
+        master_id: currentMasterId || formValues.master_id,
+        master_name: currentMasterName || formValues.master_name,
         equipment_type: firstEq.equipment_type,
         equipment_brand: firstEq.equipment_brand,
         equipment_model: firstEq.equipment_model,
@@ -586,7 +927,7 @@ export function RepairIntakeModal({
         toast.error(msg);
       }
     },
-    [equipments, form, photoPreviews, onSubmit, photos, onClose],
+    [equipments, form, photoPreviews, onSubmit, photos, onClose, teamMembers, currentUser],
   );
 
   if (!open) return null;
@@ -594,8 +935,8 @@ export function RepairIntakeModal({
 
   return (
     <>
-      <Sheet open={open} onClose={onClose} width="w-[720px]" resizable>
-        <SheetHeader onClose={onClose}>
+      <Sheet open={open} onClose={handleAttemptClose} width="w-[720px]" resizable>
+        <SheetHeader onClose={handleAttemptClose}>
           <div className="flex items-center gap-2.5">
             <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#4a38f5]/10">
               <Wrench className="h-4 w-4 text-[#4a38f5]" />
@@ -604,8 +945,8 @@ export function RepairIntakeModal({
               <h2 className="text-sm font-semibold text-[#111111]">Приёмка оборудования</h2>
               <p className="text-xs text-[#666666]">
                 {equipments.length > 1
-                  ? `Оформить пакетный ремонт (${equipments.length} шт.) и напечатать квитанции`
-                  : "Оформить ремонт и напечатать квитанцию"}
+                  ? `Оформление пакетного ремонта (${equipments.length} шт.)`
+                  : "Оформление наряд-заказа на ремонт"}
               </p>
             </div>
           </div>
@@ -713,6 +1054,8 @@ export function RepairIntakeModal({
                       const m = teamMembers.find((item) => item.id === id);
                       if (m) {
                         form.setValue("master_name", m.fullName, { shouldValidate: true });
+                      } else if (currentUser && currentUser.id === id) {
+                        form.setValue("master_name", currentUser.name || "Сотрудник", { shouldValidate: true });
                       }
                     }}
                     className={cn(
@@ -721,7 +1064,7 @@ export function RepairIntakeModal({
                     )}
                   >
                     <option value="" disabled>
-                      {teamQuery.isLoading ? "Загрузка мастеров..." : "Выберите мастера..."}
+                      {mastersQuery.isLoading || teamQuery.isLoading ? "Загрузка мастеров..." : "Выберите мастера..."}
                     </option>
                     {teamMembers.map((m) => (
                       <option key={m.id} value={m.id}>
@@ -729,6 +1072,9 @@ export function RepairIntakeModal({
                       </option>
                     ))}
                   </select>
+                  {errors.master_id && (
+                    <p className="text-xs text-rose-500 mt-1">{errors.master_id.message || "Выберите мастера"}</p>
+                  )}
                 </div>
               </div>
 
@@ -748,7 +1094,7 @@ export function RepairIntakeModal({
             <div className="sticky bottom-0 flex items-center justify-end gap-3 border-t border-[#e5e5e5] bg-white px-6 py-4">
               <button
                 type="button"
-                onClick={onClose}
+                onClick={handleAttemptClose}
                 className="rounded-lg border border-[#e5e5e5] px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 transition-colors"
               >
                 Отмена
@@ -765,12 +1111,12 @@ export function RepairIntakeModal({
               >
                 {isSubmitting ? (
                   <>
-                    <Loader2 className="h-4 w-4 animate-spin" /> Создаём...
+                    <Loader2 className="h-4 w-4 animate-spin" /> Сохраняем...
                   </>
                 ) : equipments.length > 1 ? (
-                  `Оформить пакет (${equipments.length} шт.) и напечатать`
+                  `Сохранить пакет (${equipments.length} шт.)`
                 ) : (
-                  "Оформить и напечатать квитанцию"
+                  "Сохранить"
                 )}
               </button>
             </div>
@@ -787,6 +1133,18 @@ export function RepairIntakeModal({
         }}
         equipment={serialHistorySearch.data?.equipment ?? null}
         history={serialHistorySearch.data?.history ?? []}
+      />
+
+      {/* Подтверждение выхода при несохранённых данных */}
+      <ConfirmDialog
+        open={closeConfirmOpen}
+        onClose={() => setCloseConfirmOpen(false)}
+        onConfirm={handleConfirmDiscardAndClose}
+        title="Данные не сохранены, выйти без сохранения?"
+        description="Введённые данные приёмки оборудования будут потеряны."
+        cancelLabel="Нет, остаться"
+        confirmLabel="Да, выйти"
+        variant="destructive"
       />
     </>
   );

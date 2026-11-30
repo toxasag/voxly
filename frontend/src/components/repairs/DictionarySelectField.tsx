@@ -18,17 +18,19 @@ import {
   useRenameRepairDictionaryItem,
   type DictionaryItemDTO,
 } from "@/lib/api/use-repairs";
-import { cn } from "@/lib/utils";
+import { cn, matchesSearchTokens } from "@/lib/utils";
+import { useClickOutside } from "@/lib/hooks/use-click-outside";
 
-export type DictionaryCategory = "type" | "brand" | "model" | "accessory" | "malfunction";
+export type DictionaryCategory = "type" | "brand" | "model" | "accessory" | "malfunction" | "category";
 
 export interface DictionarySelectFieldProps {
   label?: string;
   required?: boolean;
-  icon: ComponentType<{ className?: string }>;
+  icon?: ComponentType<{ className?: string }>;
   category: DictionaryCategory;
   brandName?: string;
   brandId?: string;
+  allowAllBrands?: boolean;
   items: (string | DictionaryItemDTO)[];
   placeholder?: string;
   mode: "single" | "multi";
@@ -53,6 +55,7 @@ export function DictionarySelectField({
   category,
   brandName,
   brandId,
+  allowAllBrands = false,
   items,
   placeholder,
   mode,
@@ -69,7 +72,7 @@ export function DictionarySelectField({
 
   const isModelCategory = category === "model";
   const isBrandSelected = Boolean((brandId && brandId.trim()) || (brandName && brandName.trim()));
-  const isLocked = isModelCategory && !isBrandSelected;
+  const isLocked = isModelCategory && !isBrandSelected && !allowAllBrands;
   const isEffectivelyDisabled = disabled || isLocked;
   const displayPlaceholder = isLocked
     ? "Сначала выберите бренд"
@@ -102,24 +105,17 @@ export function DictionarySelectField({
     });
   }, [items]);
 
-  // Закрытие при клике снаружи
-  useEffect(() => {
-    function handleClickOutside(event: MouseEvent) {
-      if (
-        containerRef.current &&
-        !containerRef.current.contains(event.target as Node) &&
-        addPopoverRef.current &&
-        !addPopoverRef.current.contains(event.target as Node)
-      ) {
-        setIsOpen(false);
-        setIsAddOpen(false);
-        setEditingId(null);
-        setActionError(null);
-      }
-    }
-    document.addEventListener("mousedown", handleClickOutside);
-    return () => document.removeEventListener("mousedown", handleClickOutside);
-  }, []);
+  // Закрытие при клике снаружи или нажатии Escape
+  useClickOutside(
+    [containerRef, addPopoverRef],
+    () => {
+      setIsOpen(false);
+      setIsAddOpen(false);
+      setEditingId(null);
+      setActionError(null);
+    },
+    isOpen || isAddOpen
+  );
 
   // Фокус в инпут поиска при открытии дропдауна
   useEffect(() => {
@@ -142,24 +138,25 @@ export function DictionarySelectField({
 
     if (isModelCategory) {
       if (!isBrandSelected) {
-        return [];
+        if (!allowAllBrands) {
+          return [];
+        }
+      } else {
+        const normBrandName = brandName?.trim().toLowerCase();
+        source = source.filter((item) => {
+          if (brandId && item.brandId) {
+            return item.brandId === brandId;
+          }
+          if (normBrandName && item.brandName) {
+            return item.brandName.trim().toLowerCase() === normBrandName;
+          }
+          return false;
+        });
       }
-      const normBrandName = brandName?.trim().toLowerCase();
-      source = source.filter((item) => {
-        if (brandId && item.brandId) {
-          return item.brandId === brandId;
-        }
-        if (normBrandName && item.brandName) {
-          return item.brandName.trim().toLowerCase() === normBrandName;
-        }
-        return false;
-      });
     }
 
-    const term = searchTerm.trim().toLowerCase();
-    if (!term) return source;
-    return source.filter((item) => item.name.toLowerCase().includes(term));
-  }, [normalizedItems, isModelCategory, isBrandSelected, brandId, brandName, searchTerm]);
+    return source.filter((item) => matchesSearchTokens(searchTerm, [item.name]));
+  }, [normalizedItems, isModelCategory, isBrandSelected, allowAllBrands, brandId, brandName, searchTerm]);
 
   const handleSelectSingle = (item: NormalizedItem) => {
     onChange(item.name);
@@ -201,11 +198,17 @@ export function DictionarySelectField({
     if (!trimmed) return;
 
     try {
+      let bName = brandName?.trim();
+      let bId = brandId?.trim();
+      if (isModelCategory && !bName && !bId && allowAllBrands) {
+        bName = "Общий";
+      }
+
       await addMutation.mutateAsync({
         category,
         name: trimmed,
-        brand_name: brandName?.trim(),
-        brand_id: brandId?.trim(),
+        brand_name: bName,
+        brand_id: bId,
       });
 
       if (mode === "single") {
@@ -259,9 +262,11 @@ export function DictionarySelectField({
 
       setEditingId(null);
       setActionError(null);
+      toast.success(`Переименовано: ${trimmed}`);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Не удалось переименовать";
       setActionError(msg);
+      toast.error(msg);
     }
   };
 
@@ -313,9 +318,11 @@ export function DictionarySelectField({
         )}
       >
         {/* Левая ячейка: Иконка сущности */}
-        <div className="flex w-9 shrink-0 items-center justify-center border-r border-[#e5e5e5] bg-slate-50/50 text-slate-400 rounded-l-[7px]">
-          <Icon className="h-4 w-4" />
-        </div>
+        {Icon && (
+          <div className="flex w-9 shrink-0 items-center justify-center border-r border-[#e5e5e5] bg-slate-50/50 text-slate-400 rounded-l-[7px]">
+            <Icon className="h-4 w-4" />
+          </div>
+        )}
 
         {/* Центральная часть: Селектор/чипы */}
         <div
@@ -532,6 +539,9 @@ export function DictionarySelectField({
                   >
                     <div className="flex items-center gap-2 truncate mr-2">
                       <span>{item.name}</span>
+                      {allowAllBrands && !isBrandSelected && item.brandName && (
+                        <span className="text-[10px] text-slate-400 font-normal">({item.brandName})</span>
+                      )}
                     </div>
 
                     <div className="flex items-center gap-1 shrink-0">

@@ -3,6 +3,7 @@ import { query, queryOne, transaction } from "../../db/client.js";
 import { AppError } from "../../plugins/errorHandler.js";
 import { OWNER_PERMISSIONS } from "../../config/permissions.js";
 import { ensureTenantDefaults } from "../tenant/tenant-defaults.js";
+import { tenantProvisioningQueue } from "../tenant/tenant-provisioning.queue.js";
 import type {
   CreatePartnerTenantInput,
   AuthSettings,
@@ -121,10 +122,10 @@ export class PartnerService {
           updated_at: Date;
         }>(
           `INSERT INTO tenants (
-             name, slug, plan, status, parent_tenant_id,
-             custom_pricing, custom_price_rubles, auth_settings, trial_ends_at
+             name, slug, plan, status, parent_tenant_id, owner_partner_id, is_partner,
+             custom_pricing, custom_price_rubles, auth_settings, trial_ends_at, ai_balance_kopecks
            )
-           VALUES ($1, $2, $3, 'active', $4, $5, $6, $7, now() + INTERVAL '365 days')
+           VALUES ($1, $2, $3, 'active', $4, $4, false, $5, $6, $7, now() + INTERVAL '365 days', 500000)
            RETURNING id, name, slug, plan, status, parent_tenant_id, auth_settings, custom_pricing, custom_price_rubles, created_at, updated_at`,
           [
             input.name.trim(),
@@ -140,6 +141,13 @@ export class PartnerService {
         // Переключаем контекст транзакции на только что созданный дочерний тенант,
         // чтобы RLS-политики (например, subscriptions) разрешали вставку дочерних записей.
         await tx.query("SELECT set_config('app.tenant_id', $1, true)", [tenant.id]);
+
+        // Начисляем стартовый баланс на AI-агентов
+        await tx.query(
+          `INSERT INTO ai_balance_topups (tenant_id, amount_kopecks, source, comment)
+           VALUES ($1, 500000, 'bonus', 'Стартовый баланс для AI-ботов')`,
+          [tenant.id],
+        );
 
         // Создаем первого суперадмина дочернего портала
         const user = await tx.queryOneOrThrow<{
@@ -185,6 +193,20 @@ export class PartnerService {
         // Логируем, но не блокируем создание
         console.error("Failed to seed tenant defaults:", err);
       }
+
+      // Отправка приветственного письма с учетными данными администратора через BullMQ очередь
+      void tenantProvisioningQueue
+        .enqueueWelcomeCredentials({
+          to: adminEmail,
+          subdomain: slug,
+          companyName: input.name.trim(),
+          adminName: (input.admin_name || "Администратор").trim(),
+          loginEmail: adminEmail,
+          password: input.admin_password,
+        })
+        .catch((err) => {
+          console.error("Failed to enqueue welcome credentials email:", err);
+        });
 
       return {
         tenant: {
@@ -237,7 +259,18 @@ export class PartnerService {
    */
   async listChildTenants(parentTenantId: string): Promise<PartnerChildTenantDTO[]> {
     const rows = await query<TenantRow>(
-      `SELECT t.id, t.name, t.slug, t.plan, t.status, t.parent_tenant_id,
+      `WITH RECURSIVE tenant_tree AS (
+         SELECT id, 1 AS depth
+         FROM tenants
+         WHERE (parent_tenant_id = $1 OR owner_partner_id = $1)
+           AND id <> $1
+         UNION ALL
+         SELECT t.id, tt.depth + 1
+         FROM tenants t
+         JOIN tenant_tree tt ON (t.parent_tenant_id = tt.id OR t.owner_partner_id = tt.id)
+         WHERE tt.depth < 20 AND t.id <> tt.id
+       )
+       SELECT t.id, t.name, t.slug, t.plan, t.status, t.parent_tenant_id,
               t.auth_settings, t.custom_pricing, t.custom_price_rubles,
               t.created_at, t.updated_at,
               (SELECT count(*) FROM users u WHERE u.tenant_id = t.id AND u.deleted_at IS NULL)::int AS users_count,
@@ -248,6 +281,7 @@ export class PartnerService {
               u_admin.name AS admin_name,
               u_admin.phone AS admin_phone
        FROM tenants t
+       JOIN tenant_tree tt ON t.id = tt.id
        LEFT JOIN LATERAL (
          SELECT u.id, u.email, u.name, u.phone
          FROM users u
@@ -255,7 +289,6 @@ export class PartnerService {
          ORDER BY u.created_at ASC
          LIMIT 1
        ) u_admin ON true
-       WHERE t.parent_tenant_id = $1
        ORDER BY t.created_at DESC`,
       [parentTenantId],
     );
@@ -303,7 +336,7 @@ export class PartnerService {
               t.auth_settings, t.custom_pricing, t.custom_price_rubles,
               t.created_at, t.updated_at
        FROM tenants t
-       WHERE t.id = $1 AND ($2 = true OR t.parent_tenant_id = $3)`,
+       WHERE t.id = $1 AND ($2 = true OR t.parent_tenant_id = $3 OR t.owner_partner_id = $3)`,
       [targetTenantId, isPlatformOwner, parentTenantId],
     );
 

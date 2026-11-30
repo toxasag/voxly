@@ -1,4 +1,4 @@
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { ALL_PERMISSIONS } from "../../config/permissions.js";
 import type { Permission } from "../../types/index.js";
@@ -7,6 +7,8 @@ import { authenticatePlugin } from "../../plugins/authenticate.js";
 import { TenantService } from "./tenant.service.js";
 import { TeamService } from "./team.service.js";
 import { ensureTenantDefaults } from "./tenant-defaults.js";
+import { quotaService } from "../quotas/quota.service.js";
+import { recordClientErrorAction } from "../../lib/audit-log.service.js";
 
 /**
  * Tenant utility routes, mounted at /api/v1/tenant by app.ts.
@@ -17,17 +19,26 @@ import { ensureTenantDefaults } from "./tenant-defaults.js";
 
 const roleSchema = z.enum(["admin", "manager", "technician", "viewer"]);
 
-const inviteBody = z.object({
-  name: z.string().trim().min(2, "Укажите имя сотрудника").max(120),
-  email: z.string().trim().toLowerCase().email("Некорректный e-mail"),
-  role: roleSchema,
-  /**
-   * Согласие на платное место. Проверяется на сервере, а не только в модальном
-   * окне: запрос можно отправить и минуя интерфейс, и тогда счёт вырос бы без
-   * ведома владельца.
-   */
-  confirm_extra_seat: z.boolean().default(false),
-});
+const inviteBody = z
+  .object({
+    name: z.string().trim().min(2, "Укажите имя сотрудника").max(120),
+    email: z.string().trim().toLowerCase().email("Некорректный e-mail").optional().nullable(),
+    phone: z.string().trim().optional().nullable(),
+    role: roleSchema,
+    /**
+     * Согласие на платное место. Проверяется на сервере, а не только в модальном
+     * окне: запрос можно отправить и минуя интерфейс, и тогда счёт вырос бы без
+     * ведома владельца.
+     */
+    confirm_extra_seat: z.boolean().default(false),
+  })
+  .refine(
+    (data) => Boolean((data.email && data.email.length > 0) || (data.phone && data.phone.replace(/\D/g, "").length >= 10)),
+    {
+      message: "Укажите e-mail или номер телефона сотрудника (от 10 цифр)",
+      path: ["email"],
+    },
+  );
 
 const permissionSchema = z.enum([...ALL_PERMISSIONS] as [Permission, ...Permission[]]);
 
@@ -83,9 +94,10 @@ export default async function tenantRoutes(app: FastifyInstance): Promise<void> 
       custom_price_rubles: number | null;
       custom_plan_name: string | null;
       trial_ends_at: Date | string | null;
+      is_partner: boolean;
       created_at: Date | string;
     }>(
-      `SELECT id, name, slug, plan, status, custom_price_rubles, custom_plan_name, trial_ends_at, created_at
+      `SELECT id, name, slug, plan, status, custom_price_rubles, custom_plan_name, trial_ends_at, is_partner, created_at
        FROM tenants WHERE id = $1`,
       [request.tenant_id],
     );
@@ -97,7 +109,7 @@ export default async function tenantRoutes(app: FastifyInstance): Promise<void> 
 
     const hasCustomPrice = row.custom_price_rubles !== null && row.custom_price_rubles !== undefined;
     const isFreeCustomPlan = (hasCustomPrice && Number(row.custom_price_rubles) === 0) || row.plan === "custom_free";
-    const isPartner = isFreeCustomPlan || row.plan === "partner" || row.plan === "custom_free";
+    const isPartner = Boolean(row.is_partner || row.plan === "partner" || request.authUser?.is_partner);
     const isTrialAccount = (row.plan === "trial" || row.status === "trial") && !isFreeCustomPlan && !isPartner;
 
     const rawTrialEndsAt = toIso(row.trial_ends_at);
@@ -192,12 +204,12 @@ export default async function tenantRoutes(app: FastifyInstance): Promise<void> 
     const currentTenantId = request.tenant_id;
     const user = request.authUser;
     const isPlatformOwner = user.platform_role === "platform_owner";
-    const canManageTenants =
+    const isPartner =
       isPlatformOwner ||
+      user.is_partner === true ||
       user.role === "partner" ||
-      user.role === "owner" ||
-      user.role === "admin" ||
-      request.permissions.has("tenant:admin");
+      request.tenant_is_partner === true ||
+      request.impersonator_is_partner === true;
 
     const currentTenant = await queryOne<{
       id: string;
@@ -206,8 +218,10 @@ export default async function tenantRoutes(app: FastifyInstance): Promise<void> 
       plan: string;
       status: string;
       parent_tenant_id: string | null;
+      owner_partner_id: string | null;
+      is_partner: boolean;
     }>(
-      "SELECT id, name, slug, plan, status, parent_tenant_id FROM tenants WHERE id = $1",
+      "SELECT id, name, slug, plan, status, parent_tenant_id, owner_partner_id, is_partner FROM tenants WHERE id = $1",
       [currentTenantId],
     );
 
@@ -224,6 +238,7 @@ export default async function tenantRoutes(app: FastifyInstance): Promise<void> 
       is_current: boolean;
       is_parent: boolean;
       role: string;
+      is_partner: boolean;
     }> = [];
 
     workspaces.push({
@@ -235,18 +250,21 @@ export default async function tenantRoutes(app: FastifyInstance): Promise<void> 
       is_current: true,
       is_parent: false,
       role: user.role,
+      is_partner: Boolean(currentTenant.is_partner),
     });
 
-    if (currentTenant.parent_tenant_id) {
+    const parentTenantRef = currentTenant.owner_partner_id ?? currentTenant.parent_tenant_id;
+    if (parentTenantRef) {
       const parentTenant = await queryOne<{
         id: string;
         name: string;
         slug: string;
         plan: string;
         status: string;
+        is_partner: boolean;
       }>(
-        "SELECT id, name, slug, plan, status FROM tenants WHERE id = $1",
-        [currentTenant.parent_tenant_id],
+        "SELECT id, name, slug, plan, status, is_partner FROM tenants WHERE id = $1",
+        [parentTenantRef],
       );
       if (parentTenant) {
         workspaces.push({
@@ -258,12 +276,17 @@ export default async function tenantRoutes(app: FastifyInstance): Promise<void> 
           is_current: false,
           is_parent: true,
           role: "owner",
+          is_partner: Boolean(parentTenant.is_partner),
         });
       }
     }
 
-    if (canManageTenants) {
-      const parentIdForChildren = currentTenant.parent_tenant_id ?? currentTenant.id;
+    if (isPartner) {
+      const parentIdForChildren = currentTenant.is_partner
+        ? currentTenant.id
+        : (currentTenant.owner_partner_id ??
+           currentTenant.parent_tenant_id ??
+           ((request.impersonator_is_partner && request.impersonator_tenant_id) || currentTenant.id));
       interface ChildTenantRow {
         id: string;
         name: string;
@@ -271,11 +294,13 @@ export default async function tenantRoutes(app: FastifyInstance): Promise<void> 
         plan: string;
         status: string;
         parent_tenant_id: string | null;
+        owner_partner_id: string | null;
+        is_partner: boolean;
       }
       const childRows = await query<ChildTenantRow>(
-        `SELECT id, name, slug, plan, status, parent_tenant_id
+        `SELECT id, name, slug, plan, status, parent_tenant_id, owner_partner_id, is_partner
          FROM tenants
-         WHERE parent_tenant_id = $1 AND id != $2
+         WHERE (parent_tenant_id = $1 OR owner_partner_id = $1) AND id != $2
          ORDER BY name ASC`,
         [parentIdForChildren, currentTenant.id],
       );
@@ -290,11 +315,21 @@ export default async function tenantRoutes(app: FastifyInstance): Promise<void> 
           is_current: false,
           is_parent: false,
           role: "partner",
+          is_partner: Boolean(child.is_partner),
         });
       }
     }
 
     return reply.send({ data: workspaces, meta: { total: workspaces.length } });
+  });
+
+  /**
+   * GET /api/v1/tenant/quotas/current
+   * Получение лимитов и квот текущего тенанта
+   */
+  app.get("/quotas/current", async (request, reply) => {
+    const quotas = await quotaService.getTenantQuotas(request.tenant_id);
+    return reply.send({ data: quotas });
   });
 
   // -------------------------------------------------------------------------
@@ -308,7 +343,17 @@ export default async function tenantRoutes(app: FastifyInstance): Promise<void> 
     return reply.send({ data });
   });
 
-  app.post("/team/invite", { onRequest: admin }, async (request, reply) => {
+  app.get("/team/invites", { onRequest: admin }, async (request, reply) => {
+    const data = await team.listPendingInvites(request.tenant_id);
+    return reply.send({ data });
+  });
+
+  app.get("/invites", { onRequest: admin }, async (request, reply) => {
+    const data = await team.listPendingInvites(request.tenant_id);
+    return reply.send({ data });
+  });
+
+  const handleInvite = async (request: FastifyRequest, reply: FastifyReply) => {
     const body = inviteBody.parse(request.body);
 
     const result = await team.invite({
@@ -316,11 +361,27 @@ export default async function tenantRoutes(app: FastifyInstance): Promise<void> 
       actorId: request.authUser.id,
       name: body.name,
       email: body.email,
+      phone: body.phone,
       role: body.role,
       confirmExtraSeat: body.confirm_extra_seat,
     });
 
     return reply.status(201).send({ data: result });
+  };
+
+  app.post("/team/invite", { onRequest: admin }, handleInvite);
+  app.post("/team/invites", { onRequest: admin }, handleInvite);
+
+  app.delete("/team/invites/:id", { onRequest: admin }, async (request, reply) => {
+    const { id } = userParams.parse(request.params);
+    const result = await team.revokeInvite({ tenantId: request.tenant_id, userId: id });
+    return reply.send({ data: result });
+  });
+
+  app.post("/team/invites/:id/resend", { onRequest: admin }, async (request, reply) => {
+    const { id } = userParams.parse(request.params);
+    const result = await team.resendInvite({ tenantId: request.tenant_id, userId: id });
+    return reply.send({ data: result });
   });
 
   app.post("/team/:id/resend", { onRequest: admin }, async (request, reply) => {
@@ -363,5 +424,106 @@ export default async function tenantRoutes(app: FastifyInstance): Promise<void> 
   app.post("/defaults", { onRequest: app.requirePermission("tenant:admin") }, async (request, reply) => {
     const result = await ensureTenantDefaults(request.tenant_id);
     return reply.send({ data: result });
+  });
+
+  // GET /tenant/audit-log — журнал действий пользователей и ошибок текущего тенанта
+  app.get("/audit-log", { onRequest: admin }, async (request, reply) => {
+    const q = z
+      .object({
+        limit: z.coerce.number().int().min(1).max(200).default(50),
+        offset: z.coerce.number().int().min(0).default(0),
+        action: z.string().max(100).optional(),
+        errors_only: z.coerce.boolean().optional().default(false),
+        user_id: z.string().uuid().optional(),
+      })
+      .parse(request.query);
+
+    const conditions: string[] = ["l.tenant_id = $1"];
+    const params: (string | number)[] = [request.tenant_id];
+
+    if (q.action && q.action.trim()) {
+      params.push(`%${q.action.trim()}%`);
+      conditions.push(`l.action ILIKE $${params.length}`);
+    }
+    if (q.errors_only) {
+      conditions.push(`(l.action LIKE '%.error' OR l.action = 'client.api_error' OR COALESCE((l.details->>'statusCode')::int, 200) >= 400)`);
+    }
+    if (q.user_id) {
+      params.push(q.user_id);
+      conditions.push(`l.actor_user_id = $${params.length}`);
+    }
+
+    const where = `WHERE ${conditions.join(" AND ")}`;
+
+    const totalRow = await queryOne<{ total: string }>(
+      `SELECT count(*)::text AS total FROM tenant_audit_log l ${where}`,
+      params,
+    );
+
+    params.push(q.limit, q.offset);
+
+    const rows = await query<{
+      id: string;
+      actor_user_id: string | null;
+      actor_name: string | null;
+      actor_email: string | null;
+      action: string;
+      entity_type: string;
+      entity_id: string | null;
+      details: Record<string, unknown>;
+      created_at: Date | string;
+    }>(
+      `SELECT l.id, l.actor_user_id, u.name AS actor_name, u.email AS actor_email,
+              l.action, l.entity_type, l.entity_id, l.details, l.created_at
+       FROM tenant_audit_log l
+       LEFT JOIN users u ON u.id = l.actor_user_id
+       ${where}
+       ORDER BY l.created_at DESC
+       LIMIT $${params.length - 1} OFFSET $${params.length}`,
+      params,
+    );
+
+    return reply.send({
+      data: rows.map((r) => ({
+        id: r.id,
+        actorUserId: r.actor_user_id,
+        actorName: r.actor_name,
+        actorEmail: r.actor_email,
+        action: r.action,
+        entityType: r.entity_type,
+        entityId: r.entity_id,
+        details: r.details,
+        createdAt: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at),
+      })),
+      meta: { limit: q.limit, offset: q.offset, total: Number(totalRow?.total ?? 0) },
+    });
+  });
+
+  // POST /tenant/audit-log/client-error — фиксация клиентских ошибок API/парсинга в журнале тенанта
+  app.post("/audit-log/client-error", async (request, reply) => {
+    const body = z
+      .object({
+        code: z.string().min(1).max(100),
+        message: z.string().min(1).max(1000),
+        method: z.string().max(16).optional(),
+        url: z.string().max(500).optional(),
+        statusCode: z.number().int().optional(),
+        page: z.string().max(500).optional(),
+      })
+      .parse(request.body);
+
+    await recordClientErrorAction({
+      tenantId: request.tenant_id,
+      actorUserId: request.authUser?.id ?? null,
+      code: body.code,
+      message: body.message,
+      method: body.method,
+      url: body.url,
+      statusCode: body.statusCode,
+      page: body.page,
+      ip: request.ip,
+    });
+
+    return reply.status(201).send({ data: { logged: true } });
   });
 }

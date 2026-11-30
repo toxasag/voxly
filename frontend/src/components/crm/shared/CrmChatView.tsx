@@ -20,6 +20,8 @@ import {
   ExternalLink,
   FileSpreadsheet,
   FileText,
+  Forward,
+  Languages,
   Loader2,
   MessageCircle,
   Paperclip,
@@ -30,11 +32,13 @@ import {
   Send,
   ShieldAlert,
   Sparkles,
+  UploadCloud,
   UserX,
 } from "lucide-react";
 import { toast } from "sonner";
 import { useQueryClient } from "@tanstack/react-query";
 import { apiClient } from "@/lib/api/apiClient";
+import { readAccessToken } from "@/lib/auth/session";
 import { cn } from "@/lib/utils";
 import { EmptyState } from "@/components/shared/EmptyState";
 import { Skeleton } from "@/components/shared/Skeleton";
@@ -44,13 +48,20 @@ import { useContact, useSetContactPersonal } from "@/lib/api/use-contacts";
 import {
   useCrmChat,
   useUploadCrmMedia,
+  useSendPresenceHeartbeat,
   type ChatMessageDTO,
   type CrmChatEntityType,
   type SendFromOptionDTO,
   type AudioTranscriptMetadata,
   type DocumentInfoMetadata,
 } from "@/lib/api/use-crm-chat";
-import { TelegramComposer, type AttachedFile } from "./TelegramComposer";
+import { useChatStream } from "@/lib/api/use-chat-stream";
+import { useMarkEntityNotificationsRead } from "@/lib/notifications/use-inapp-notifications";
+import {
+  TelegramComposer,
+  type AttachedFile,
+  validateAndProcessFiles,
+} from "./TelegramComposer";
 import { DialogueFeedbackModal } from "@/components/ai-bots/DialogueFeedbackModal";
 
 export interface CrmChatViewProps {
@@ -101,6 +112,55 @@ function formatDateHeader(iso: string): string {
     }).format(d);
   } catch {
     return "";
+  }
+}
+
+function formatLastSeen(iso: string | null | undefined, isOnline: boolean): string {
+  if (isOnline) return "В сети";
+  if (!iso) return "Не в сети";
+
+  try {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "Не в сети";
+
+    const now = new Date();
+    const diffSec = Math.floor((now.getTime() - d.getTime()) / 1000);
+
+    if (diffSec < 60) return "Был(а) только что";
+    if (diffSec < 3600) {
+      const mins = Math.max(1, Math.floor(diffSec / 60));
+      return `Был(а) ${mins} мин назад`;
+    }
+
+    const isToday =
+      d.getDate() === now.getDate() &&
+      d.getMonth() === now.getMonth() &&
+      d.getFullYear() === now.getFullYear();
+
+    const timeStr = new Intl.DateTimeFormat("ru-RU", {
+      hour: "2-digit",
+      minute: "2-digit",
+    }).format(d);
+
+    if (isToday) return `Был(а) сегодня в ${timeStr}`;
+
+    const yesterday = new Date(now);
+    yesterday.setDate(yesterday.getDate() - 1);
+    const isYesterday =
+      d.getDate() === yesterday.getDate() &&
+      d.getMonth() === yesterday.getMonth() &&
+      d.getFullYear() === yesterday.getFullYear();
+
+    if (isYesterday) return `Был(а) вчера в ${timeStr}`;
+
+    const dateStr = new Intl.DateTimeFormat("ru-RU", {
+      day: "numeric",
+      month: "short",
+    }).format(d);
+
+    return `Был(а) ${dateStr} в ${timeStr}`;
+  } catch {
+    return "Не в сети";
   }
 }
 
@@ -164,7 +224,7 @@ function getChannelBadge(channel: string) {
 
 function getAuthTokenForUrl(): string | null {
   if (typeof window === "undefined") return null;
-  return localStorage.getItem("getvoxly_access_token") || null;
+  return readAccessToken() || localStorage.getItem("getvoxly_access_token") || null;
 }
 
 function resolveAttachmentUrl(attachment: string, download = false): string {
@@ -179,7 +239,15 @@ function resolveAttachmentUrl(attachment: string, download = false): string {
   }
   const apiBase = process.env.NEXT_PUBLIC_API_URL || "https://api.getvoxly.ru";
   const cleanBase = apiBase.replace(/\/+$/, "");
-  const cleanPath = attachment.startsWith("/") ? attachment : `/${attachment}`;
+  const rawPath = attachment.startsWith("/") ? attachment : `/${attachment}`;
+  const [pathname, search] = rawPath.split("?");
+  let encodedPath = pathname;
+  try {
+    encodedPath = encodeURI(decodeURI(pathname));
+  } catch {
+    encodedPath = encodeURI(pathname);
+  }
+  const cleanPath = search ? `${encodedPath}?${search}` : encodedPath;
   return queryStr ? `${cleanBase}${cleanPath}${sep(cleanPath)}${queryStr}` : `${cleanBase}${cleanPath}`;
 }
 
@@ -203,8 +271,8 @@ function parseFilePlaceholder(content?: string): string | null {
 
 function isImageAttachment(attachment?: string | null, attachmentType?: string | null, fileName?: string | null): boolean {
   if (attachmentType && attachmentType.startsWith("image/")) return true;
-  if (attachment && /\.(jpe?g|png|webp|gif|svg)$/i.test(attachment.split("?")[0] || "")) return true;
-  if (fileName && /\.(jpe?g|png|webp|gif|svg)$/i.test(fileName)) return true;
+  if (attachment && /\.(jpe?g|png|webp|gif|svg|heic|bmp)$/i.test(attachment.split("?")[0] || "")) return true;
+  if (fileName && /\.(jpe?g|png|webp|gif|svg|heic|bmp)$/i.test(fileName)) return true;
   return false;
 }
 
@@ -222,6 +290,12 @@ function isAudioAttachment(attachment?: string | null, attachmentType?: string |
   return false;
 }
 
+function extractAttachmentFileName(attachment: string): string {
+  const rawBase = attachment.split("?")[0]?.split("/").pop() || "Документ";
+  const cleaned = rawBase.replace(/^[0-9a-fA-F-]+_[0-9a-fA-F-]+_/, "");
+  return decodeURIComponent(cleaned || rawBase);
+}
+
 function getAttachmentInfo(
   attachment?: string | null,
   attachmentType?: string | null,
@@ -236,12 +310,14 @@ function getAttachmentInfo(
   if (attachment) {
     resolvedUrl = resolveAttachmentUrl(attachment, false);
     downloadUrl = resolveAttachmentUrl(attachment, true);
-    if (content && content.trim() !== "." && content.trim() !== "[документ]" && !content.startsWith("/uploads/") && !content.startsWith("[файл:")) {
-      fileName = content.trim();
+    const realFileName = extractAttachmentFileName(attachment);
+
+    // Если в content передан явный плейсхолдер вида [файл: имя] — используем его,
+    // иначе берём настоящее имя файла из пути вложения (ни в коем случае не текст сообщения)
+    if (placeholder) {
+      fileName = placeholder;
     } else {
-      const rawBase = attachment.split("?")[0]?.split("/").pop() || "Документ";
-      const cleaned = rawBase.replace(/^[0-9a-fA-F-]+_[0-9a-fA-F-]+_/, "");
-      fileName = decodeURIComponent(cleaned || rawBase);
+      fileName = realFileName;
     }
   } else if (messageId) {
     resolvedUrl = getMessageAttachmentUrl(messageId, false);
@@ -399,6 +475,70 @@ function ChatAudioPlayer({
           className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-[#e5e5e5] accent-[#4a38f5]"
         />
       </div>
+    </div>
+  );
+}
+
+function ChatImageAttachment({
+  url,
+  downloadUrl,
+  fileName,
+}: {
+  url: string;
+  downloadUrl?: string;
+  fileName: string;
+}) {
+  const [hasError, setHasError] = useState(false);
+
+  if (hasError) {
+    return (
+      <div className="mt-2 flex items-center justify-between gap-3 rounded-[8px] border border-[#e5e5e5] bg-[#fafafa] px-3 py-2 shadow-2xs max-w-[320px]">
+        <div className="min-w-0">
+          <div className="truncate text-[13px] font-medium text-[#111111]" title={fileName}>
+            {fileName || "Изображение"}
+          </div>
+          <div className="text-[11px] text-[#666666]">Не удалось загрузить превью</div>
+        </div>
+        <a
+          href={downloadUrl || url}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[6px] border border-[#e5e5e5] bg-white px-2 text-[11px] font-medium text-[#4a38f5] transition-colors hover:bg-[#f0f0f0]"
+        >
+          <ExternalLink className="h-3 w-3" />
+          <span>Открыть</span>
+        </a>
+      </div>
+    );
+  }
+
+  return (
+    <div className="mt-2 overflow-hidden rounded-[8px] border border-[#e5e5e5] bg-white shadow-2xs group relative max-w-[320px]">
+      <a
+        href={url}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="block overflow-hidden"
+        title="Открыть фото в полном размере"
+      >
+        <img
+          src={url}
+          alt={fileName || "Изображение"}
+          onError={() => setHasError(true)}
+          className="max-h-72 w-auto max-w-full rounded-[6px] object-cover transition-transform duration-150 group-hover:scale-[1.01]"
+          loading="lazy"
+        />
+      </a>
+      <a
+        href={downloadUrl || url}
+        download={fileName}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="absolute top-2 right-2 flex h-7 w-7 items-center justify-center rounded-full bg-black/60 text-white opacity-0 transition-opacity group-hover:opacity-100 hover:bg-black/80 shadow-xs"
+        title="Скачать изображение"
+      >
+        <Download className="h-3.5 w-3.5" />
+      </a>
     </div>
   );
 }
@@ -798,13 +938,79 @@ export function CrmChatView({
     aiControlMutation,
     aiDraftMutation,
     syncHistoryMutation,
+    presenceQuery,
+    markReadMutation,
   } = useCrmChat({ entityType, entityId, live: true });
+
+  const presence = presenceQuery?.data;
+  const isClientOnline = Boolean(presence?.isOnline);
 
   const uploadMediaMutation = useUploadCrmMedia();
 
   const isDeal = entityType === "deal";
   const dealQuery = useDeal(isDeal && entityId ? entityId : null);
   const contactQuery = useContact(!isDeal && entityId ? entityId : null);
+
+  const heartbeatMutation = useSendPresenceHeartbeat();
+  const { markEntityRead: markEntityNotificationsRead } = useMarkEntityNotificationsRead();
+  const lastMarkedEntityRef = useRef<string | null>(null);
+
+  // Помечаем прочитанными все уведомления по сделке/контакту при открытии чата
+  useEffect(() => {
+    if (!entityId) return;
+    const key = `${entityType}:${entityId}`;
+    if (lastMarkedEntityRef.current === key) return;
+    lastMarkedEntityRef.current = key;
+    markEntityNotificationsRead({
+      entity_type: isDeal ? "deal" : "contact",
+      entity_id: entityId,
+      categories: ["message", "lead"],
+    });
+  }, [entityType, entityId, isDeal, markEntityNotificationsRead]);
+
+  // Heartbeat оператора CRM пока открыт диалог
+  useEffect(() => {
+    void heartbeatMutation.mutateAsync().catch(() => {});
+    const interval = setInterval(() => {
+      void heartbeatMutation.mutateAsync().catch(() => {});
+    }, 45_000);
+    return () => clearInterval(interval);
+  }, []);
+
+  // Автоматическая отметка прочтения входящих при открытии диалога
+  useEffect(() => {
+    if (!entityId || !messagesQuery.data || messagesQuery.data.length === 0) return;
+
+    const unreadInbound = messagesQuery.data.filter(
+      (m) => (m.direction === "inbound" || m.source === "client") && m.deliveryStatus !== "read",
+    );
+
+    if (unreadInbound.length > 0) {
+      const messageIds = unreadInbound.map((m) => m.id);
+      void markReadMutation.mutateAsync({
+        dealId: isDeal ? entityId : undefined,
+        contactId: !isDeal ? entityId : undefined,
+        messageIds,
+      }).catch(() => {});
+    }
+  }, [entityId, isDeal, messagesQuery.data]);
+
+  // Realtime события через SSE (включая мгновенную инвалидацию при входящем message_created)
+  useChatStream({
+    dealId: isDeal ? entityId : undefined,
+    enabled: Boolean(entityId),
+    onMessage: () => {
+      void queryClient.invalidateQueries({ queryKey: ["crm-chat", entityType, entityId] });
+      void queryClient.invalidateQueries({ queryKey: ["inbox"] });
+    },
+    onDeliveryUpdate: () => {
+      void queryClient.invalidateQueries({ queryKey: ["crm-chat", entityType, entityId] });
+      void queryClient.invalidateQueries({ queryKey: ["inbox"] });
+    },
+    onPresenceUpdate: () => {
+      void queryClient.invalidateQueries({ queryKey: ["crm-chat", "presence", entityType, entityId] });
+    },
+  });
 
   const markDealPersonalMutation = useMarkDealPersonal();
   const unmarkDealPersonalMutation = useUnmarkDealPersonal();
@@ -849,10 +1055,85 @@ export function CrmChatView({
   }, [isDeal, entityId, unmarkDealPersonalMutation, setContactPersonalMutation]);
 
   const [input, setInput] = useState("");
+  const [attachedFiles, setAttachedFiles] = useState<AttachedFile[]>([]);
+  const [isDragging, setIsDragging] = useState(false);
+  const dragCounterRef = useRef(0);
   const [selectedChannelAccountId, setSelectedChannelAccountId] = useState<string>("");
   const [activeChannel, setActiveChannel] = useState<string>("all");
   const hasUserSelectedTabRef = useRef(false);
   const scrollRef = useRef<HTMLDivElement>(null);
+
+  // Защита от случайного сброса файла мимо области чата (предотвращает переход браузера по URL файла)
+  useEffect(() => {
+    const preventBrowserDrop = (e: DragEvent) => {
+      e.preventDefault();
+    };
+    window.addEventListener("dragover", preventBrowserDrop, false);
+    window.addEventListener("drop", preventBrowserDrop, false);
+    return () => {
+      window.removeEventListener("dragover", preventBrowserDrop, false);
+      window.removeEventListener("drop", preventBrowserDrop, false);
+    };
+  }, []);
+
+  const handleFilesSelected = useCallback(
+    (files: FileList | File[]) => {
+      const { validFiles, error } = validateAndProcessFiles(files, attachedFiles);
+      if (error) {
+        toast.error(error);
+        return;
+      }
+      if (validFiles.length > 0) {
+        setAttachedFiles((prev) => [...prev, ...validFiles]);
+        toast.success(
+          validFiles.length === 1
+            ? `Файл "${validFiles[0].name}" прикреплен`
+            : `Прикреплено файлов: ${validFiles.length}`,
+        );
+      }
+    },
+    [attachedFiles],
+  );
+
+  const handleDragEnter = useCallback((e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragCounterRef.current += 1;
+    if (e.dataTransfer?.types?.includes("Files")) {
+      setIsDragging(true);
+    }
+  }, []);
+
+  const handleDragOver = useCallback((e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.dataTransfer) {
+      e.dataTransfer.dropEffect = "copy";
+    }
+  }, []);
+
+  const handleDragLeave = useCallback((e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragCounterRef.current -= 1;
+    if (dragCounterRef.current <= 0) {
+      dragCounterRef.current = 0;
+      setIsDragging(false);
+    }
+  }, []);
+
+  const handleDrop = useCallback(
+    (e: React.DragEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      e.stopPropagation();
+      dragCounterRef.current = 0;
+      setIsDragging(false);
+      if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+        handleFilesSelected(e.dataTransfer.files);
+      }
+    },
+    [handleFilesSelected],
+  );
 
   const queryClient = useQueryClient();
 
@@ -868,9 +1149,51 @@ export function CrmChatView({
     [queryClient, entityType, entityId],
   );
 
+  const [translatingIds, setTranslatingIds] = useState<Set<string>>(new Set());
+  const [hiddenTranslationIds, setHiddenTranslationIds] = useState<Set<string>>(new Set());
+
+  const handleTranslateMessage = useCallback(
+    async (messageId: string, force = false) => {
+      setTranslatingIds((prev) => new Set(prev).add(messageId));
+      try {
+        await apiClient.post(`/api/v1/crm/messages/${messageId}/translate`, { targetLang: "ru", force });
+        queryClient.invalidateQueries({ queryKey: ["crm-chat", entityType, entityId] });
+        queryClient.invalidateQueries({ queryKey: ["deal-messages", entityId] });
+        toast.success("Перевод обновлен");
+      } catch {
+        toast.error("Не удалось перевести сообщение");
+      } finally {
+        setTranslatingIds((prev) => {
+          const next = new Set(prev);
+          next.delete(messageId);
+          return next;
+        });
+      }
+    },
+    [queryClient, entityType, entityId],
+  );
+
+  const toggleTranslationHidden = useCallback((messageId: string) => {
+    setHiddenTranslationIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(messageId)) {
+        next.delete(messageId);
+      } else {
+        next.add(messageId);
+      }
+      return next;
+    });
+  }, []);
+
   const messages = messagesQuery.data ?? [];
   const sendFromOptions = sendFromOptionsQuery.data ?? [];
   const aiStatus = aiStatusQuery.data;
+
+  const isAiActive =
+    (aiStatus?.aiControl === "enabled" || aiStatus?.status === "enabled") &&
+    !aiStatus?.isPaused &&
+    aiStatus?.status !== "paused";
+  const isAiPaused = Boolean(aiStatus?.isPaused || aiStatus?.status === "paused");
 
   const [showFeedbackModal, setShowFeedbackModal] = useState(false);
 
@@ -924,7 +1247,9 @@ export function CrmChatView({
   // Автоматический выбор первого доступного аккаунта отправки
   useEffect(() => {
     if (sendFromOptions.length === 0) return;
-    if (selectedChannelAccountId && sendFromOptions.some((o) => o.channelAccountId === selectedChannelAccountId)) {
+    const currentSelected = sendFromOptions.find((o) => o.channelAccountId === selectedChannelAccountId);
+    const hasAnyAvailable = sendFromOptions.some((o) => o.available);
+    if (currentSelected && (currentSelected.available || !hasAnyAvailable)) {
       return;
     }
     const defaultAvailable = sendFromOptions.find((o) => o.isDefault && o.available);
@@ -945,7 +1270,18 @@ export function CrmChatView({
     if (hasUserSelectedTabRef.current) return;
     if (messages.length === 0 && sendFromOptions.length === 0) return;
 
-    // Предпочитаем канал последнего сообщения в переписке
+    // Предпочитаем канал сообщения, у которого есть доступный аккаунт отправки
+    const lastAvailableMessageWithChannel = [...messages].reverse().find((m) => {
+      if (!m.channel || m.channel === "system") return false;
+      const slug = normalizeChannel(m.channel);
+      return sendFromOptions.some((o) => normalizeChannel(o.channel) === slug && o.available);
+    });
+    if (lastAvailableMessageWithChannel) {
+      setActiveChannel(normalizeChannel(lastAvailableMessageWithChannel.channel));
+      return;
+    }
+
+    // Если ни для одного из каналов сообщений нет доступной отправки, берём последний канал переписки
     const lastMessageWithChannel = [...messages].reverse().find((m) => m.channel && m.channel !== "system");
     if (lastMessageWithChannel) {
       setActiveChannel(normalizeChannel(lastMessageWithChannel.channel));
@@ -1004,23 +1340,73 @@ export function CrmChatView({
         ? messages
         : messages.filter((m) => normalizeChannel(m.channel) === activeChannel);
 
-    // Дедупликация: исключаем одинаковые сообщения по ID и подряд идущие дубликаты (одинаковый текст, направление и интервал < 60 сек)
+    // Сортируем строго хронологически по дате создания
+    const sorted = [...filtered].sort(
+      (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime(),
+    );
+
+    // Многоуровневая дедупликация: ID сообщения, внешний ID мессенджера и одинаковое содержимое во временном окне
     const seenIds = new Set<string>();
+    const seenExternalIds = new Set<string>();
     const deduplicated: typeof messages = [];
 
-    for (const msg of filtered) {
+    for (const msg of sorted) {
       if (seenIds.has(msg.id)) continue;
       seenIds.add(msg.id);
 
-      const prev = deduplicated[deduplicated.length - 1];
-      if (
-        prev &&
-        prev.direction === msg.direction &&
-        prev.content.trim() === msg.content.trim() &&
-        Math.abs(new Date(msg.createdAt).getTime() - new Date(prev.createdAt).getTime()) < 60_000
-      ) {
-        continue;
+      const externalId =
+        (msg.metadata as Record<string, unknown> | undefined)?.external_message_id != null
+          ? String((msg.metadata as Record<string, unknown>).external_message_id)
+          : null;
+      if (externalId) {
+        if (seenExternalIds.has(externalId)) continue;
+        seenExternalIds.add(externalId);
       }
+
+      const msgTime = new Date(msg.createdAt).getTime();
+      const trimmedContent = msg.content.trim();
+      const normChannel = normalizeChannel(msg.channel);
+
+      // Проверка на дубликат среди уже добавленных сообщений переписки
+      const isDuplicate = deduplicated.some((prev) => {
+        const prevTime = new Date(prev.createdAt).getTime();
+        const diffMs = Math.abs(msgTime - prevTime);
+
+        // 1. Одинаковое медиа-вложение в пределах суток
+        if (
+          msg.attachment &&
+          prev.attachment &&
+          msg.attachment === prev.attachment &&
+          diffMs < 24 * 60 * 60 * 1000
+        ) {
+          return true;
+        }
+
+        // 2. Одинаковый текст и направление сообщения (неудавшаяся попытка никогда не должна скрывать успешно отправленное сообщение)
+        if (
+          prev.deliveryStatus !== "failed" &&
+          msg.deliveryStatus !== "failed" &&
+          prev.direction === msg.direction &&
+          prev.content.trim() === trimmedContent
+        ) {
+          const sameChannel =
+            normalizeChannel(prev.channel) === normChannel ||
+            (prev.direction === "neutral" && msg.direction === "neutral");
+
+          if (sameChannel) {
+            // Для содержательных сообщений (>10 символов) или системных событий — окно 12 часов
+            if (trimmedContent.length > 10 || msg.direction === "neutral") {
+              return diffMs < 12 * 60 * 60 * 1000;
+            }
+            // Для коротких реплик ("Да", "Ок", "+") — окно 10 минут
+            return diffMs < 10 * 60 * 1000;
+          }
+        }
+
+        return false;
+      });
+
+      if (isDuplicate) continue;
 
       deduplicated.push(msg);
     }
@@ -1037,45 +1423,93 @@ export function CrmChatView({
 
   // Отправка сообщения
   const handleSend = useCallback(
-    async (attached?: AttachedFile) => {
+    async (attachedInput?: AttachedFile | AttachedFile[]) => {
+      const attachedList: AttachedFile[] = Array.isArray(attachedInput)
+        ? attachedInput
+        : attachedInput
+          ? [attachedInput]
+          : attachedFiles;
       const text = input.trim();
-      if ((!text && !attached) || sendMessageMutation.isPending || uploadMediaMutation.isPending) return;
+      if (
+        (!text && attachedList.length === 0) ||
+        sendMessageMutation.isPending ||
+        uploadMediaMutation.isPending
+      )
+        return;
 
       const lastMessageWithChannel = [...messages].reverse().find((m) => m.channel && m.channel !== "system");
       const fallbackChannel = lastMessageWithChannel?.channel ?? "telegram";
       const channel = selectedOption?.channel ?? (activeChannel !== "all" ? activeChannel : fallbackChannel);
       const channelAccountId = selectedOption?.channelAccountId;
 
-      let uploadedAttachmentUrl: string | undefined;
-      let uploadedAttachmentType: string | undefined;
+      // Проверка доступности выбранного аккаунта отправки
+      if (selectedOption && !selectedOption.available) {
+        toast.error(selectedOption.unavailableReason || "Выбранный канал недоступен для этого контакта");
+        return;
+      }
 
-      if (attached) {
+      if (attachedList.length > 0) {
+        let anySuccess = false;
+        for (let i = 0; i < attachedList.length; i++) {
+          const fileItem = attachedList[i];
+          let uploadedAttachmentUrl: string | undefined;
+          let uploadedAttachmentType: string | undefined;
+
+          try {
+            const uploadRes = await uploadMediaMutation.mutateAsync(fileItem.file);
+            uploadedAttachmentUrl = uploadRes.url;
+            uploadedAttachmentType = uploadRes.mimeType;
+          } catch {
+            toast.error(`Не удалось загрузить файл "${fileItem.name}" на сервер`);
+            continue;
+          }
+
+          // Первое вложение отправляется с введенным текстом (если есть), остальные — с именем файла
+          const messageContent = i === 0 && text ? text : fileItem.name;
+
+          try {
+            const sentMsg = await sendMessageMutation.mutateAsync({
+              content: messageContent,
+              channel,
+              channel_account_id: channelAccountId || undefined,
+              source: "manager",
+              direction: "outbound",
+              attachment: uploadedAttachmentUrl,
+              attachment_type: uploadedAttachmentType,
+            });
+            if (sentMsg && "deliveryStatus" in sentMsg && sentMsg.deliveryStatus === "failed") {
+              toast.error(sentMsg.deliveryError || `Ошибка отправки файла "${fileItem.name}" клиенту`);
+            } else {
+              anySuccess = true;
+            }
+          } catch (err) {
+            toast.error(err instanceof Error ? err.message : `Не удалось отправить файл "${fileItem.name}"`);
+          }
+        }
+
+        if (anySuccess) {
+          setInput("");
+          setAttachedFiles([]);
+        }
+      } else {
         try {
-          const uploadRes = await uploadMediaMutation.mutateAsync(attached.file);
-          uploadedAttachmentUrl = uploadRes.url;
-          uploadedAttachmentType = uploadRes.mimeType;
-        } catch (uploadErr) {
-          toast.error("Не удалось загрузить файл на сервер");
-          return;
+          const sentMsg = await sendMessageMutation.mutateAsync({
+            content: text,
+            channel,
+            channel_account_id: channelAccountId || undefined,
+            source: "manager",
+            direction: "outbound",
+          });
+          if (sentMsg && "deliveryStatus" in sentMsg && sentMsg.deliveryStatus === "failed") {
+            toast.error(sentMsg.deliveryError || "Ошибка отправки сообщения клиенту");
+          }
+          setInput("");
+        } catch (err) {
+          toast.error(err instanceof Error ? err.message : "Не удалось отправить сообщение");
         }
       }
-
-      try {
-        await sendMessageMutation.mutateAsync({
-          content: text || (attached ? attached.name : "Вложение"),
-          channel,
-          channel_account_id: channelAccountId || undefined,
-          source: "manager",
-          direction: "outbound",
-          attachment: uploadedAttachmentUrl,
-          attachment_type: uploadedAttachmentType,
-        });
-        setInput("");
-      } catch (err) {
-        toast.error(err instanceof Error ? err.message : "Не удалось отправить сообщение");
-      }
     },
-    [input, sendMessageMutation, uploadMediaMutation, selectedOption, activeChannel, messages],
+    [input, attachedFiles, sendMessageMutation, uploadMediaMutation, selectedOption, activeChannel, messages],
   );
 
   // Вызов AI-Copilot (генерация подсказки/черновика ответа)
@@ -1101,7 +1535,7 @@ export function CrmChatView({
         if (action === "enable") {
           toast.success("AI-автопилот активирован");
         } else if (action === "pause") {
-          toast.info("AI-автопилот приостановлен на 1 час");
+          toast.info("AI-автопилот приостановлен (ручной перехват)");
         } else {
           toast.info("AI-автопилот выключен");
         }
@@ -1152,14 +1586,31 @@ export function CrmChatView({
     return groups;
   }, [displayedMessages]);
 
-  const isAiActive =
-    (aiStatus?.aiControl === "enabled" || aiStatus?.status === "enabled") &&
-    !aiStatus?.isPaused &&
-    aiStatus?.status !== "paused";
-  const isAiPaused = Boolean(aiStatus?.isPaused || aiStatus?.status === "paused");
-
   return (
-    <div className={cn("flex h-full min-h-0 flex-col bg-white text-[#111111]", className)}>
+    <div
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+      className={cn("relative flex h-full min-h-0 flex-col bg-white text-[#111111]", className)}
+    >
+      {/* Оверлей при перетаскивании файлов (Twenty CRM Light Canvas) */}
+      {isDragging && (
+        <div className="pointer-events-none absolute inset-0 z-50 flex flex-col items-center justify-center bg-white/90 backdrop-blur-xs p-6 select-none">
+          <div className="flex h-full w-full flex-col items-center justify-center rounded-[12px] border-2 border-dashed border-[#4a38f5] bg-[#4a38f5]/5 text-center p-8 transition-all">
+            <div className="flex h-16 w-16 items-center justify-center rounded-full bg-[#4a38f5]/10 text-[#4a38f5] shadow-xs mb-4">
+              <UploadCloud className="h-8 w-8 animate-bounce text-[#4a38f5]" />
+            </div>
+            <h3 className="text-base font-semibold text-[#111111]">
+              Перетащите файлы сюда для прикрепления к сообщению
+            </h3>
+            <p className="mt-1 text-xs text-[#666666]">
+              Поддерживаются документы, изображения и архивы (до 10 файлов, до 50 МБ каждый)
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* Шапка: статус AI-автопилота и управление */}
       <div className="flex shrink-0 items-center justify-between border-b border-[#e5e5e5] bg-[#fbfbfb] px-4 py-2.5">
         <div className="flex items-center gap-3">
@@ -1181,11 +1632,46 @@ export function CrmChatView({
                 <span className="font-semibold text-emerald-700">AI Автопилот активен</span>
               ) : isAiPaused ? (
                 <span className="text-amber-700 font-medium">
-                  AI на паузе {aiStatus?.pausedUntil ? `до ${formatTime(aiStatus.pausedUntil)}` : ""} (ручной перехват)
+                  AI на паузе {aiStatus?.pausedUntil ? `до ${formatTime(aiStatus.pausedUntil)}` : ""}{" "}
+                  ({aiStatus?.pausedReason === "messenger_takeover" ? "ручной перехват (мессенджер)" : "ручной перехват"})
                 </span>
               ) : (
                 <span className="text-[#666666]">AI Автопилот выключен</span>
               )}
+            </span>
+          </div>
+
+          {/* Разделитель */}
+          <div className="h-4 w-px bg-[#e5e5e5]" />
+
+          {/* Индикатор присутствия собеседника (Presence & Last Seen) */}
+          <div
+            className="flex items-center gap-1.5"
+            title={
+              isClientOnline
+                ? "Собеседник сейчас онлайн в чате или на сайте"
+                : presence?.lastSeenAt
+                  ? `Был(а) в сети: ${new Date(presence.lastSeenAt).toLocaleString("ru-RU")}`
+                  : "Собеседник не в сети"
+            }
+          >
+            <span className="relative flex h-2 w-2">
+              {isClientOnline ? (
+                <>
+                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+                  <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-600" />
+                </>
+              ) : (
+                <span className="relative inline-flex h-2 w-2 rounded-full bg-[#888888]" />
+              )}
+            </span>
+            <span
+              className={cn(
+                "text-xs transition-colors",
+                isClientOnline ? "font-medium text-emerald-700" : "text-[#666666]",
+              )}
+            >
+              {formatLastSeen(presence?.lastSeenAt, isClientOnline)}
             </span>
           </div>
         </div>
@@ -1231,11 +1717,11 @@ export function CrmChatView({
                   type="button"
                   onClick={() => handleAiAction("pause")}
                   disabled={aiControlMutation.isPending}
-                  title="Приостановить автоответчик на 1 час (оператор перехватывает диалог)"
+                  title="Приостановить автоответчик (ручной перехват диалога)"
                   className="inline-flex items-center gap-1.5 rounded-[8px] border border-[#e5e5e5] bg-white px-2 py-1 text-xs text-[#666666] transition-colors hover:bg-[#f5f5f5] hover:text-[#111111] disabled:opacity-50 cursor-pointer"
                 >
                   <Pause className="h-3 w-3 text-amber-600" />
-                  <span>Пауза на 1 ч</span>
+                  <span>Пауза</span>
                 </button>
                 <button
                   type="button"
@@ -1451,7 +1937,37 @@ export function CrmChatView({
 <span className="rounded-[4px] border border-[#e5e5e5] bg-white px-1.5 py-0.2 text-[10px] uppercase tracking-wide text-[#666666]">
                           {message.channel}
                         </span>
+
+                        {Boolean(message.metadata?.is_draft) && (
+                          <span className="rounded-[4px] border border-amber-300 bg-amber-50 px-1.5 py-0.2 text-[10px] font-medium text-amber-700">
+                            Черновик
+                          </span>
+                        )}
                       </div>
+
+                      {/* Индикатор неотправленного черновика */}
+                      {Boolean(message.metadata?.is_draft) && (
+                        <div
+                          className="mb-1.5 flex items-center gap-1.5 rounded-[6px] border border-amber-200 bg-amber-50/90 px-2.5 py-1 text-[11px] font-medium text-amber-800 shadow-2xs"
+                          title="Посетитель сайта набрал этот текст в чате, но покинул страницу до нажатия кнопки 'Отправить'"
+                        >
+                          <Clock className="h-3 w-3 shrink-0 text-amber-600" />
+                          <span>Неотправленный черновик (посетитель покинул сайт)</span>
+                        </div>
+                      )}
+
+                      {/* Индикатор пересланного сообщения */}
+                      {Boolean(message.metadata?.is_forwarded) && (
+                        <div className="mb-1.5 flex items-center gap-1 text-[11px] italic text-[#666666]">
+                          <Forward className="h-3 w-3 text-[#888888]" />
+                          <span>
+                            Переслано
+                            {message.metadata?.forward_from_name
+                              ? ` от ${String(message.metadata.forward_from_name)}`
+                              : ""}
+                          </span>
+                        </div>
+                      )}
 
                       {/* Текст сообщения и Вложение */}
                       {(() => {
@@ -1462,27 +1978,115 @@ export function CrmChatView({
                           ? getAttachmentInfo(message.attachment, message.attachmentType, cleanedContent, message.id)
                           : null;
 
-                        const isDummyContent =
+                        const isSystemPlaceholder =
                           trimmedContent === "." ||
                           trimmedContent === "[документ]" ||
                           trimmedContent === "Вложение" ||
                           trimmedContent === "Фотография" ||
                           trimmedContent === "Видео" ||
                           trimmedContent === "Аудио" ||
-                          /^\[(?:файл|документ|фото|видео|аудио|голосовое|стикер):?\s*[^\]]*\]$/i.test(trimmedContent) ||
-                          (hasAttachment && (
+                          trimmedContent === "Голосовое сообщение" ||
+                          /^\[(?:файл|документ|фото|видео|аудио|голосовое|стикер):?\s*[^\]]*\]$/i.test(trimmedContent);
+
+                        const isFileNameDuplicate = Boolean(
+                          hasAttachment && (
                             trimmedContent === message.attachment ||
                             (info && (trimmedContent === info.fileName || trimmedContent.toLowerCase() === info.fileName.toLowerCase())) ||
                             (placeholderName && (trimmedContent === `[файл: ${placeholderName}]` || trimmedContent === placeholderName))
-                          ));
+                          )
+                        );
+
+                        const isDummyContent = isSystemPlaceholder || isFileNameDuplicate;
+                        const isVisualMedia = Boolean(info && (info.isImage || info.isVideo));
+
+                        const textBlock = !isDummyContent && trimmedContent ? (
+                          <div className={cn("whitespace-pre-wrap break-words leading-relaxed text-[#111111]", isVisualMedia && "mt-2")}>
+                            {renderChatMessageContent(cleanedContent)}
+                          </div>
+                        ) : null;
 
                         return (
                           <>
-                            {!isDummyContent && trimmedContent && (
-                              <div className="whitespace-pre-wrap break-words leading-relaxed text-[#111111]">
-                                {renderChatMessageContent(cleanedContent)}
-                              </div>
-                            )}
+                            {/* Для обычных сообщений и документов: текст сверху */}
+                            {!isVisualMedia && textBlock}
+
+                            {/* Автоматический перевод входящего и иноязычного сообщения на русский язык */}
+                            {(() => {
+                              if (isDummyContent || !trimmedContent) return null;
+                              const translatedRu = message.metadata?.translations?.ru || message.metadata?.translation?.ru;
+                              const rawSourceLang = (message.metadata?.detected_lang || message.metadata?.translation?.source_lang || "").toString();
+                              const sourceLangUpper = rawSourceLang ? rawSourceLang.toUpperCase() : "";
+                              const isTranslating = translatingIds.has(message.id);
+                              const isHidden = hiddenTranslationIds.has(message.id);
+
+                              const cyrillicCount = (cleanedContent.match(/[\u0400-\u04FF]/g) || []).length;
+                              const foreignCount = (cleanedContent.match(/[a-zA-Z\u0E00-\u0E7F\u4E00-\u9FFF]/g) || []).length;
+                              const isForeign = foreignCount >= 3 && foreignCount > cyrillicCount;
+
+                              if (translatedRu) {
+                                return (
+                                  <div className="mt-2 pt-2 border-t border-[#e5e5e5]/80 text-[13px]">
+                                    <div className="flex items-center justify-between gap-1.5 text-[11px] text-[#666666] mb-1 select-none">
+                                      <div className="flex items-center gap-1 font-medium text-[#4a38f5]">
+                                        <Languages className="h-3.5 w-3.5" />
+                                        <span>Перевод на русский{sourceLangUpper ? ` (с ${sourceLangUpper})` : ""}:</span>
+                                      </div>
+                                      <div className="flex items-center gap-2">
+                                        <button
+                                          type="button"
+                                          onClick={() => handleTranslateMessage(message.id, true)}
+                                          disabled={isTranslating}
+                                          className="text-[10px] text-[#888888] hover:text-[#4a38f5] transition-colors disabled:opacity-50"
+                                          title="Перевести повторно"
+                                        >
+                                          {isTranslating ? "Переводим..." : "Обновить"}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => toggleTranslationHidden(message.id)}
+                                          className="text-[10px] text-[#888888] hover:text-[#111111] transition-colors"
+                                          title={isHidden ? "Показать перевод" : "Скрыть перевод"}
+                                        >
+                                          {isHidden ? "Показать" : "Скрыть"}
+                                        </button>
+                                      </div>
+                                    </div>
+                                    {!isHidden && (
+                                      <div className="rounded-[6px] bg-[#fbfbfb] px-2.5 py-1.5 text-[#111111] leading-relaxed border border-[#e5e5e5] shadow-2xs">
+                                        {translatedRu}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              }
+
+                              if (isForeign) {
+                                return (
+                                  <div className="mt-1.5 pt-1.5 border-t border-[#e5e5e5]/50">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleTranslateMessage(message.id, false)}
+                                      disabled={isTranslating}
+                                      className="inline-flex items-center gap-1 rounded-[4px] px-1.5 py-0.5 text-[11px] font-medium text-[#4a38f5] hover:bg-[#4a38f5]/10 transition-colors disabled:opacity-50"
+                                    >
+                                      {isTranslating ? (
+                                        <>
+                                          <Loader2 className="h-3 w-3 animate-spin" />
+                                          <span>Переводим на русский...</span>
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Languages className="h-3 w-3" />
+                                          <span>Перевести на русский</span>
+                                        </>
+                                      )}
+                                    </button>
+                                  </div>
+                                );
+                              }
+
+                              return null;
+                            })()}
 
                             {info && (() => {
                               if (info.isAudio) {
@@ -1504,32 +2108,11 @@ export function CrmChatView({
 
                               if (info.isImage) {
                                 return (
-                                  <div className="mt-2 overflow-hidden rounded-[8px] border border-[#e5e5e5] bg-white shadow-2xs group relative max-w-[320px]">
-                                    <a
-                                      href={info.url}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      className="block overflow-hidden"
-                                      title="Открыть фото в полном размере"
-                                    >
-                                      <img
-                                        src={info.url}
-                                        alt={info.fileName || "Изображение"}
-                                        className="max-h-72 w-auto max-w-full rounded-[6px] object-cover transition-transform duration-150 group-hover:scale-[1.01]"
-                                        loading="lazy"
-                                      />
-                                    </a>
-                                    <a
-                                      href={info.downloadUrl || info.url}
-                                      download={info.fileName}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      className="absolute top-2 right-2 flex h-7 w-7 items-center justify-center rounded-full bg-black/60 text-white opacity-0 transition-opacity group-hover:opacity-100 hover:bg-black/80 shadow-xs"
-                                      title="Скачать изображение"
-                                    >
-                                      <Download className="h-3.5 w-3.5" />
-                                    </a>
-                                  </div>
+                                  <ChatImageAttachment
+                                    url={info.url}
+                                    downloadUrl={info.downloadUrl}
+                                    fileName={info.fileName}
+                                  />
                                 );
                               }
 
@@ -1611,6 +2194,9 @@ export function CrmChatView({
                                 </div>
                               );
                             })()}
+
+                            {/* Для изображений и видео: текст подписи (caption) под медиа */}
+                            {isVisualMedia && textBlock}
                           </>
                         );
                       })()}
@@ -1627,7 +2213,23 @@ export function CrmChatView({
                               </span>
                             )}
                             {message.deliveryStatus === "sent" && (
-                              <span title="Успешно доставлено клиенту" className="flex items-center text-emerald-600">
+                              <span title="Отправлено на сервер (1 серая галочка)" className="flex items-center text-[#888888]">
+                                <Check className="h-3.5 w-3.5" />
+                              </span>
+                            )}
+                            {message.deliveryStatus === "delivered" && (
+                              <span
+                                title={`Доставлено получателю${message.deliveredAt ? ` (${formatTime(message.deliveredAt)})` : ""} (2 серые галочки)`}
+                                className="flex items-center text-[#888888]"
+                              >
+                                <CheckCheck className="h-3.5 w-3.5" />
+                              </span>
+                            )}
+                            {message.deliveryStatus === "read" && (
+                              <span
+                                title={`Прочитано получателем${message.readAt ? ` (${formatTime(message.readAt)})` : ""} (2 зеленые галочки)`}
+                                className="flex items-center text-emerald-500"
+                              >
                                 <CheckCheck className="h-3.5 w-3.5" />
                               </span>
                             )}
@@ -1644,7 +2246,12 @@ export function CrmChatView({
                         ) : (
                           <span className="inline-flex items-center">
                             {message.deliveryStatus === "received" && (
-                              <span title="Получено от клиента" className="flex items-center text-emerald-600">
+                              <span title="Получено от клиента" className="flex items-center text-[#888888]">
+                                <Check className="h-3.5 w-3.5" />
+                              </span>
+                            )}
+                            {message.deliveryStatus === "read" && (
+                              <span title="Прочитано оператором" className="flex items-center text-emerald-500">
                                 <CheckCheck className="h-3.5 w-3.5" />
                               </span>
                             )}
@@ -1671,19 +2278,24 @@ export function CrmChatView({
       <div className="shrink-0 border-t border-[#e5e5e5] bg-[#fbfbfb] p-3">
         {/* Выбор «Пишем от:» */}
         <div className="mb-2 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <span className="text-xs font-medium text-[#666666]">Пишем от:</span>
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <span className="shrink-0 text-xs font-medium text-[#666666]">Пишем от:</span>
             {sendFromOptionsQuery.isLoading ? (
               <span className="inline-flex items-center gap-1.5 text-xs text-[#888888]">
                 <Loader2 className="h-3 w-3 animate-spin text-[#888888]" />
                 Загрузка каналов...
               </span>
             ) : sendFromOptions.length > 0 ? (
-              <div className="flex items-center gap-1.5">
+              <div className="flex min-w-0 flex-1 items-center gap-1.5">
                 <select
                   value={selectedChannelAccountId}
                   onChange={(e) => handleSelectAccount(e.target.value)}
-                  className="h-7 rounded-[8px] border border-[#e5e5e5] bg-white px-2 text-xs font-medium text-[#111111] shadow-2xs outline-none transition-colors hover:border-[#cccccc] focus:border-[#4a38f5] cursor-pointer"
+                  title={
+                    selectedOption
+                      ? `${selectedOption.label}${!selectedOption.available && selectedOption.unavailableReason ? ` — ${selectedOption.unavailableReason}` : ""}`
+                      : undefined
+                  }
+                  className="h-7 max-w-full min-w-0 rounded-[8px] border border-[#e5e5e5] bg-white px-2 text-xs font-medium text-[#111111] shadow-2xs outline-none transition-colors hover:border-[#cccccc] focus:border-[#4a38f5] cursor-pointer"
                 >
                   {sendFromOptions.map((opt) => (
                     <option
@@ -1709,10 +2321,12 @@ export function CrmChatView({
             value={input}
             onChange={setInput}
             onSend={(attached) => void handleSend(attached)}
-            isSending={sendMessageMutation.isPending}
+            isSending={sendMessageMutation.isPending || uploadMediaMutation.isPending}
             onAiDraft={handleGenerateAiDraft}
             isAiDraftPending={aiDraftMutation.isPending}
             placeholder="Написать сообщение"
+            attachedFiles={attachedFiles}
+            onAttachedFilesChange={setAttachedFiles}
           />
         </div>
       </div>

@@ -1,6 +1,7 @@
 export type RepairStatus =
   | "intake"
   | "waiting_parts"
+  | "parts_order"
   | "ready"
   | "issued"
   | "diagnostics"
@@ -10,12 +11,35 @@ export type RepairStatus =
 
 export type RepairPriority = "low" | "normal" | "high" | "urgent";
 
+export type RepairPaymentStatus = "unpaid" | "invoiced" | "paid";
+
+export const PAYMENT_STATUS_LABELS: Record<RepairPaymentStatus, string> = {
+  unpaid: "Не оплачен",
+  invoiced: "Счет выставлен",
+  paid: "Оплачен",
+};
+
+export const PAYMENT_STATUS_COLORS: Record<RepairPaymentStatus, string> = {
+  unpaid: "bg-[#f5f5f5] text-[#666666] border-[#e5e5e5]",
+  invoiced: "bg-sky-50 text-sky-700 border-sky-200",
+  paid: "bg-emerald-50 text-emerald-700 border-emerald-200",
+};
+
+export function getRepairPaymentStatusLabel(status: RepairPaymentStatus): string {
+  return PAYMENT_STATUS_LABELS[status] ?? "Не оплачен";
+}
+
+export function getRepairPaymentStatusColors(status: RepairPaymentStatus): string {
+  return PAYMENT_STATUS_COLORS[status] ?? PAYMENT_STATUS_COLORS.unpaid;
+}
+
 export interface EquipmentInfo {
   type: string;
   brand: string;
   model: string;
   serial_number: string;
   package_contents: string;
+  package_contents_items?: string[];
   appearance: string;
 }
 
@@ -32,16 +56,32 @@ export interface WorkItem {
   description: string;
   master_name: string;
   master_id: string;
+  quantity?: number;
+  unit_price?: number;
   cost: number;
+}
+
+export interface PartBatchAllocation {
+  batchId: string | null;
+  batchNumber: string;
+  supplierName: string;
+  quantity: number;
+  unitCost: number;
+  totalCost: number;
 }
 
 export interface PartItem {
   id: string;
+  warehouse_item_id?: string | null;
+  status?: string | null;
   name: string;
   article: string;
   quantity: number;
   retail_price: number;
   cost_price: number;
+  consumed_at?: string | null;
+  cost_source?: string;
+  batch_allocations?: PartBatchAllocation[];
 }
 
 export interface RepairTicket {
@@ -52,6 +92,7 @@ export interface RepairTicket {
   deal_note?: string | null;
   deal_budget?: number | null;
   deal_stage_name?: string | null;
+  deal_payment_status?: RepairPaymentStatus | null;
   company_id?: string | null;
   company_name?: string | null;
   company_inn?: string | null;
@@ -59,10 +100,13 @@ export interface RepairTicket {
   customer_phone: string;
   customer_email?: string | null;
   customer_id: string;
+  additional_contacts?: { name: string; phone: string; role?: string }[];
   equipment: EquipmentInfo;
   defect_description: string;
+  malfunctions?: string[];
   defect_photos: string[];
   status: RepairStatus;
+  payment_status: RepairPaymentStatus;
   priority: RepairPriority;
   master_name: string;
   master_id: string;
@@ -115,28 +159,12 @@ export interface RepairTotals {
   marginPercent: number;
 }
 
-export type RepairFilterStatus = RepairStatus | "all";
-
-export const EQUIPMENT_TYPES = [
-  "Смартфон",
-  "Планшет",
-  "Ноутбук",
-  "Компьютер (ПК)",
-  "Монитор",
-  "Принтер / МФУ",
-  "Серверное оборудование",
-  "Фото/видеокамера",
-  "Смарт-часы",
-  "Беспроводные наушники",
-  "Игровая приставка",
-  "Другое",
-] as const;
-
-export type EquipmentType = (typeof EQUIPMENT_TYPES)[number];
+export type RepairFilterStatus = RepairStatus | "all" | "active";
 
 const STATUS_LABELS: Record<RepairStatus, string> = {
   intake: "Принят",
   waiting_parts: "Заказ запчастей",
+  parts_order: "Заказ запчастей",
   ready: "Готов",
   issued: "Выдан",
   diagnostics: "Диагностика",
@@ -148,6 +176,7 @@ const STATUS_LABELS: Record<RepairStatus, string> = {
 const STATUS_COLORS: Record<RepairStatus, string> = {
   intake: "bg-[#e0f2fe] text-[#0369a1] border-[#bae6fd]", // Голубой (скриншот 1)
   waiting_parts: "bg-[#fef3c7] text-[#92400e] border-[#fde68a]", // Янтарный
+  parts_order: "bg-[#fef3c7] text-[#92400e] border-[#fde68a]", // Янтарный
   ready: "bg-[#dcfce7] text-[#15803d] border-[#bbf7d0]", // Изумрудно-зеленый
   issued: "bg-[#f0fdf4] text-[#166534] border-[#bbf7d0]", // Зеленый (скриншот 1)
   diagnostics: "bg-sky-50 text-sky-700 border-sky-200",

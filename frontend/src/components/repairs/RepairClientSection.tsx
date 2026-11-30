@@ -8,11 +8,14 @@ import {
   ChevronDown,
   ChevronUp,
   FileText,
+  Info,
   Loader2,
   Mail,
+  MessageCircle,
   Phone,
   PlusCircle,
   RotateCcw,
+  Send,
   Sparkles,
   Trash2,
   User,
@@ -22,8 +25,11 @@ import {
 import type { CreateRepairPayload } from "@/schemas/repair.schema";
 import {
   useRepairClientLookup,
+  useCompanyInnLookup,
   type ClientLookupDealDTO,
   type ClientLookupResultDTO,
+  type ClientMessengerSourceDTO,
+  type ExistingContactDTO,
 } from "@/lib/api/use-repairs";
 import { formatAsYouType, formatPhone } from "@/lib/utils/phone";
 import { cn } from "@/lib/utils";
@@ -75,13 +81,31 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
 
   // Локальные состояния инпутов для гладкого ввода
   const [phoneInput, setPhoneInput] = useState(customerPhone ? formatPhone(customerPhone) : "");
-  const [debouncedPhone, setDebouncedPhone] = useState(customerPhone);
+  const [debouncedPhone, setDebouncedPhone] = useState(customerPhone ? formatPhone(customerPhone) : "");
   const [debouncedName, setDebouncedName] = useState(customerName);
+  const lastLocalPhoneRef = useRef<string>(customerPhone);
+
+  // Синхронизация локального инпута телефона при внешнем изменении формы (например, подстановка из сделки или reset)
+  useEffect(() => {
+    if (customerPhone === lastLocalPhoneRef.current) return;
+    const formatted = customerPhone ? formatPhone(customerPhone) : "";
+    lastLocalPhoneRef.current = customerPhone;
+    setPhoneInput(formatted);
+    setDebouncedPhone(formatted);
+  }, [customerPhone]);
 
   // Организация и реквизиты
+  const isCompanyFormVal = form.watch("is_company");
   const [isCompanyChecked, setIsCompanyChecked] = useState<boolean>(
-    Boolean(companyName || companyInn || form.watch("company_id")),
+    Boolean(isCompanyFormVal || companyName || companyInn || form.watch("company_id")),
   );
+
+  // Синхронизация состояния чекбокса с формой
+  useEffect(() => {
+    if (isCompanyFormVal !== undefined && isCompanyFormVal !== isCompanyChecked) {
+      setIsCompanyChecked(isCompanyFormVal);
+    }
+  }, [isCompanyFormVal]);
   const [isRequisitesOpen, setIsRequisitesOpen] = useState<boolean>(
     Boolean(companyInn || companyOgrn || companyBik || companyAccountNumber || companyLegalAddress),
   );
@@ -118,11 +142,45 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
     return () => clearTimeout(handler);
   }, [customerName]);
 
-  // Реактивный поиск по телефону или имени
+  // Debounce ИНН (350ms) для реактивного автопоиска
+  const [debouncedInn, setDebouncedInn] = useState(companyInn);
+  useEffect(() => {
+    const handler = setTimeout(() => {
+      setDebouncedInn(companyInn);
+    }, 350);
+    return () => clearTimeout(handler);
+  }, [companyInn]);
+
+  // Сквозной поиск реквизитов организации по ИНН (DaData / ФНС ЕГРЮЛ)
+  const innLookupQuery = useCompanyInnLookup(debouncedInn);
+  const isInnLoading = innLookupQuery.isLoading || innLookupQuery.isFetching;
+
+  // Автозаполнение реквизитов при успешном нахождении в реестре
+  useEffect(() => {
+    if (innLookupQuery.data) {
+      const info = innLookupQuery.data;
+      if (info.name) {
+        form.setValue("company_name", info.name, { shouldDirty: true, shouldValidate: true });
+      }
+      if (info.ogrn) {
+        form.setValue("company_ogrn", info.ogrn, { shouldDirty: true });
+      }
+      if (info.legalAddress) {
+        form.setValue("company_legal_address", info.legalAddress, { shouldDirty: true });
+      }
+      // ВАЖНО: Разделение сущностей Контакт (физическое лицо / заявитель) и Организация (юрлицо / ИП).
+      // Автоматическое перезаписывание customer_name именем директора/ИП СТРОГО ЗАПРЕЩЕНО.
+      // По умолчанию поля не связаны. Перенос имени доступен только по явному клику пользователя в UI.
+      setIsRequisitesOpen(true);
+    }
+  }, [innLookupQuery.data, form]);
+
+  // Реактивный поиск по номеру телефона или имени (при отсутствии полного номера)
+  const phoneDigitsCount = debouncedPhone.replace(/\D/g, "").length;
   const lookupQuery = useRepairClientLookup({
     phone: debouncedPhone,
-    query: debouncedName,
-    enabled: !isManuallyDetached && (debouncedPhone.replace(/\D/g, "").length >= 6 || debouncedName.trim().length >= 2),
+    query: phoneDigitsCount < 6 ? debouncedName : "",
+    enabled: !isManuallyDetached && (phoneDigitsCount >= 6 || debouncedName.trim().length >= 2),
   });
 
   const lookupData: ClientLookupResultDTO | undefined = lookupQuery.data;
@@ -130,55 +188,101 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
 
   // Автозаполнение формы при обнаружении клиента
   useEffect(() => {
-    if (!lookupData || !lookupData.found || !lookupData.client || isManuallyDetached) {
+    if (!lookupData || !lookupData.found || isManuallyDetached) {
       return;
     }
 
     const client = lookupData.client;
+    if (client) {
+      // Заполняем ID клиента в форме
+      form.setValue("customer_id", client.id, { shouldDirty: true });
 
-    // Заполняем ID клиента в форме
-    form.setValue("customer_id", client.id, { shouldDirty: true });
+      // Если ФИО еще не заполнено, подставляем из базы
+      if (!customerName || customerName.trim() === "") {
+        const fullName = [client.lastName, client.firstName, client.middleName].filter(Boolean).join(" ").trim();
+        if (fullName) {
+          form.setValue("customer_name", fullName, { shouldValidate: true, shouldDirty: true });
+        }
+      }
 
-    // Если ФИО еще не заполнено, подставляем из базы
-    if (!customerName || customerName.trim() === "") {
-      const fullName = [client.lastName, client.firstName, client.middleName].filter(Boolean).join(" ").trim();
-      if (fullName) {
-        form.setValue("customer_name", fullName, { shouldValidate: true, shouldDirty: true });
+      // Если телефон еще не заполнен, подставляем из базы
+      if ((!customerPhone || customerPhone.trim() === "") && client.phone) {
+        const formatted = formatPhone(client.phone);
+        lastLocalPhoneRef.current = formatted;
+        setPhoneInput(formatted);
+        setDebouncedPhone(formatted);
+        form.setValue("customer_phone", formatted, { shouldValidate: true, shouldDirty: true });
+      }
+
+      // Если email еще не заполнен
+      if ((!customerEmail || customerEmail.trim() === "") && client.email) {
+        form.setValue("customer_email", client.email, { shouldDirty: true });
+      }
+
+      // Если у клиента есть компания или реквизиты
+      if (lookupData.company) {
+        setIsCompanyChecked(true);
+        form.setValue("is_company", true, { shouldValidate: true, shouldDirty: true });
+        form.setValue("company_id", lookupData.company.id, { shouldDirty: true });
+        form.setValue("company_name", lookupData.company.name, { shouldValidate: true, shouldDirty: true });
+        if (lookupData.company.inn) form.setValue("company_inn", lookupData.company.inn, { shouldDirty: true });
+        if (lookupData.company.ogrn) form.setValue("company_ogrn", lookupData.company.ogrn, { shouldDirty: true });
+        if (lookupData.company.bik) form.setValue("company_bik", lookupData.company.bik, { shouldDirty: true });
+        if (lookupData.company.accountNumber) {
+          form.setValue("company_account_number", lookupData.company.accountNumber, { shouldDirty: true });
+        }
+        if (lookupData.company.legalAddress) {
+          form.setValue("company_legal_address", lookupData.company.legalAddress, { shouldDirty: true });
+        }
+      } else if (client.companyName && !companyName) {
+        setIsCompanyChecked(true);
+        form.setValue("is_company", true, { shouldValidate: true, shouldDirty: true });
+        if (client.companyId) form.setValue("company_id", client.companyId, { shouldDirty: true });
+        form.setValue("company_name", client.companyName, { shouldValidate: true, shouldDirty: true });
+      }
+    } else if (lookupData.existingContact?.contactId) {
+      const ec = lookupData.existingContact;
+      form.setValue("customer_id", ec.contactId || "", { shouldDirty: true });
+      if (!customerName || customerName.trim() === "") {
+        form.setValue("customer_name", ec.fullName, { shouldValidate: true, shouldDirty: true });
+      }
+      if ((!customerPhone || customerPhone.trim() === "") && ec.phone) {
+        const formatted = formatPhone(ec.phone);
+        lastLocalPhoneRef.current = formatted;
+        setPhoneInput(formatted);
+        setDebouncedPhone(formatted);
+        form.setValue("customer_phone", formatted, { shouldValidate: true, shouldDirty: true });
+      }
+      if ((!customerEmail || customerEmail.trim() === "") && ec.email) {
+        form.setValue("customer_email", ec.email, { shouldDirty: true });
+      }
+      if (lookupData.company) {
+        setIsCompanyChecked(true);
+        form.setValue("is_company", true, { shouldValidate: true, shouldDirty: true });
+        form.setValue("company_id", lookupData.company.id, { shouldDirty: true });
+        form.setValue("company_name", lookupData.company.name, { shouldValidate: true, shouldDirty: true });
+        if (lookupData.company.inn) form.setValue("company_inn", lookupData.company.inn, { shouldDirty: true });
+        if (lookupData.company.ogrn) form.setValue("company_ogrn", lookupData.company.ogrn, { shouldDirty: true });
+        if (lookupData.company.bik) form.setValue("company_bik", lookupData.company.bik, { shouldDirty: true });
+        if (lookupData.company.accountNumber) {
+          form.setValue("company_account_number", lookupData.company.accountNumber, { shouldDirty: true });
+        }
+        if (lookupData.company.legalAddress) {
+          form.setValue("company_legal_address", lookupData.company.legalAddress, { shouldDirty: true });
+        }
+      } else if (ec.companyName && !companyName) {
+        setIsCompanyChecked(true);
+        form.setValue("is_company", true, { shouldValidate: true, shouldDirty: true });
+        if (ec.companyId) form.setValue("company_id", ec.companyId, { shouldDirty: true });
+        form.setValue("company_name", ec.companyName, { shouldValidate: true, shouldDirty: true });
       }
     }
-
-    // Если email еще не заполнен
-    if ((!customerEmail || customerEmail.trim() === "") && client.email) {
-      form.setValue("customer_email", client.email, { shouldDirty: true });
-    }
-
-    // Если у клиента есть компания или реквизиты
-    if (lookupData.company) {
-      setIsCompanyChecked(true);
-      form.setValue("company_id", lookupData.company.id, { shouldDirty: true });
-      form.setValue("company_name", lookupData.company.name, { shouldDirty: true });
-      if (lookupData.company.inn) form.setValue("company_inn", lookupData.company.inn, { shouldDirty: true });
-      if (lookupData.company.ogrn) form.setValue("company_ogrn", lookupData.company.ogrn, { shouldDirty: true });
-      if (lookupData.company.bik) form.setValue("company_bik", lookupData.company.bik, { shouldDirty: true });
-      if (lookupData.company.accountNumber) {
-        form.setValue("company_account_number", lookupData.company.accountNumber, { shouldDirty: true });
-      }
-      if (lookupData.company.legalAddress) {
-        form.setValue("company_legal_address", lookupData.company.legalAddress, { shouldDirty: true });
-      }
-    } else if (client.companyName && !companyName) {
-      setIsCompanyChecked(true);
-      if (client.companyId) form.setValue("company_id", client.companyId, { shouldDirty: true });
-      form.setValue("company_name", client.companyName, { shouldDirty: true });
-    }
-
-    // Если есть активные сделки и сделка в форме еще не выбрана — по умолчанию не навязываем,
-    // но если сделка ровно одна, можно оставить выбор пользователю
   }, [lookupData, isManuallyDetached]);
 
   const handlePhoneChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const rawVal = e.target.value;
     const formatted = formatAsYouType(rawVal, "RU");
+    lastLocalPhoneRef.current = formatted;
     setPhoneInput(formatted);
     form.setValue("customer_phone", formatted, { shouldValidate: true, shouldDirty: true });
     if (isManuallyDetached) {
@@ -188,10 +292,13 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
 
   const handleClearCustomer = () => {
     setIsManuallyDetached(true);
+    lastLocalPhoneRef.current = "";
     form.setValue("customer_id", "");
     form.setValue("deal_id", "");
     form.setValue("customer_name", "");
+    form.setValue("customer_phone", "");
     form.setValue("customer_email", "");
+    form.setValue("is_company", false);
     form.setValue("company_id", "");
     form.setValue("company_name", "");
     form.setValue("company_inn", "");
@@ -201,8 +308,57 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
     form.setValue("company_legal_address", "");
     form.setValue("additional_contacts", []);
     setPhoneInput("");
+    setDebouncedPhone("");
     setIsCompanyChecked(false);
     setIsRequisitesOpen(false);
+    form.clearErrors("company_name");
+  };
+
+  const handleApplyExistingContact = () => {
+    if (!lookupData?.existingContact) return;
+    const ec = lookupData.existingContact;
+    const client = lookupData.client;
+
+    if (ec.contactId) {
+      form.setValue("customer_id", ec.contactId, { shouldDirty: true });
+    }
+    if (ec.fullName) {
+      form.setValue("customer_name", ec.fullName, { shouldValidate: true, shouldDirty: true });
+    }
+    if (ec.phone) {
+      const formatted = formatPhone(ec.phone);
+      lastLocalPhoneRef.current = formatted;
+      setPhoneInput(formatted);
+      setDebouncedPhone(formatted);
+      form.setValue("customer_phone", formatted, { shouldValidate: true, shouldDirty: true });
+    }
+    const emailToSet = ec.email || client?.email;
+    if (emailToSet) {
+      form.setValue("customer_email", emailToSet, { shouldValidate: true, shouldDirty: true });
+    }
+
+    if (lookupData.company) {
+      setIsCompanyChecked(true);
+      form.setValue("is_company", true, { shouldValidate: true, shouldDirty: true });
+      form.setValue("company_id", lookupData.company.id, { shouldDirty: true });
+      form.setValue("company_name", lookupData.company.name, { shouldValidate: true, shouldDirty: true });
+      if (lookupData.company.inn) form.setValue("company_inn", lookupData.company.inn, { shouldDirty: true });
+      if (lookupData.company.ogrn) form.setValue("company_ogrn", lookupData.company.ogrn, { shouldDirty: true });
+      if (lookupData.company.bik) form.setValue("company_bik", lookupData.company.bik, { shouldDirty: true });
+      if (lookupData.company.accountNumber) {
+        form.setValue("company_account_number", lookupData.company.accountNumber, { shouldDirty: true });
+      }
+      if (lookupData.company.legalAddress) {
+        form.setValue("company_legal_address", lookupData.company.legalAddress, { shouldDirty: true });
+      }
+    } else if (ec.companyName || client?.companyName) {
+      const cName = ec.companyName || client?.companyName || "";
+      const cId = ec.companyId || client?.companyId || null;
+      setIsCompanyChecked(true);
+      form.setValue("is_company", true, { shouldValidate: true, shouldDirty: true });
+      if (cId) form.setValue("company_id", cId, { shouldDirty: true });
+      form.setValue("company_name", cName, { shouldValidate: true, shouldDirty: true });
+    }
   };
 
   const handleSelectDeal = (selectedId: string) => {
@@ -215,6 +371,7 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
 
   const handleToggleCompany = (checked: boolean) => {
     setIsCompanyChecked(checked);
+    form.setValue("is_company", checked, { shouldValidate: true, shouldDirty: true });
     if (!checked) {
       form.setValue("company_id", "");
       form.setValue("company_name", "");
@@ -224,10 +381,18 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
       form.setValue("company_account_number", "");
       form.setValue("company_legal_address", "");
       setIsRequisitesOpen(false);
+      form.clearErrors("company_name");
+    } else {
+      void form.trigger("company_name");
     }
   };
 
+  const handleApplySuggestedName = (name: string) => {
+    form.setValue("customer_name", name, { shouldValidate: true, shouldDirty: true });
+  };
+
   const hasClientFound = Boolean(lookupData?.found && lookupData?.client);
+  const hasMessengerProfiles = Boolean(lookupData?.sources && lookupData.sources.length > 0);
   const activeDeals: ClientLookupDealDTO[] = lookupData?.activeDeals ?? [];
   const digitsCount = phoneInput.replace(/\D/g, "").length;
 
@@ -242,9 +407,16 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
           <span className="text-[13px] font-semibold text-[#111111]">Клиент и сделка</span>
         </div>
 
-        {/* Индикатор статуса клиента в CRM */}
+        {/* Индикатор статуса клиента в CRM и мессенджерах */}
         <div className="flex items-center gap-2">
-          {isLookupLoading && (
+          {isLookupLoading && digitsCount >= 10 && (
+            <span className="inline-flex items-center gap-1.5 text-xs text-[#4a38f5] font-medium">
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-[#4a38f5]" />
+              Поиск по базам мессенджеров...
+            </span>
+          )}
+
+          {isLookupLoading && digitsCount < 10 && (
             <span className="inline-flex items-center gap-1.5 text-xs text-[#888888]">
               <Loader2 className="h-3.5 w-3.5 animate-spin text-[#4a38f5]" />
               Поиск в CRM...
@@ -258,14 +430,21 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
             </span>
           )}
 
-          {!isLookupLoading && !hasClientFound && digitsCount >= 10 && (
+          {!isLookupLoading && !hasClientFound && hasMessengerProfiles && (
+            <span className="inline-flex items-center gap-1 rounded-[4px] bg-indigo-50 px-2 py-0.5 text-xs font-medium text-[#4a38f5] border border-indigo-200">
+              <Sparkles className="h-3 w-3 text-[#4a38f5]" />
+              Найден в мессенджерах
+            </span>
+          )}
+
+          {!isLookupLoading && !hasClientFound && !hasMessengerProfiles && digitsCount >= 10 && (
             <span className="inline-flex items-center gap-1 rounded-[4px] bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-800 border border-amber-200">
               <UserPlus className="h-3 w-3" />
               Новый клиент
             </span>
           )}
 
-          {(hasClientFound || customerName || phoneInput) && (
+          {(hasClientFound || hasMessengerProfiles || customerName || phoneInput) && (
             <button
               type="button"
               onClick={handleClearCustomer}
@@ -336,6 +515,69 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
           {form.formState.errors.customer_name && (
             <p className="text-[11px] text-rose-600">{form.formState.errors.customer_name.message}</p>
           )}
+
+          {/* Интерактивная 1-click плашка подсказки имени */}
+          {lookupData?.suggestedName && (
+            <div className="pt-1">
+              {customerName !== lookupData.suggestedName ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-[6px] border border-[#fef08a] bg-[#fefce8] px-2.5 py-1.5 text-xs text-[#854d0e]">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="shrink-0">💡</span>
+                    <span className="text-xs break-words">
+                      {lookupData.suggestedSource === "telegram" ? "Telegram" : lookupData.suggestedSource === "whatsapp" ? "WhatsApp" : "Мессенджер"}:
+                      {" "}
+                      <strong className="font-semibold text-[#111111]">{lookupData.suggestedName}</strong>
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleApplySuggestedName(lookupData.suggestedName!)}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-[4px] bg-[#4a38f5] px-2.5 py-1 text-[11px] font-medium text-white shadow-2xs transition-colors hover:bg-[#3d2ee0]"
+                  >
+                    <Check className="h-3 w-3" />
+                    Использовать
+                  </button>
+                </div>
+              ) : (
+                <div className="flex items-center gap-1.5 px-0.5 text-[11px] text-emerald-700">
+                  <Check className="h-3 w-3 text-emerald-600 shrink-0" />
+                  <span>
+                    Имя из {lookupData.suggestedSource === "telegram" ? "Telegram" : lookupData.suggestedSource === "whatsapp" ? "WhatsApp" : "мессенджера"} применено ({lookupData.suggestedName})
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Интерактивная подсказка имени из ЕГРИП / ЕГРЮЛ по ИНН (по умолчанию не перезаписывает) */}
+          {!lookupData?.suggestedName && innLookupQuery.data?.directorName && customerName?.trim().toLowerCase() !== innLookupQuery.data.directorName.trim().toLowerCase() && (
+            <div className="pt-1">
+              <div className="flex items-center justify-between gap-1.5 rounded-[6px] border border-indigo-100 bg-indigo-50/60 px-2.5 py-1 text-xs text-indigo-950">
+                <span className="flex items-center gap-1.5 truncate">
+                  <span className="text-xs">💡</span>
+                  <span className="truncate">
+                    {innLookupQuery.data.type === "INDIVIDUAL" ? "Владелец ИП по ИНН:" : "Руководитель по ИНН:"}{" "}
+                    <strong className="font-semibold text-[#111111]">{innLookupQuery.data.directorName}</strong>
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (innLookupQuery.data?.directorName) {
+                      form.setValue("customer_name", innLookupQuery.data.directorName, {
+                        shouldValidate: true,
+                        shouldDirty: true,
+                      });
+                    }
+                  }}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-[4px] bg-[#4a38f5] px-2 py-0.5 text-[11px] font-medium text-white shadow-2xs transition-colors hover:bg-[#3d2ee0]"
+                >
+                  <Check className="h-3 w-3" />
+                  Использовать
+                </button>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Email */}
@@ -365,6 +607,159 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
           )}
         </div>
       </div>
+
+      {/* Карточка дедупликации существующего клиента CRM */}
+      {lookupData?.existingContact && !isManuallyDetached && (
+        <div className="rounded-[8px] border border-amber-200 bg-amber-50/50 p-3 shadow-2xs transition-all">
+          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] bg-amber-100 text-amber-800">
+                <UserCheck className="h-4 w-4" />
+              </div>
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-[13px] font-semibold text-[#111111]">
+                    Клиент уже есть в базе CRM
+                  </span>
+                  <span className="rounded-[4px] bg-emerald-100 px-2 py-0.5 text-[11px] font-medium text-emerald-800 border border-emerald-200">
+                    Дедупликация активна
+                  </span>
+                </div>
+                <p className="text-xs text-[#666666] mt-0.5">
+                  {lookupData.existingContact.matchedBy === "name" ? (
+                    <>
+                      По запросу найден клиент <strong className="text-[#111111]">{lookupData.existingContact.fullName}</strong>
+                      {lookupData.existingContact.phone ? (
+                        <> (тел. <span className="font-mono tabular-nums text-[#111111] font-medium">{lookupData.existingContact.phone}</span>)</>
+                      ) : null}.
+                    </>
+                  ) : (
+                    <>
+                      По номеру <span className="font-mono tabular-nums text-[#111111] font-medium">{lookupData.existingContact.phone || phoneInput}</span> найден клиент{" "}
+                      <strong className="text-[#111111]">{lookupData.existingContact.fullName}</strong>.
+                    </>
+                  )}
+                </p>
+                <div className="flex items-center gap-3 mt-2 text-[11px] text-[#666666]">
+                  <span className="inline-flex items-center gap-1">
+                    <span className="h-1.5 w-1.5 rounded-full bg-[#4a38f5]" />
+                    Заказов в сервисе: <strong className="font-mono tabular-nums text-[#111111]">{lookupData.existingContact.repairsCount}</strong>
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                    Открытых сделок: <strong className="font-mono tabular-nums text-[#111111]">{lookupData.existingContact.activeDealsCount}</strong>
+                  </span>
+                </div>
+                <p className="text-[11px] text-amber-800/90 mt-1.5">
+                  Заявка будет привязана к существующему клиенту без создания дубликата.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
+              {customerId === lookupData.existingContact.contactId ? (
+                <span className="inline-flex items-center gap-1 rounded-[6px] bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-700 border border-emerald-200">
+                  <Check className="h-3.5 w-3.5 text-emerald-600" />
+                  Привязан к клиенту
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleApplyExistingContact}
+                  className="inline-flex items-center gap-1.5 rounded-[6px] bg-[#4a38f5] px-2.5 py-1 text-xs font-medium text-white shadow-2xs hover:bg-[#3d2ee0] transition-colors"
+                >
+                  <Check className="h-3.5 w-3.5" />
+                  Привязать
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleClearCustomer}
+                className="text-[11px] text-[#888888] hover:text-rose-600 transition-colors underline underline-offset-2"
+              >
+                Создать нового
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Авто-ресерч и подсказка обогащения данных по мессенджерам */}
+      {isLookupLoading && digitsCount >= 10 && (
+        <div className="flex items-center gap-2 rounded-[6px] border border-indigo-100 bg-indigo-50/50 px-3 py-2 text-xs text-[#4a38f5]">
+          <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0 text-[#4a38f5]" />
+          <span>Поиск по базам мессенджеров (Telegram, WhatsApp, MAX)...</span>
+        </div>
+      )}
+
+      {!isLookupLoading && Boolean(lookupData?.suggestedName || (lookupData?.sources && lookupData.sources.length > 0)) && (
+        <div className="rounded-[6px] border border-[#e5e5e5] bg-[#fafafa] p-2.5 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <div className="flex h-5 w-5 items-center justify-center rounded-[4px] bg-[#4a38f5]/10 text-[#4a38f5]">
+                <Sparkles className="h-3 w-3" />
+              </div>
+              <span className="text-xs text-[#111111]">
+                {lookupData?.suggestedName ? (
+                  <>
+                    Найдено имя: <strong className="font-semibold text-[#111111]">{lookupData.suggestedName}</strong>
+                  </>
+                ) : (
+                  "Найдены профили в мессенджерах"
+                )}
+              </span>
+            </div>
+
+            {lookupData?.suggestedName && customerName !== lookupData.suggestedName && (
+              <button
+                type="button"
+                onClick={() => handleApplySuggestedName(lookupData.suggestedName!)}
+                className="inline-flex items-center gap-1.5 rounded-[6px] bg-[#4a38f5] px-2.5 py-1 text-xs font-medium text-white shadow-2xs transition-colors hover:bg-[#3d2ee0]"
+              >
+                <Check className="h-3 w-3" />
+                Подставить ФИО
+              </button>
+            )}
+          </div>
+
+          {lookupData?.sources && lookupData.sources.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 pt-1.5 border-t border-[#f0f0f0]">
+              <span className="text-[11px] font-medium text-[#666666]">Источники:</span>
+              {lookupData.sources.map((src, i) => (
+                <span
+                  key={`${src.channel}-${i}`}
+                  className={cn(
+                    "inline-flex items-center gap-1 rounded-[4px] border px-2 py-0.5 text-[11px] font-medium",
+                    src.channel === "telegram" && "bg-sky-50 text-sky-700 border-sky-200",
+                    src.channel === "whatsapp" && "bg-emerald-50 text-emerald-700 border-emerald-200",
+                    src.channel === "max" && "bg-indigo-50 text-[#4a38f5] border-indigo-200",
+                    src.channel === "crm" && "bg-slate-50 text-slate-700 border-slate-200",
+                  )}
+                >
+                  {src.channel === "telegram" && <Send className="h-3 w-3" />}
+                  {src.channel === "whatsapp" && <MessageCircle className="h-3 w-3" />}
+                  {src.channel === "max" && <Sparkles className="h-3 w-3" />}
+                  {src.channel === "crm" && <UserCheck className="h-3 w-3" />}
+                  <span>
+                    {src.channel === "telegram" && "Telegram"}
+                    {src.channel === "whatsapp" && "WhatsApp"}
+                    {src.channel === "max" && "MAX"}
+                    {src.channel === "crm" && "CRM"}
+                    {src.username ? `: @${src.username}` : (src.name && src.name !== "Telegram" ? `: ${src.name}` : "")}
+                  </span>
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {!isLookupLoading && !hasClientFound && (!lookupData?.sources || lookupData.sources.length === 0) && digitsCount >= 10 && (
+        <div className="flex items-center gap-2 rounded-[6px] border border-[#e5e5e5] bg-[#fafafa] px-3 py-2 text-xs text-[#666666]">
+          <Info className="h-3.5 w-3.5 text-[#888888] shrink-0" />
+          <span>Клиент не найден в Telegram / WhatsApp / MAX. Введите ФИО вручную</span>
+        </div>
+      )}
 
       {/* Множественные контакты для связи */}
       <div className="space-y-2 pt-1 border-t border-[#f0f0f0]">
@@ -451,18 +846,112 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
 
         {isCompanyChecked && (
           <div className="space-y-3 rounded-[8px] border border-[#e5e5e5] bg-[#fafafa] p-3">
-            <div className="space-y-1">
-              <label className="text-[11px] font-medium text-[#666666] uppercase tracking-wider">
-                Название компании / контрагента *
-              </label>
-              <input
-                type="text"
-                value={companyName}
-                onChange={(e) => form.setValue("company_name", e.target.value, { shouldDirty: true })}
-                placeholder="ООО «Вектор», ИП Иванов"
-                className="h-8 w-full rounded-[8px] border border-[#e5e5e5] bg-white px-3 text-[13px] text-[#111111] placeholder:text-[#888888] focus:border-[#4a38f5] focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/20"
-              />
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+              <div className="space-y-1 md:col-span-2">
+                <label className="text-[11px] font-medium text-[#666666] uppercase tracking-wider">
+                  Название компании / контрагента <span className="text-red-500">*</span>
+                </label>
+                <input
+                  type="text"
+                  value={companyName}
+                  onChange={(e) =>
+                    form.setValue("company_name", e.target.value, { shouldValidate: true, shouldDirty: true })
+                  }
+                  placeholder="ООО «Вектор», ИП Иванов"
+                  className={cn(
+                    "h-8 w-full rounded-[8px] border bg-white px-3 text-[13px] text-[#111111] placeholder:text-[#888888] focus:outline-none focus:ring-1 transition-colors",
+                    form.formState.errors.company_name
+                      ? "border-rose-500 focus:border-rose-500 focus:ring-rose-500/20"
+                      : "border-[#e5e5e5] focus:border-[#4a38f5] focus:ring-[#4a38f5]/20",
+                  )}
+                />
+                {form.formState.errors.company_name && (
+                  <p className="text-xs text-rose-500 mt-1">
+                    {form.formState.errors.company_name.message || "Укажите название компании"}
+                  </p>
+                )}
+              </div>
+
+              <div className="space-y-1">
+                <div className="flex items-center justify-between">
+                  <label className="text-[11px] font-medium text-[#666666] uppercase tracking-wider">
+                    ИНН (автопоиск)
+                  </label>
+                  {innLookupQuery.data && (
+                    <span className="inline-flex items-center gap-0.5 text-[10px] font-medium text-emerald-600">
+                      <Check className="h-3 w-3" /> Найдено
+                    </span>
+                  )}
+                </div>
+                <div className="relative">
+                  <input
+                    type="text"
+                    maxLength={12}
+                    value={companyInn}
+                    onChange={(e) =>
+                      form.setValue("company_inn", e.target.value.replace(/\D/g, ""), { shouldDirty: true })
+                    }
+                    placeholder="10 или 12 цифр"
+                    className={cn(
+                      "h-8 w-full rounded-[8px] border bg-white px-2.5 text-xs font-mono tabular-nums text-[#111111] focus:outline-none transition-colors",
+                      innLookupQuery.data
+                        ? "border-emerald-300 focus:border-emerald-500"
+                        : "border-[#e5e5e5] focus:border-[#4a38f5]",
+                      isInnLoading && "pr-7",
+                    )}
+                  />
+                  {isInnLoading && (
+                    <div className="absolute right-2 top-1/2 -translate-y-1/2">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[#4a38f5]" />
+                    </div>
+                  )}
+                </div>
+              </div>
             </div>
+
+            {/* Подсказка владельца ИП / руководителя с явным действием переноса в контакт */}
+            {innLookupQuery.data?.directorName && (
+              <div className="rounded-[6px] border border-indigo-100 bg-indigo-50/60 p-2.5 text-xs transition-colors">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="text-sm">💡</span>
+                    <div className="truncate">
+                      <span className="text-[#666666]">
+                        {innLookupQuery.data.type === "INDIVIDUAL" ? "Владелец ИП (ЕГРИП):" : "Руководитель (ЕГРЮЛ):"}{" "}
+                      </span>
+                      <strong className="font-semibold text-[#111111]">
+                        {innLookupQuery.data.directorName}
+                      </strong>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
+                    {customerName?.trim().toLowerCase() === innLookupQuery.data.directorName.trim().toLowerCase() ? (
+                      <span className="inline-flex items-center gap-1 rounded-[4px] border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700">
+                        <Check className="h-3 w-3 text-emerald-600" />
+                        Контакт совпадает с {innLookupQuery.data.type === "INDIVIDUAL" ? "владельцем ИП" : "руководителем"}
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (innLookupQuery.data?.directorName) {
+                            form.setValue("customer_name", innLookupQuery.data.directorName, {
+                              shouldValidate: true,
+                              shouldDirty: true,
+                            });
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-[4px] bg-[#4a38f5] px-2.5 py-1 text-[11px] font-medium text-white shadow-2xs transition-colors hover:bg-[#3d2ee0]"
+                      >
+                        <UserCheck className="h-3 w-3" />
+                        {innLookupQuery.data.type === "INDIVIDUAL" ? "Использовать имя ИП для контакта" : "Использовать для контакта"}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
 
             {/* Раскрывающийся блок реквизитов */}
             <div>
@@ -472,21 +961,37 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
                 className="inline-flex items-center gap-1.5 text-xs font-medium text-[#4a38f5] hover:text-[#3d2ee0] transition-colors"
               >
                 {isRequisitesOpen ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
-                {isRequisitesOpen ? "Скрыть банковские реквизиты" : "Указать реквизиты (ИНН, ОГРН, БИК, Р/с, Адрес)"}
+                {isRequisitesOpen ? "Скрыть банковские реквизиты" : "Указать реквизиты (ОГРН, БИК, Р/с, Адрес)"}
               </button>
 
               {isRequisitesOpen && (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-2">
                   <div className="space-y-1">
-                    <label className="text-[11px] text-[#666666]">ИНН (10 или 12 цифр)</label>
-                    <input
-                      type="text"
-                      maxLength={12}
-                      value={companyInn}
-                      onChange={(e) => form.setValue("company_inn", e.target.value.replace(/\D/g, ""), { shouldDirty: true })}
-                      placeholder="7701234567"
-                      className="h-8 w-full rounded-[8px] border border-[#e5e5e5] bg-white px-2.5 text-xs font-mono tabular-nums text-[#111111] focus:border-[#4a38f5] focus:outline-none"
-                    />
+                    <div className="flex items-center justify-between">
+                      <label className="text-[11px] text-[#666666]">ИНН (10 или 12 цифр)</label>
+                      {innLookupQuery.data && (
+                        <span className="text-[10px] text-emerald-600">✓ ЕГРЮЛ</span>
+                      )}
+                    </div>
+                    <div className="relative">
+                      <input
+                        type="text"
+                        maxLength={12}
+                        value={companyInn}
+                        onChange={(e) => form.setValue("company_inn", e.target.value.replace(/\D/g, ""), { shouldDirty: true })}
+                        placeholder="7701234567"
+                        className={cn(
+                          "h-8 w-full rounded-[8px] border bg-white px-2.5 text-xs font-mono tabular-nums text-[#111111] focus:outline-none",
+                          innLookupQuery.data ? "border-emerald-300 focus:border-emerald-500" : "border-[#e5e5e5] focus:border-[#4a38f5]",
+                          isInnLoading && "pr-7",
+                        )}
+                      />
+                      {isInnLoading && (
+                        <div className="absolute right-2 top-1/2 -translate-y-1/2">
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-[#4a38f5]" />
+                        </div>
+                      )}
+                    </div>
                   </div>
 
                   <div className="space-y-1">

@@ -35,10 +35,19 @@ export interface ChannelAccountDTO {
   isEnabled?: boolean;
   /** Признак заполненности авторизации: сами токены сервер не отдаёт. */
   hasCredentials: boolean;
+  /** Провайдер транспорта (например, 'native-ts' | 'max-bridge' для MAX). */
+  provider?: string | null;
   credentials?: Record<string, unknown>;
   /** Числовой id аккаунта на стороне канала; у Telegram — id пользователя. */
   remoteUserId: string | null;
   lastSyncAt: string | null;
+  historySyncStatus?: "idle" | "queued" | "syncing" | "completed" | "error";
+  historySyncTotal?: number;
+  historySyncProcessed?: number;
+  historySyncMessages?: number;
+  historySyncError?: string | null;
+  historySyncStartedAt?: string | null;
+  historySyncFinishedAt?: string | null;
   connectedAt: string | null;
   createdAt: string;
   boundAgentId?: string | null;
@@ -55,6 +64,8 @@ export interface ChannelSummaryDTO {
   total: number;
   trialEndsAt: string | null;
   trialActive: boolean;
+  is_unlimited?: boolean;
+  isUnlimited?: boolean;
 }
 
 export interface ChannelAccountsResult {
@@ -67,6 +78,7 @@ const BASE_PATH = "/api/v1/channels";
 export const channelKeys = {
   all: ["channels"] as const,
   accounts: (channel: ChannelSlug) => ["channels", channel, "accounts"] as const,
+  summary: (channel: ChannelSlug) => ["channels", channel, "summary"] as const,
 };
 
 /**
@@ -101,6 +113,29 @@ export function useChannelAccounts(
             },
       };
     },
+    refetchInterval: (query) => {
+      const items = query.state.data?.items;
+      const hasActiveSync = items?.some(
+        (acc) => acc.historySyncStatus === "queued" || acc.historySyncStatus === "syncing",
+      );
+      return hasActiveSync ? 3000 : false;
+    },
+  });
+}
+
+export function useSyncChannelHistory(
+  channel: ChannelSlug,
+): UseMutationResult<{ queued: boolean }, ApiClientError, { id: string }> {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: async ({ id }) =>
+      (await apiClient.post<{ queued: boolean }>(`${BASE_PATH}/${channel}/accounts/${id}/sync-history`)).data,
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: channelKeys.accounts(channel) });
+      void queryClient.invalidateQueries({ queryKey: ["deals"] });
+      void queryClient.invalidateQueries({ queryKey: ["contacts"] });
+    },
   });
 }
 
@@ -120,6 +155,39 @@ export function useCreateChannelAccount(
       (await apiClient.post<ChannelAccountDTO>(`${BASE_PATH}/${channel}/accounts`, payload)).data,
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: channelKeys.accounts(channel) });
+      void queryClient.invalidateQueries({ queryKey: ["widgets"] });
+      void queryClient.invalidateQueries({ queryKey: ["channels"] });
+      void queryClient.invalidateQueries({ queryKey: ["quotas"] });
+    },
+  });
+}
+
+export interface CloneChannelAccountPayload {
+  id: string;
+  external_id: string;
+  label?: string;
+  agent_id?: string | null;
+  locale?: "ru" | "en";
+}
+
+export function useCloneChannelAccount(
+  channel: ChannelSlug = "webchat",
+): UseMutationResult<ChannelAccountDTO, ApiClientError, CloneChannelAccountPayload> {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: async ({ id, ...body }) =>
+      (
+        await apiClient.post<ChannelAccountDTO>(
+          `${BASE_PATH}/${channel}/accounts/${id}/clone`,
+          body,
+        )
+      ).data,
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: channelKeys.accounts(channel) });
+      void queryClient.invalidateQueries({ queryKey: ["widgets"] });
+      void queryClient.invalidateQueries({ queryKey: ["channels"] });
+      void queryClient.invalidateQueries({ queryKey: ["quotas"] });
     },
   });
 }
@@ -232,5 +300,24 @@ export function useChannelAccountCustomLinks(
       return res.data;
     },
     enabled: Boolean(accountId),
+  });
+}
+
+export interface ActiveChannelDTO {
+  id: string;
+  channel: string;
+  label: string;
+  external_id: string;
+  status: string;
+}
+
+export function useActiveChannels(): UseQueryResult<ActiveChannelDTO[], ApiClientError> {
+  return useQuery({
+    queryKey: ["channels", "active"],
+    queryFn: async () => {
+      const res = await apiClient.get<ActiveChannelDTO[]>(`${BASE_PATH}/active`);
+      return res.data;
+    },
+    staleTime: 60_000,
   });
 }

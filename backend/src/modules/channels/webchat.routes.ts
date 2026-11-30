@@ -24,6 +24,7 @@ const messageBodySchema = z
     attachmentType: z.string().trim().max(100).optional(),
     pageUrl: z.string().trim().max(500).optional(),
     pageTitle: z.string().trim().max(300).optional(),
+    pathname: z.string().trim().max(500).optional(),
     referrer: z.string().trim().max(500).optional(),
     utmTags: z.record(z.string()).optional(),
     clickIds: z.record(z.string().nullable().optional()).optional(),
@@ -34,6 +35,13 @@ const messageBodySchema = z
     gaId: z.string().trim().max(100).optional(),
     fbId: z.string().trim().max(100).optional(),
     visitCount: z.number().int().min(0).optional(),
+    coords: z
+      .object({
+        latitude: z.number(),
+        longitude: z.number(),
+        accuracy: z.number().optional(),
+      })
+      .optional(),
     pageHistory: z
       .array(
         z.object({
@@ -125,7 +133,16 @@ export const webchatRoutes: FastifyPluginAsync = async (app: FastifyInstance) =>
   );
 
   // Инициализация диалога (проверка доступности и сессии)
-  app.post<{ Params: { channelAccountId: string }; Body: { visitorId?: string } }>(
+  app.post<{
+    Params: { channelAccountId: string };
+    Body: {
+      visitorId?: string;
+      pageUrl?: string;
+      pageTitle?: string;
+      pathname?: string;
+      referrer?: string;
+    };
+  }>(
     "/init/:channelAccountId",
     async (request, reply) => {
       const { channelAccountId } = request.params;
@@ -144,6 +161,14 @@ export const webchatRoutes: FastifyPluginAsync = async (app: FastifyInstance) =>
   // Загрузка вложения (фото, видео, документ) от посетителя сайта
   app.post<{ Params: { channelAccountId: string } }>(
     "/upload/:channelAccountId",
+    {
+      config: {
+        rateLimit: {
+          max: 20,
+          timeWindow: "1 minute",
+        },
+      },
+    },
     async (request, reply) => {
       const { channelAccountId } = request.params;
       const account = await service.resolveAccount(channelAccountId);
@@ -162,9 +187,13 @@ export const webchatRoutes: FastifyPluginAsync = async (app: FastifyInstance) =>
       }
 
       const mediaService = new ChatMediaService();
+      const baseName = file.filename || `upload_${Date.now()}`;
+      // Маркер `_public_` нужен для отображения вложений веб-виджета на сторонних
+      // клиентских сайтах, где нет авторизационной cookie CRM.
+      const publicName = baseName.includes("_public_") ? baseName : `public_${baseName}`;
       const stored = await mediaService.storeBuffer({
         buffer,
-        originalName: file.filename || `upload_${Date.now()}`,
+        originalName: publicName,
         mimeType: file.mimetype || "application/octet-stream",
         tenantId: account.tenantId,
       });
@@ -183,14 +212,25 @@ export const webchatRoutes: FastifyPluginAsync = async (app: FastifyInstance) =>
   // Отправка сообщения посетителем сайта
   app.post<{ Params: { channelAccountId: string } }>(
     "/message/:channelAccountId",
+    {
+      config: {
+        rateLimit: {
+          max: 60,
+          timeWindow: "1 minute",
+        },
+      },
+    },
     async (request, reply) => {
       const { channelAccountId } = request.params;
       const body = messageBodySchema.parse(request.body);
 
+      const cfConnectingIp = request.headers["cf-connecting-ip"];
       const forwarded = request.headers["x-forwarded-for"];
+      const xRealIp = request.headers["x-real-ip"];
       const clientIp =
+        (typeof cfConnectingIp === "string" ? cfConnectingIp.trim() : null) ||
         (typeof forwarded === "string" ? forwarded.split(",")[0]?.trim() : Array.isArray(forwarded) ? forwarded[0] : null) ||
-        (request.headers["x-real-ip"] as string) ||
+        (typeof xRealIp === "string" ? xRealIp.trim() : null) ||
         request.ip;
       const userAgent = (request.headers["user-agent"] as string) || "";
 
@@ -205,12 +245,15 @@ export const webchatRoutes: FastifyPluginAsync = async (app: FastifyInstance) =>
         attachment: body.attachment,
         attachmentType: body.attachmentType,
         pageUrl: body.pageUrl,
+        pageTitle: body.pageTitle,
+        pathname: body.pathname,
         referrer: body.referrer,
         utmTags: body.utmTags,
         clickIds: body.clickIds as Record<string, string> | undefined,
         analytics: body.analytics as Record<string, string | null> | undefined,
         deviceFingerprint: body.deviceFingerprint,
         deviceInfo: body.deviceInfo,
+        coords: body.coords,
         clientIp,
         userAgent,
         ymUid: body.ymUid,

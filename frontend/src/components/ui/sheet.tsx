@@ -1,7 +1,7 @@
 "use client";
 
 import { type ReactNode } from "react";
-import { X } from "lucide-react";
+import { X, Maximize2, Minimize2, ExternalLink } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useOverlay } from "@/lib/utils/use-scroll-lock";
 import { useHorizontalResize } from "@/lib/utils/use-horizontal-resize";
@@ -22,6 +22,13 @@ interface SheetProps {
   isMaximized?: boolean;
 }
 
+function parseWidthToCss(w?: string): string {
+  if (!w) return "480px";
+  const match = w.match(/\[([^\]]+)\]/);
+  if (match) return match[1];
+  return w;
+}
+
 export function Sheet({
   open,
   onClose,
@@ -33,10 +40,15 @@ export function Sheet({
 }: SheetProps) {
   useOverlay(open, { onEscape: onClose });
   const stored = useSidePanelWidth();
+  const dynamicMax =
+    typeof window !== "undefined"
+      ? Math.min(MAX_SIDE_PANEL_WIDTH, Math.max(MIN_SIDE_PANEL_WIDTH, Math.round(window.innerWidth * 0.94)))
+      : MAX_SIDE_PANEL_WIDTH;
+
   const { width: liveWidth, startResize } = useHorizontalResize({
     value: stored.width,
     min: MIN_SIDE_PANEL_WIDTH,
-    max: MAX_SIDE_PANEL_WIDTH,
+    max: dynamicMax,
     onCommit: stored.setWidth,
     invert: side === "right",
   });
@@ -44,31 +56,43 @@ export function Sheet({
   if (!open) return null;
 
   const isRight = side === "right";
-  const widthClass = isMaximized ? "w-full md:w-[920px]" : resizable ? undefined : width;
-  const widthStyle = isMaximized
-    ? { width: "min(100%, 920px)" }
+  const desktopWidth = isMaximized
+    ? "min(92vw, 1600px)"
     : resizable
-      ? { width: `min(100%, ${liveWidth}px)` }
-      : undefined;
+      ? `min(94vw, ${liveWidth}px)`
+      : parseWidthToCss(width);
 
   return (
     <div className="fixed inset-0 z-50">
-      <div className="absolute inset-0 bg-black/20 backdrop-blur-[0.5px]" onClick={onClose} />
+      {/* Затемняющий бэкдроп активен только на планшетах и десктопах; на мобильных панель полноэкранная */}
+      <div
+        className="hidden md:block absolute inset-0 bg-black/20 backdrop-blur-[0.5px]"
+        onClick={onClose}
+      />
       <div
         className={cn(
-          "absolute inset-y-0 flex h-full flex-col border-l border-[#e5e5e5] bg-white text-[#111111] shadow-2xl transition-[width] duration-150 ease-out",
-          isRight ? "right-0" : "left-0",
-          widthClass,
+          // Мобильный вид (< md): строгий полноэкранный режим без зазоров, отступов и скруглений
+          "fixed inset-0 z-50 flex h-[100dvh] w-full max-w-none flex-col border-none bg-white text-[#111111] shadow-none",
+          // Десктопный вид (>= md): боковая шторка с ресайзом, границей и тенями
+          "md:absolute md:inset-y-0 md:h-full md:shadow-2xl md:transition-[width] md:duration-150 md:ease-out",
+          isRight
+            ? "md:right-0 md:left-auto md:border-l md:border-[#e5e5e5]"
+            : "md:left-0 md:right-auto md:border-r md:border-[#e5e5e5]",
+          isMaximized
+            ? "md:w-[var(--sheet-desktop-width)] md:max-w-[1600px]"
+            : "md:w-[var(--sheet-desktop-width)] md:max-w-[94vw]",
         )}
-        style={widthStyle}
+        style={{ "--sheet-desktop-width": desktopWidth } as React.CSSProperties}
       >
         {resizable && !isMaximized && (
-          <button
-            type="button"
+          <div
             aria-label="Изменить ширину панели"
+            title="Перетащите для изменения ширины панели"
             onPointerDown={startResize}
-            className="absolute inset-y-0 left-0 z-10 hidden w-1.5 cursor-col-resize hover:bg-[#3b82f6]/40 md:block"
-          />
+            className="group/resize absolute inset-y-0 -left-1.5 z-20 hidden w-3 cursor-col-resize items-center justify-center transition-colors md:flex select-none"
+          >
+            <div className="h-10 w-1 rounded-full bg-[#d1d5db] group-hover/resize:bg-[#4a38f5] group-active/resize:bg-[#4a38f5] transition-colors" />
+          </div>
         )}
         {children}
       </div>
@@ -83,6 +107,7 @@ interface SheetHeaderProps {
   isDeleting?: boolean;
   onToggleMaximize?: () => void;
   isMaximized?: boolean;
+  onOpenFullPage?: () => void;
 }
 
 export function SheetHeader({
@@ -92,13 +117,21 @@ export function SheetHeader({
   isDeleting = false,
   onToggleMaximize,
   isMaximized = false,
+  onOpenFullPage,
 }: SheetHeaderProps) {
   return (
-    <div className="flex items-center justify-between border-b border-[#e5e5e5] px-6 py-3.5 bg-white shrink-0">
+    <div className="flex items-center justify-between border-b border-[#e5e5e5] px-4 py-3 md:px-6 md:py-3.5 bg-white shrink-0">
       <div className="flex-1 min-w-0">{children}</div>
-      <div className="flex items-center gap-1 shrink-0 ml-3">
+      <div className="flex items-center gap-1 shrink-0 ml-2 md:ml-3">
         {onDelete !== undefined && (
-          <button type="button" onClick={onDelete} disabled={isDeleting} aria-label="Удалить запись" title="Удалить запись" className="rounded-[6px] p-1.5 text-rose-500 hover:bg-rose-50 hover:text-rose-600 disabled:opacity-50 cursor-pointer">
+          <button
+            type="button"
+            onClick={onDelete}
+            disabled={isDeleting}
+            aria-label="Удалить запись"
+            title="Удалить запись"
+            className="flex h-8 w-8 items-center justify-center rounded-[6px] text-rose-500 hover:bg-rose-50 hover:text-rose-600 disabled:opacity-50 cursor-pointer"
+          >
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M3 6h18M8 6V4h8v2m-1 0v14a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2V6h10z" /></svg>
           </button>
         )}
@@ -106,31 +139,41 @@ export function SheetHeader({
           <button
             type="button"
             onClick={onToggleMaximize}
-            aria-label={isMaximized ? "Свернуть" : "Развернуть"}
-            title="Развернуть"
-            className="rounded-[6px] p-1.5 text-[#666666] hover:bg-black/[0.04] hover:text-[#111111] transition-colors cursor-pointer"
+            aria-label={isMaximized ? "Свернуть в стандартную ширину" : "Развернуть во всю ширину"}
+            title={isMaximized ? "Свернуть в стандартную ширину" : "Развернуть во всю ширину"}
+            className={cn(
+              "hidden md:inline-flex h-8 w-8 items-center justify-center rounded-[6px] text-[#666666] hover:bg-black/[0.04] hover:text-[#111111] transition-colors cursor-pointer",
+              isMaximized && "bg-[#4a38f5]/10 text-[#4a38f5] hover:bg-[#4a38f5]/20 hover:text-[#4a38f5]",
+            )}
           >
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              {isMaximized ? (
-                <>
-                  <polyline points="4 14 10 14 10 20" />
-                  <polyline points="20 10 14 10 14 4" />
-                  <line x1="14" y1="10" x2="21" y2="3" />
-                  <line x1="3" y1="21" x2="10" y2="14" />
-                </>
-              ) : (
-                <>
-                  <polyline points="15 3 21 3 21 9" />
-                  <polyline points="9 21 3 21 3 15" />
-                  <line x1="21" y1="3" x2="14" y2="10" />
-                  <line x1="3" y1="21" x2="10" y2="14" />
-                </>
-              )}
-            </svg>
+            {isMaximized ? (
+              <Minimize2 className="h-4 w-4" />
+            ) : (
+              <Maximize2 className="h-4 w-4" />
+            )}
+          </button>
+        )}
+        {onOpenFullPage !== undefined && (
+          <button
+            type="button"
+            onClick={onOpenFullPage}
+            aria-label="Открыть на отдельной странице"
+            title="Открыть на отдельной странице"
+            className="flex h-8 w-8 items-center justify-center rounded-[6px] text-[#666666] hover:bg-black/[0.04] hover:text-[#111111] transition-colors cursor-pointer"
+          >
+            <ExternalLink className="h-4 w-4" />
           </button>
         )}
         {onClose && (
-          <button type="button" onClick={onClose} aria-label="Закрыть" title="Закрыть" className="rounded-[6px] p-1.5 text-[#666666] hover:bg-black/[0.04] hover:text-[#111111] transition-colors cursor-pointer"><X className="h-4 w-4" /></button>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Закрыть"
+            title="Закрыть"
+            className="flex h-8 w-8 items-center justify-center rounded-[6px] text-[#666666] hover:bg-black/[0.04] hover:text-[#111111] transition-colors cursor-pointer"
+          >
+            <X className="h-4 w-4" />
+          </button>
         )}
       </div>
     </div>
@@ -143,5 +186,5 @@ interface SheetContentProps {
 }
 
 export function SheetContent({ children, className }: SheetContentProps) {
-  return <div className={cn("flex-1 overflow-y-auto bg-white", className)}>{children}</div>;
+  return <div className={cn("flex-1 overflow-y-auto bg-white min-h-0", className)}>{children}</div>;
 }

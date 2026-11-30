@@ -173,8 +173,6 @@ export function useUploadKnowledgeFile(
     mutationFn: async (input) => {
       const file = input instanceof File ? input : input.file;
       const category = input instanceof File ? undefined : input.category;
-      const { API_BASE_URL } = await import("@/lib/api/apiClient");
-      const { readAccessToken } = await import("@/lib/auth/session");
 
       const form = new FormData();
       form.append("file", file);
@@ -182,39 +180,11 @@ export function useUploadKnowledgeFile(
         form.append("category", category);
       }
 
-      const token = readAccessToken();
-
-      const response = await fetch(`${API_BASE_URL}${BASE_PATH}/agents/${agentId}/knowledge`, {
-        method: "POST",
-        body: form,
-        credentials: "include",
-        ...(token !== null && { headers: { Authorization: `Bearer ${token}` } }),
-      });
-
-      if (!response.ok) {
-        const body: unknown = await response.json().catch(() => null);
-
-        const message =
-          typeof body === "object" &&
-          body !== null &&
-          typeof (body as { error?: { message?: unknown } }).error?.message === "string"
-            ? (body as { error: { message: string } }).error.message
-            : `Не удалось загрузить файл (HTTP ${response.status})`;
-
-        throw new Error(message);
-      }
-
-      const parsed: unknown = await response.json();
-
-      if (
-        typeof parsed !== "object" ||
-        parsed === null ||
-        !("data" in parsed)
-      ) {
-        throw new Error("Неожиданный ответ сервера при загрузке файла");
-      }
-
-      return (parsed as { data: KnowledgeDocument }).data;
+      const res = await apiClient.postFormData<KnowledgeDocument>(
+        `${BASE_PATH}/agents/${agentId}/knowledge`,
+        form,
+      );
+      return res.data;
     },
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: knowledgeKeys.documents(agentId) });
@@ -562,11 +532,16 @@ export function useCreateKnowledgeDraft(
 // Синтез базы знаний из CRM и WhatsApp
 // ---------------------------------------------------------------------------
 
-export function useCrmKnowledgeStats(): UseQueryResult<CrmKnowledgeStats, ApiClientError> {
+export function useCrmKnowledgeStats(
+  agentId?: string,
+): UseQueryResult<CrmKnowledgeStats, ApiClientError> {
   return useQuery({
-    queryKey: ["ai", "knowledge", "crm-stats"],
+    queryKey: ["ai", "knowledge", "crm-stats", agentId],
     queryFn: async () => {
-      const res = await apiClient.get<CrmKnowledgeStats>(`${BASE_PATH}/knowledge/crm-stats`);
+      const url = agentId
+        ? `${BASE_PATH}/knowledge/crm-stats?agent_id=${encodeURIComponent(agentId)}`
+        : `${BASE_PATH}/knowledge/crm-stats`;
+      const res = await apiClient.get<CrmKnowledgeStats>(url);
       return res.data;
     },
   });
@@ -944,6 +919,73 @@ export function useDeleteFeedback(agentId: string): UseMutationResult<
     },
   });
 }
+
+// ---------------------------------------------------------------------------
+// Паспорт компании (Company Profile Summary & Approval)
+// ---------------------------------------------------------------------------
+
+export interface CompanyProfileData {
+  summary: string | null;
+  isApproved: boolean;
+  approvedAt: string | null;
+}
+
+export function useCompanyProfile(agentId: string) {
+  return useQuery<CompanyProfileData, ApiClientError>({
+    queryKey: ["ai", "agents", agentId, "company-profile"],
+    queryFn: async () => {
+      const res = await apiClient.get<CompanyProfileData>(
+        `${BASE_PATH}/agents/${agentId}/company-profile`,
+      );
+      return res.data;
+    },
+    enabled: Boolean(agentId),
+  });
+}
+
+export function useSynthesizeCompanyProfile(agentId: string): UseMutationResult<
+  { summary: string; isApproved: boolean; documentsCount: number },
+  ApiClientError,
+  { customText?: string } | void
+> {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (payload) => {
+      const res = await apiClient.post<{ summary: string; isApproved: boolean; documentsCount: number }>(
+        `${BASE_PATH}/agents/${agentId}/company-profile/synthesize`,
+        payload || {},
+      );
+      return res.data;
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["ai", "agents", agentId, "company-profile"] });
+      void queryClient.invalidateQueries({ queryKey: ["ai", "agents", agentId] });
+    },
+  });
+}
+
+export function useApproveCompanyProfile(agentId: string): UseMutationResult<
+  { success: boolean; summary: string; approvedAt: string },
+  ApiClientError,
+  { summary: string }
+> {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ summary }) => {
+      const res = await apiClient.post<{ success: boolean; summary: string; approvedAt: string }>(
+        `${BASE_PATH}/agents/${agentId}/company-profile/approve`,
+        { summary },
+      );
+      return res.data;
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["ai", "agents", agentId, "company-profile"] });
+      void queryClient.invalidateQueries({ queryKey: ["ai", "agents", agentId] });
+      void queryClient.invalidateQueries({ queryKey: ["ai", "agents"] });
+    },
+  });
+}
+
 
 
 

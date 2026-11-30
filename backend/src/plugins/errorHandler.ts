@@ -1,6 +1,7 @@
 import type { FastifyError, FastifyReply, FastifyRequest } from "fastify";
 import { ZodError, type ZodIssue } from "zod";
 import type { ApiError } from "../types/index.js";
+import { setRequestAuditError } from "../lib/audit-log.service.js";
 
 export class AppError extends Error {
   public readonly statusCode: number;
@@ -19,6 +20,12 @@ export class AppError extends Error {
 export class ValidationError extends AppError {
   constructor(message: string, details?: Record<string, string[]>) {
     super(400, "VALIDATION_ERROR", message, details);
+  }
+}
+
+export class UnprocessableEntityError extends AppError {
+  constructor(message: string, details?: Record<string, string[]>) {
+    super(422, "UNPROCESSABLE_ENTITY", message, details);
   }
 }
 
@@ -77,6 +84,8 @@ export function formatZodIssues(error: ZodError): Record<string, string[]> {
 interface ErrorEnvelope extends ApiError {
   status: "error";
   requestId: string;
+  statusCode?: number;
+  message?: string;
 }
 
 /** Fastify's own schema-validation failures carry a `validation` array. */
@@ -116,7 +125,9 @@ export function errorHandler(
     statusCode = error.statusCode;
     payload = {
       status: "error",
+      statusCode: error.statusCode,
       requestId,
+      message: error.message,
       error: {
         code: error.code,
         message: error.message,
@@ -150,6 +161,11 @@ export function errorHandler(
       error: { code: "INTERNAL_SERVER_ERROR", message: "Internal server error" },
     };
   }
+
+  setRequestAuditError(request, {
+    code: payload.error.code,
+    message: statusCode >= 500 && error.message ? error.message : payload.error.message,
+  });
 
   if (statusCode >= 500) {
     request.log.error(error);

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, useState, useEffect } from "react";
 import {
   Banknote,
   Bot,
@@ -24,19 +24,29 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import type { DealDTO, KanbanColumnDTO } from "@/lib/api/use-deals";
-import { useDeleteDeal, useMoveDealStage, useUpdateDeal } from "@/lib/api/use-deals";
+import { useDeleteDeal, useMoveDealStage, useUpdateDeal, useBulkDeleteDeals, useBulkMoveDeals } from "@/lib/api/use-deals";
+import { TableBulkBar } from "@/components/crm/shared/TableBulkBar";
+import { WarehousePagination } from "@/components/warehouse/WarehousePagination";
+import { useTableSelection } from "@/lib/hooks/use-table-selection";
 import { useCompanies } from "@/lib/api/use-companies";
 import { contactFullName, useContacts } from "@/lib/api/use-contacts";
 import type { TenantUserDTO } from "@/lib/api/use-tenant-users";
 import { ConfirmDialog } from "@/components/shared/ConfirmDialog";
-import { TableEmptyState } from "@/components/crm/shared/CrmTable";
-import { type RecordColumn } from "@/components/crm/shared/RecordTable";
+import { TableEmptyState, type RecordColumn } from "@/components/crm/shared/RecordTable";
 import { SyncedRecordTable } from "@/components/crm/shared/SyncedRecordTable";
 import { RecordCellShell, RecordCellEditor, RecordCellSelectEditor } from "@/components/crm/shared/RecordCell";
 import { TagPill } from "@/components/ui/tag";
 import { stageTagColor } from "@/components/crm/deals/stage-colors";
-import { CreatorCell } from "@/components/crm/shared/twenty-table-helpers";
-import { cn } from "@/lib/utils";
+import {
+  CreatorCell,
+  formatBudgetTwenty,
+  formatDateTwenty,
+  getCompanyBadgeStyle,
+  getContactAvatarColor,
+  getDealAvatarColor,
+  getSingleInitial,
+} from "@/components/crm/shared/twenty-table-helpers";
+import { cn, formatDateTime } from "@/lib/utils";
 
 interface DealListViewProps {
   deals: DealDTO[];
@@ -45,6 +55,21 @@ interface DealListViewProps {
   usersById: Map<string, TenantUserDTO>;
   onOpenDeal?: (id: string) => void;
   bulkEnabled: boolean;
+  totalCount?: number;
+  page?: number;
+  limit?: number;
+  onPageChange?: (page: number) => void;
+  onLimitChange?: (limit: number) => void;
+  sortColumn?: string | null;
+  sortAsc?: boolean;
+  onSortChange?: (columnId: string | null, asc: boolean) => void;
+  serverSort?: boolean;
+  activeFilters?: {
+    pipeline_id?: string;
+    preset?: string;
+    search?: string;
+  };
+  isLoading?: boolean;
 }
 
 /** Какая ячейка какой строки сейчас в режиме правки. */
@@ -62,108 +87,57 @@ const CALC_OPTIONS: { id: CalcMode; label: string }[] = [
   { id: "none", label: "Не рассчитывать" },
 ];
 
-// Палитра аватаров сделок: пастельные фоны и контрастный текст (Twenty CRM)
-const DEAL_AVATAR_PALETTES = [
-  "bg-pink-100 text-pink-700 border border-pink-200/60",
-  "bg-amber-100 text-amber-800 border border-amber-200/60",
-  "bg-emerald-100 text-emerald-800 border border-emerald-200/60",
-  "bg-sky-100 text-sky-800 border border-sky-200/60",
-  "bg-lime-100 text-lime-800 border border-lime-200/60",
-  "bg-stone-100 text-stone-700 border border-stone-200/60",
-  "bg-purple-100 text-purple-800 border border-purple-200/60",
-  "bg-indigo-100 text-indigo-800 border border-indigo-200/60",
-];
-
-function getDealAvatarColor(title: string): string {
-  let hash = 0;
-  for (let i = 0; i < title.length; i++) {
-    hash = (hash * 31 + title.charCodeAt(i)) | 0;
-  }
-  return DEAL_AVATAR_PALETTES[Math.abs(hash) % DEAL_AVATAR_PALETTES.length];
-}
-
-function getSingleInitial(text: string): string {
-  const trimmed = text.trim();
-  return trimmed.length > 0 ? trimmed.charAt(0).toUpperCase() : "?";
-}
-
-// Стилизация плашек компаний под Twenty: узнаваемый акцент бренда или детерминированный цвет
-function getCompanyBadgeStyle(name: string): { bg: string; text: string; initial: string } {
-  const lower = name.toLowerCase().trim();
-  if (lower.includes("stripe")) return { bg: "bg-[#635bff]", text: "text-white", initial: "S" };
-  if (lower.includes("anthropic")) return { bg: "bg-[#191919]", text: "text-white", initial: "A" };
-  if (lower.includes("notion")) return { bg: "bg-[#000000]", text: "text-white", initial: "N" };
-  if (lower.includes("airbnb")) return { bg: "bg-[#ff385c]", text: "text-white", initial: "A" };
-  if (lower.includes("figma")) return { bg: "bg-[#1e1e1e]", text: "text-white", initial: "F" };
-
-  const colors = [
-    { bg: "bg-blue-600", text: "text-white" },
-    { bg: "bg-violet-600", text: "text-white" },
-    { bg: "bg-emerald-600", text: "text-white" },
-    { bg: "bg-amber-600", text: "text-white" },
-    { bg: "bg-rose-600", text: "text-white" },
-    { bg: "bg-[#4a38f5]", text: "text-white" },
-  ];
-  let hash = 0;
-  for (let i = 0; i < name.length; i++) hash = (hash * 31 + name.charCodeAt(i)) | 0;
-  const picked = colors[Math.abs(hash) % colors.length];
-  return {
-    bg: picked.bg,
-    text: picked.text,
-    initial: name.trim().charAt(0).toUpperCase() || "C",
-  };
-}
-
-// Цвета аватаров контактов (Twenty CRM: круглые цветные аватары в нейтральной пилюле)
-const CONTACT_AVATAR_COLORS = [
-  "bg-emerald-100 text-emerald-800",
-  "bg-sky-100 text-sky-800",
-  "bg-lime-100 text-lime-800",
-  "bg-purple-100 text-purple-800",
-  "bg-amber-100 text-amber-800",
-  "bg-rose-100 text-rose-800",
-  "bg-indigo-100 text-indigo-800",
-];
-
-function getContactAvatarColor(name: string): string {
-  let hash = 0;
-  for (let i = 0; i < name.length; i++) hash = (hash * 31 + name.charCodeAt(i)) | 0;
-  return CONTACT_AVATAR_COLORS[Math.abs(hash) % CONTACT_AVATAR_COLORS.length];
-}
-
-// Форматирование сумм под Twenty: $ 60k, ₽ 100k, $ 45k
-function formatBudgetTwenty(budget: number, currency: string = "RUB"): string {
-  const symbol = currency === "USD" ? "$" : currency === "EUR" ? "€" : "₽";
-  if (budget >= 1000 && budget % 1000 === 0) {
-    return `${symbol} ${Math.round(budget / 1000)}k`;
-  }
-  return `${symbol} ${budget.toLocaleString("ru-RU")}`;
-}
-
-// Форматирование даты под Twenty: "31 янв., 2026 19:25"
-function formatDateTwenty(isoString: string): string {
-  const d = new Date(isoString);
-  if (Number.isNaN(d.getTime())) return isoString;
-  const formatted = new Intl.DateTimeFormat("ru-RU", {
-    day: "numeric",
-    month: "short",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  }).format(d);
-  return formatted.replace(" г.", "");
-}
-
 /**
  * Таблица сделок по образцу Opportunities в Twenty CRM.
  */
-export function DealListView({ deals, columns, pipelineId, usersById, onOpenDeal, bulkEnabled }: DealListViewProps) {
-  const [selected, setSelected] = useState<Set<string>>(new Set());
+export function DealListView({
+  deals,
+  columns,
+  pipelineId,
+  usersById,
+  onOpenDeal,
+  totalCount,
+  page,
+  limit,
+  onPageChange,
+  onLimitChange,
+  sortColumn,
+  sortAsc,
+  onSortChange,
+  serverSort = false,
+  activeFilters,
+  isLoading = false,
+}: DealListViewProps) {
+  const effectiveTotal = totalCount ?? deals.length;
+  const pageDealIds = useMemo(() => deals.map((d) => d.id), [deals]);
+  const filtersScope = useMemo(
+    () => activeFilters ?? { pipeline_id: pipelineId },
+    [activeFilters, pipelineId],
+  );
+  const selection = useTableSelection({
+    filterKey: JSON.stringify(filtersScope),
+    totalCount: effectiveTotal,
+  });
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [editing, setEditing] = useState<EditTarget>(null);
   const [pickerSearch, setPickerSearch] = useState("");
   const [calcMode, setCalcMode] = useState<CalcMode>("none");
   const [calcMenuOpen, setCalcMenuOpen] = useState(false);
+
+  const bulkDeleteMutation = useBulkDeleteDeals();
+  const bulkMoveMutation = useBulkMoveDeals();
+
+  useEffect(() => {
+    if (!calcMenuOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setCalcMenuOpen(false);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [calcMenuOpen]);
 
   const move = useMoveDealStage();
   const remove = useDeleteDeal();
@@ -294,19 +268,17 @@ export function DealListView({ deals, columns, pipelineId, usersById, onOpenDeal
       id: "created",
       header: "Создано",
       icon: Clock,
-      width: 140,
+      width: 160,
       align: "left",
       sortValue: (deal) => deal.createdAt,
       render: (deal) => (
         <RecordCellShell align="left">
-          <CreatorCell
-            createdBy={deal.createdBy}
-            createdByName={
-              deal.createdBy === "system" || !deal.createdBy
-                ? "System"
-                : (usersById.get(deal.createdBy)?.fullName ?? deal.createdBy)
-            }
-          />
+          <span
+            title={formatDateTime(deal.createdAt)}
+            className="text-[13px] text-[#111111] whitespace-nowrap font-normal"
+          >
+            {formatDateTwenty(deal.createdAt)}
+          </span>
         </RecordCellShell>
       ),
     },
@@ -477,10 +449,30 @@ export function DealListView({ deals, columns, pipelineId, usersById, onOpenDeal
       id: "contact",
       header: "Контактное лицо",
       icon: User,
-      width: 190,
+      width: 220,
       sortValue: (deal) => deal.contactName ?? "",
       render: (deal) => {
         const isCurrentEditing = isEditing(deal.id, "contact");
+        const hasMax = Boolean(
+          deal.contactSocials?.some((s) => s.kind === "max") ||
+            deal.contactChannel === "max" ||
+            deal.sourceChannel === "max" ||
+            deal.sourceChannel === "max_bot",
+        );
+        const hasTg = Boolean(
+          deal.contactTelegramUsername ||
+            deal.contactSocials?.some((s) => s.kind === "telegram") ||
+            deal.contactChannel === "telegram" ||
+            deal.sourceChannel === "telegram" ||
+            deal.sourceChannel === "telegram_bot",
+        );
+        const hasWa = Boolean(
+          deal.contactWhatsapp ||
+            deal.contactSocials?.some((s) => s.kind === "whatsapp") ||
+            deal.contactChannel === "whatsapp" ||
+            deal.sourceChannel === "whatsapp",
+        );
+        const maxVal = deal.contactSocials?.find((s) => s.kind === "max")?.value || deal.contactPhone || "";
 
         return (
           <div className="relative flex h-full w-full items-center">
@@ -494,18 +486,50 @@ export function DealListView({ deals, columns, pipelineId, usersById, onOpenDeal
               }}
             >
               {deal.contactName !== null ? (
-                <span className="inline-flex items-center gap-1.5 rounded-full bg-[#f4f4f5] px-2 py-0.5 text-xs text-[#111111]">
-                  <span
-                    aria-hidden="true"
-                    className={cn(
-                      "flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[9px] font-bold",
-                      getContactAvatarColor(deal.contactName),
-                    )}
-                  >
-                    {getSingleInitial(deal.contactName)}
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="inline-flex items-center gap-1.5 rounded-full bg-[#f4f4f5] px-2 py-0.5 text-xs text-[#111111] max-w-[140px]">
+                    <span
+                      aria-hidden="true"
+                      className={cn(
+                        "flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[9px] font-bold",
+                        getContactAvatarColor(deal.contactName),
+                      )}
+                    >
+                      {getSingleInitial(deal.contactName)}
+                    </span>
+                    <span className="truncate font-medium">{deal.contactName}</span>
                   </span>
-                  <span className="max-w-[140px] truncate font-medium">{deal.contactName}</span>
-                </span>
+
+                  {/* Мессенджер MAX */}
+                  {hasMax && (
+                    <span
+                      title={maxVal ? `MAX: ${maxVal}` : "Мессенджер MAX"}
+                      className="inline-flex h-4 items-center justify-center rounded-[3px] border border-violet-200 bg-violet-50 px-1 text-[9px] font-bold text-violet-700 select-none shrink-0"
+                    >
+                      MAX
+                    </span>
+                  )}
+
+                  {/* Telegram */}
+                  {hasTg && (
+                    <span
+                      title={deal.contactTelegramUsername ? `@${deal.contactTelegramUsername}` : "Telegram"}
+                      className="inline-flex h-4 items-center justify-center rounded-[3px] border border-sky-200 bg-sky-50 px-1 text-[9px] font-bold text-sky-700 select-none shrink-0"
+                    >
+                      TG
+                    </span>
+                  )}
+
+                  {/* WhatsApp */}
+                  {hasWa && (
+                    <span
+                      title={deal.contactWhatsapp || "WhatsApp"}
+                      className="inline-flex h-4 items-center justify-center rounded-[3px] border border-emerald-200 bg-emerald-50 px-1 text-[9px] font-bold text-emerald-700 select-none shrink-0"
+                    >
+                      WA
+                    </span>
+                  )}
+                </div>
               ) : (
                 <span className="inline-flex h-4 w-5 items-center justify-center rounded-full bg-[#f4f4f5] text-xs font-medium text-[#888888]">
                   -
@@ -827,7 +851,7 @@ export function DealListView({ deals, columns, pipelineId, usersById, onOpenDeal
     },
     {
       id: "createdBy",
-      header: "Кем обновлено",
+      header: "Кем создано",
       icon: User,
       width: 170,
       hideable: true,
@@ -899,29 +923,30 @@ export function DealListView({ deals, columns, pipelineId, usersById, onOpenDeal
   ], [isEditing, commit, stageById, stageOptions, move, pipelineId, usersById]);
 
   const bulkMoveTo = useCallback(async (stageId: string) => {
-    for (const id of selected) {
-      try {
-        await move.mutateAsync({ id, stageId, pipelineId });
-      } catch (error) {
-        toast.error(error instanceof Error ? error.message : "Не удалось переместить сделку");
-        break;
-      }
+    try {
+      const payload = selection.buildBulkPayload(filtersScope);
+      const res = await bulkMoveMutation.mutateAsync({
+        ...payload,
+        stage_id: stageId,
+      });
+      toast.success(`Перемещено сделок: ${res.count}`);
+      selection.clear();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Не удалось переместить сделки");
     }
-    setSelected(new Set());
-  }, [selected, move, pipelineId]);
+  }, [selection, filtersScope, bulkMoveMutation]);
 
   const bulkDelete = useCallback(async () => {
     setDeleteConfirmOpen(false);
-    for (const id of selected) {
-      try {
-        await remove.mutateAsync(id);
-      } catch (error) {
-        toast.error(error instanceof Error ? error.message : "Не удалось удалить сделку");
-        break;
-      }
+    try {
+      const payload = selection.buildBulkPayload(filtersScope);
+      const res = await bulkDeleteMutation.mutateAsync(payload);
+      toast.success(`Удалено сделок: ${res.count}`);
+      selection.clear();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Не удалось удалить сделки");
     }
-    setSelected(new Set());
-  }, [selected, remove]);
+  }, [selection, filtersScope, bulkDeleteMutation]);
 
   const calcResult = useMemo(() => {
     if (deals.length === 0 || calcMode === "none") return undefined;
@@ -972,35 +997,58 @@ export function DealListView({ deals, columns, pipelineId, usersById, onOpenDeal
         getRowId={(deal) => deal.id}
         onRowClick={onOpenDeal === undefined || editing !== null ? undefined : (deal) => onOpenDeal(deal.id)}
         tableId="deals"
+        serverSort={serverSort}
+        sortColumn={sortColumn}
+        sortAsc={sortAsc}
+        onSortChange={onSortChange}
         onCellEdit={(deal, columnId) => setEditing({ rowId: deal.id, columnId })}
         selectable={true}
-        selectedIds={selected}
-        onSelectionChange={setSelected}
+        selectedIds={selection.getPageSelectedIds(pageDealIds)}
+        onSelectionChange={(next) => selection.onPageSelectionChange(next, pageDealIds)}
         footerCells={calcResult}
         emptyState={<TableEmptyState icon={Handshake} title="Сделок нет" description="Под текущий фильтр не попала ни одна сделка" />}
         bulkBar={
-          <div className="flex flex-wrap items-center gap-3 rounded-[8px] border border-[#e5e5e5] bg-white px-4 py-2.5 shadow-2xs">
-            <span className="text-xs font-medium text-[#111111]">Выбрано: {selected.size}</span>
+          <TableBulkBar
+            selectedCount={selection.effectiveSelectedCount}
+            totalCount={effectiveTotal}
+            isAllSelected={selection.isAllSelected}
+            excludedCount={selection.excludedCount}
+            entityNamePlural="сделок"
+            pageItemCount={deals.length}
+            onSelectAll={selection.selectAllAcrossPages}
+            onClearSelection={selection.clear}
+            onDelete={() => setDeleteConfirmOpen(true)}
+            isDeleting={bulkDeleteMutation.isPending}
+          >
             <select
               defaultValue=""
-              disabled={move.isPending || remove.isPending}
-              onChange={(event) => { if (event.target.value !== "") void bulkMoveTo(event.target.value); event.target.value = ""; }}
-              className="rounded-[8px] border border-[#e5e5e5] bg-white px-3 py-1.5 text-xs text-[#111111] focus:border-[#4a38f5] focus:outline-none"
+              disabled={bulkMoveMutation.isPending || bulkDeleteMutation.isPending}
+              onChange={(event) => {
+                if (event.target.value !== "") void bulkMoveTo(event.target.value);
+                event.target.value = "";
+              }}
+              className="rounded-[8px] border border-[#e5e5e5] bg-white px-3 py-1.5 text-xs text-[#111111] focus:border-[#4a38f5] focus:outline-none cursor-pointer"
             >
               <option value="" disabled>Переместить в этап…</option>
               {orderedColumns.map((column) => (
                 <option key={column.stageId} value={column.stageId}>{column.stageName}</option>
               ))}
             </select>
-            <button
-              type="button"
-              onClick={() => setDeleteConfirmOpen(true)}
-              disabled={move.isPending || remove.isPending}
-              className="flex items-center gap-1.5 rounded-[8px] bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-50"
-            >
-              <Trash2 className="h-3.5 w-3.5" />Удалить
-            </button>
-          </div>
+          </TableBulkBar>
+        }
+        pagination={
+          onPageChange && page !== undefined && limit !== undefined ? (
+            <WarehousePagination
+              total={effectiveTotal}
+              page={page}
+              pages={Math.max(1, Math.ceil(effectiveTotal / limit))}
+              limit={limit}
+              entityLabel="сделок"
+              onPageChange={onPageChange}
+              onLimitChange={(newLimit) => onLimitChange?.(newLimit)}
+              disabled={isLoading}
+            />
+          ) : undefined
         }
       />
 
@@ -1064,11 +1112,15 @@ export function DealListView({ deals, columns, pipelineId, usersById, onOpenDeal
         open={deleteConfirmOpen}
         onClose={() => setDeleteConfirmOpen(false)}
         onConfirm={bulkDelete}
-        title={`Удалить сделки: ${selected.size}?`}
+        title={
+          selection.isAllSelected
+            ? `Удалить сделки (${selection.effectiveSelectedCount})?`
+            : `Удалить сделки: ${selection.effectiveSelectedCount}?`
+        }
         description="Сделки будут скрыты из воронки (мягкое удаление). Действие необратимо через интерфейс."
         confirmLabel="Удалить"
         variant="destructive"
-        isPending={remove.isPending}
+        isPending={bulkDeleteMutation.isPending}
       />
     </>
   );

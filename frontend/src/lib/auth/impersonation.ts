@@ -24,6 +24,9 @@ export interface ImpersonationBackup {
   adminUserEmail?: string;
   adminUserName?: string;
   adminOriginHost?: string;
+  adminOriginPath?: string;
+  isPartner?: boolean;
+  isPlatformOwner?: boolean;
   impersonatedTenantSlug?: string;
   impersonatedTenantName?: string;
   impersonatedUserEmail?: string;
@@ -69,20 +72,58 @@ export function writeImpersonationBackup(backup: ImpersonationBackup): void {
   }
 
   const secure = window.location.protocol === "https:" ? "; Secure" : "";
+  const domain = cookieDomainAttribute();
   // 1-day validity for admin impersonation session across all subdomains
-  document.cookie = `${BACKUP_COOKIE_NAME}=${encodeURIComponent(raw)}; Path=/; Max-Age=86400; SameSite=Lax${cookieDomainAttribute()}${secure}`;
-  // Also write host-level fallback
-  document.cookie = `${BACKUP_COOKIE_NAME}=${encodeURIComponent(raw)}; Path=/; Max-Age=86400; SameSite=Lax${secure}`;
+  document.cookie = `${BACKUP_COOKIE_NAME}=${encodeURIComponent(raw)}; Path=/; Max-Age=86400; SameSite=Lax${domain}${secure}`;
 }
 
 /**
- * Reads the impersonation backup, checking the domain-scoped cookie first,
+ * Extracts impersonator backup handed off via URL hash (#impersonator_backup=...).
+ * When an admin/partner enters a tenant subdomain, this guarantees the backup
+ * is written to the destination origin's localStorage and cookies even if third-party cookies are blocked.
+ */
+export function consumeHashBackup(): ImpersonationBackup | null {
+  if (!isBrowser()) return null;
+  const hash = window.location.hash;
+  if (!hash) return null;
+
+  const match = hash.match(/(?:^#|[&#])impersonator_backup=([^&]+)/);
+  if (!match || !match[1]) return null;
+
+  try {
+    const raw = decodeURIComponent(match[1]);
+    const parsed = JSON.parse(raw) as ImpersonationBackup;
+    if (parsed && typeof parsed.accessToken === "string" && parsed.accessToken.length > 0) {
+      writeImpersonationBackup(parsed);
+      // Clean from hash without page reload
+      const cleanHash = hash
+        .replace(/[&#]?impersonator_backup=[^&]+/, "")
+        .replace(/^#$/, "");
+      const newUrl =
+        window.location.pathname +
+        window.location.search +
+        (cleanHash ? `#${cleanHash}` : "");
+      window.history.replaceState(null, "", newUrl);
+      return parsed;
+    }
+  } catch {
+    // Ignore JSON errors
+  }
+  return null;
+}
+
+/**
+ * Reads the impersonation backup, checking the URL hash first, then domain-scoped cookie,
  * then falling back to localStorage.
  */
 export function readImpersonationBackup(): ImpersonationBackup | null {
   if (!isBrowser()) return null;
 
-  // 1. Try reading from cookie using split-trim (immune to whitespace irregularities)
+  // 1. Check if handed off in URL hash fragment
+  const fromHash = consumeHashBackup();
+  if (fromHash) return fromHash;
+
+  // 2. Try reading from cookie using split-trim (immune to whitespace irregularities)
   try {
     for (const part of document.cookie.split(";")) {
       const [rawName, ...rest] = part.trim().split("=");
@@ -101,7 +142,7 @@ export function readImpersonationBackup(): ImpersonationBackup | null {
     // Fall through to localStorage on cookie decode/parse failure
   }
 
-  // 2. Fallback to localStorage
+  // 3. Fallback to localStorage
   try {
     const raw = localStorage.getItem(BACKUP_STORAGE_KEY);
     if (raw) {
@@ -139,51 +180,110 @@ export function clearImpersonationBackup(): void {
 /**
  * Returns the absolute or relative URL to the platform admin tenants page.
  * If currently on a tenant subdomain (e.g. remtoua.getvoxly.ru), navigates
- * to https://app.getvoxly.ru/admin/tenants.
+ * to https://getvoxly.ru/admin/tenants (or b.adminOriginHost).
  */
-export function getPlatformAdminUrl(): string {
+export function getPlatformAdminUrl(token?: string, backup?: ImpersonationBackup | null): string {
   if (!isBrowser()) return "/admin/tenants";
 
   const { hostname, protocol, port } = window.location;
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(hostname)) return "/admin/tenants";
+  const suffix = port ? `:${port}` : "";
+  const b = backup !== undefined ? backup : readImpersonationBackup();
+
+  const isPartner = Boolean(b?.isPartner && !b?.isPlatformOwner);
+  const targetPath = isPartner
+    ? b?.adminOriginPath || "/partner"
+    : b?.adminOriginPath || "/admin/tenants";
+
+  // IP address or single-label host (e.g. localhost)
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(hostname) || !hostname.includes(".")) {
+    const base = `${targetPath}`;
+    return token ? `${base}#restore_token=${encodeURIComponent(token)}` : base;
+  }
 
   const labels = hostname.split(".");
-  if (labels.length < 3) return "/admin/tenants";
+  // On tenant subdomain (e.g. remtoua.getvoxly.ru), parent is "getvoxly.ru". On apex (getvoxly.ru), parent is "getvoxly.ru".
+  const parent = labels.length >= 3 ? labels.slice(1).join(".") : hostname;
 
-  const parent = labels.slice(1).join(".");
-  const suffix = port ? `:${port}` : "";
-  const backup = readImpersonationBackup();
-  const platformPrefix = backup?.adminOriginHost?.split(".")[0]?.split(":")[0] || "voxly";
-  return `${protocol}//${platformPrefix}.${parent}${suffix}/admin/tenants`;
+  let targetHost = "";
+
+  if (b?.adminOriginHost) {
+    // Sanitize any previously corrupted double-prefix like getvoxly.getvoxly.ru
+    let cleaned = b.adminOriginHost.replace(/^getvoxly\.getvoxly\.ru/i, "getvoxly.ru");
+    // If it was stored as just a bare subdomain prefix (no dot), resolve it against parent
+    if (!cleaned.includes(".")) {
+      cleaned = `${cleaned}.${parent}`;
+    }
+    targetHost = cleaned;
+  } else if (labels.length >= 3) {
+    // Navigating from a tenant subdomain back to platform apex
+    targetHost = `${parent}${suffix}`;
+  } else {
+    // Already on platform domain
+    targetHost = `${hostname}${suffix}`;
+  }
+
+  if (port && !targetHost.includes(":")) {
+    targetHost = `${targetHost}:${port}`;
+  }
+
+  const base = `${protocol}//${targetHost}${targetPath}`;
+  if (token) {
+    return `${base}#restore_token=${encodeURIComponent(token)}`;
+  }
+  return base;
+}
+
+export interface RestoreSessionResult {
+  success: boolean;
+  accessToken?: string;
+  targetUrl: string;
 }
 
 /**
- * Безопасно восстанавливает сессию владельца платформы:
- * 1. Отправляет запрос на бэкенд (/auth/exit-impersonation), чтобы сервер обновил
+ * Безопасно восстанавливает сессию владельца платформы или партнера:
+ * 1. Отправляет запрос на бэкенд (/api/v1/auth/revert-impersonation), чтобы сервер обновил
  *    долгоживущие HttpOnly cookies (getvoxly_refresh) на общем домене .getvoxly.ru.
  * 2. Записывает свежие токены в localStorage и cookie getvoxly_auth_token.
- * 3. Очищает сохранённый бэкап имперсонации.
- * 4. Имеет устойчивый локальный фоллбэк на случай сетевых сбоев.
+ * 3. Немедленно очищает бэкап имперсонации (clearImpersonationBackup), чтобы завершить
+ *    режим имперсонации и предотвратить зацикливание проверок.
+ * 4. Формирует целевой URL с handoff токена в hash fragment (#restore_token=...) для
+ *    немедленного применения в origin storage целевого домена.
  */
-export async function restoreAdminSession(): Promise<boolean> {
-  if (!isBrowser()) return false;
+export async function restoreAdminSessionDetailed(): Promise<RestoreSessionResult> {
+  if (!isBrowser()) return { success: false, targetUrl: "/admin/tenants" };
 
   const backup = readImpersonationBackup();
-  if (!backup?.accessToken && !backup?.refreshToken) {
-    return false;
-  }
+  const defaultUrl = getPlatformAdminUrl(undefined, backup);
 
   // 1. Полноценная серверная ротация с выставлением HttpOnly cookie
   try {
-    const res = await apiClient.post<{
-      access_token?: string;
-      refresh_token?: string;
-      accessToken?: string;
-      refreshToken?: string;
-    }>("/auth/exit-impersonation", {
-      admin_refresh_token: backup.refreshToken || undefined,
-      admin_access_token: backup.accessToken || undefined,
-    });
+    const payload = {
+      admin_refresh_token: backup?.refreshToken || undefined,
+      admin_access_token: backup?.accessToken || undefined,
+    };
+
+    let res: {
+      data?: {
+        access_token?: string;
+        refresh_token?: string;
+        accessToken?: string;
+        refreshToken?: string;
+      };
+    } = {};
+
+    if (backup?.isPartner && !backup?.isPlatformOwner) {
+      try {
+        res = await apiClient.post("/api/v1/partner/revert-tenant", payload);
+      } catch {
+        res = await apiClient.post("/api/v1/auth/revert-impersonation", payload);
+      }
+    } else {
+      try {
+        res = await apiClient.post("/api/v1/auth/revert-impersonation", payload);
+      } catch {
+        res = await apiClient.post("/api/v1/partner/revert-tenant", payload);
+      }
+    }
 
     const newAccessToken = res.data?.access_token ?? res.data?.accessToken;
     const newRefreshToken = res.data?.refresh_token ?? res.data?.refreshToken;
@@ -193,26 +293,38 @@ export async function restoreAdminSession(): Promise<boolean> {
         accessToken: newAccessToken,
         refreshToken: newRefreshToken,
       });
+
+      // Сессия администратора успешно восстановлена.
+      // Немедленно очищаем бэкап имперсонации, чтобы выйти из режима просмотра клиента,
+      // исключить зацикливание PlatformOwnerGuard и скрыть баннер имперсонации.
       clearImpersonationBackup();
-      return true;
+
+      const targetUrl = getPlatformAdminUrl(newAccessToken, backup);
+      return { success: true, accessToken: newAccessToken, targetUrl };
     }
   } catch (err) {
     console.warn("Серверный выход из имперсонации не удался, пробуем локальный бэкап:", err);
   }
 
   // 2. Локальный фоллбэк: восстанавливаем токены из бэкапа
-  if (backup.accessToken) {
+  if (backup?.accessToken) {
     try {
       writeTokens({
         accessToken: backup.accessToken,
         refreshToken: backup.refreshToken || backup.accessToken,
       });
       clearImpersonationBackup();
-      return true;
+      const targetUrl = getPlatformAdminUrl(backup.accessToken, backup);
+      return { success: true, accessToken: backup.accessToken, targetUrl };
     } catch (err) {
       console.error("Ошибка локального восстановления сессии администратора:", err);
     }
   }
 
-  return false;
+  return { success: false, targetUrl: defaultUrl };
+}
+
+export async function restoreAdminSession(): Promise<boolean> {
+  const result = await restoreAdminSessionDetailed();
+  return result.success;
 }

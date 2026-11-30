@@ -25,6 +25,12 @@ export interface AdminTenantDTO {
   slug?: string;
   plan: string;
   status: string;
+  is_partner?: boolean;
+  tenant_type?: "partner" | "client";
+  parent_tenant_id?: string | null;
+  owner_partner_id?: string | null;
+  parent_tenant_name?: string | null;
+  parent_tenant_slug?: string | null;
   custom_price_rubles: number | null;
   custom_plan_name: string | null;
   business_niche: string | null;
@@ -62,6 +68,10 @@ export interface AdminTenantDTO {
 
 export type UpdateTenantPayload = {
   status?: "trial" | "active" | "past_due" | "suspended";
+  is_partner?: boolean;
+  tenant_type?: "partner" | "client";
+  parent_tenant_id?: string | null;
+  owner_partner_id?: string | null;
   plan?: string;
   subscription_expires_at?: string | null;
   ai_tokens_balance?: number;
@@ -174,8 +184,13 @@ export const adminKeys = {
   tenants: ["admin", "tenants"] as const,
   metrics: ["admin", "metrics"] as const,
   billing: ["admin", "billing"] as const,
-  logs: (filters: { limit: number; offset: number; action?: string }) =>
-    ["admin", "logs", filters] as const,
+  logs: (filters: {
+    limit: number;
+    offset: number;
+    action?: string;
+    sortBy?: string;
+    sortDir?: "asc" | "desc";
+  }) => ["admin", "logs", filters] as const,
 };
 
 /** Все тенанты платформы. 403 для всех, кроме platform_owner. */
@@ -262,6 +277,8 @@ export function useAdminLogs(filters: {
   limit: number;
   offset: number;
   action?: string;
+  sortBy?: string;
+  sortDir?: "asc" | "desc";
 }): UseQueryResult<{ items: AdminLogDTO[]; total: number }, ApiClientError> {
   return useQuery({
     queryKey: adminKeys.logs(filters),
@@ -271,6 +288,8 @@ export function useAdminLogs(filters: {
           limit: filters.limit,
           offset: filters.offset,
           ...(filters.action !== undefined && { action: filters.action }),
+          ...(filters.sortBy !== undefined && { sort_by: filters.sortBy }),
+          ...(filters.sortDir !== undefined && { sort_dir: filters.sortDir }),
         },
       });
       return { items: res.data, total: res.meta?.total ?? res.data.length };

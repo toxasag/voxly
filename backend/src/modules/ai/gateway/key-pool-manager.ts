@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { maskApiKey as maskApiKeyShared } from "../../../lib/mask.utils.js";
 import { getEnv } from "../../../config/env.js";
 import { platformConfigService } from "../../admin/platform-config.service.js";
 import { redisLuaLimiter, getSecondsUntilUtcMidnight } from "./redis-lua-limiter.js";
@@ -10,9 +11,7 @@ export function hashApiKey(key: string, provider = "llm"): string {
 }
 
 export function maskApiKey(key: string): string {
-  const trimmed = key.trim();
-  if (trimmed.length <= 8) return "••••••••";
-  return `${trimmed.slice(0, 7)}••••${trimmed.slice(-4)}`;
+  return maskApiKeyShared(key, 7);
 }
 
 export interface AcquireKeySlotOptions {
@@ -42,7 +41,8 @@ export class KeyPoolManager {
           (provider === "gemini" && (config.baseUrl.includes("googleapis.com") || config.providerId?.includes("gemini") || config.chatModel?.includes("gemini"))) ||
           (provider === "openai" && (config.baseUrl.includes("openai.com") || config.providerId?.includes("openai") || config.chatModel?.includes("gpt") || config.chatModel?.includes("o1") || config.chatModel?.includes("o3"))) ||
           (provider === "deepseek" && (config.baseUrl.includes("deepseek.com") || config.providerId?.includes("deepseek") || config.chatModel?.includes("deepseek"))) ||
-          (provider === "openrouter" && (config.baseUrl.includes("openrouter.ai") || config.providerId?.includes("openrouter")));
+          (provider === "openrouter" && (config.baseUrl.includes("openrouter.ai") || config.providerId?.includes("openrouter"))) ||
+          (provider === "custom" && (config.providerId?.includes("custom") || (config.baseUrl && (config.baseUrl.includes("noirlight") || !config.baseUrl.includes("googleapis.com")))));
         if (isMatch) {
           if (config.allKeys && config.allKeys.length > 0) {
             rawKeys.push(...config.allKeys);
@@ -60,6 +60,7 @@ export class KeyPoolManager {
         if (provider === "deepseek") return p.providerType === "deepseek" || p.id.includes("deepseek") || (p.baseUrl && p.baseUrl.includes("deepseek.com"));
         if (provider === "anthropic") return p.providerType === "custom" && p.baseUrl.includes("anthropic");
         if (provider === "openrouter") return p.providerType === "openrouter" || p.id.includes("openrouter") || (p.baseUrl && p.baseUrl.includes("openrouter.ai"));
+        if (provider === "custom") return p.providerType === "custom" || p.id.includes("custom") || (p.baseUrl && p.baseUrl.includes("noirlight"));
         return p.providerType === provider || p.id === provider;
       });
 

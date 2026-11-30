@@ -119,6 +119,70 @@ function isApiErrorBody(value: unknown): value is ApiErrorBody {
   return typeof inner.code === "string" && typeof inner.message === "string";
 }
 
+function extractApiErrorBody(parsed: unknown, fallbackMessage: string): ApiErrorBody {
+  if (isApiErrorBody(parsed)) {
+    return parsed;
+  }
+
+  if (typeof parsed === "object" && parsed !== null) {
+    const raw = parsed as Record<string, unknown>;
+
+    let code = "UNKNOWN_ERROR";
+    let message = "";
+    let details: Record<string, string[]> | undefined = undefined;
+
+    if (typeof raw.code === "string" && raw.code.trim()) {
+      code = raw.code.trim();
+    } else if (
+      typeof raw.error === "object" &&
+      raw.error !== null &&
+      typeof (raw.error as Record<string, unknown>).code === "string"
+    ) {
+      code = ((raw.error as Record<string, unknown>).code as string).trim();
+    }
+
+    if (typeof raw.message === "string" && raw.message.trim()) {
+      message = raw.message.trim();
+    } else if (typeof raw.error === "string" && raw.error.trim()) {
+      message = raw.error.trim();
+    } else if (
+      typeof raw.error === "object" &&
+      raw.error !== null &&
+      typeof (raw.error as Record<string, unknown>).message === "string"
+    ) {
+      message = ((raw.error as Record<string, unknown>).message as string).trim();
+    } else if (typeof raw.details === "string" && raw.details.trim()) {
+      message = raw.details.trim();
+    }
+
+    if (
+      typeof raw.details === "object" &&
+      raw.details !== null &&
+      !Array.isArray(raw.details)
+    ) {
+      details = raw.details as Record<string, string[]>;
+    }
+
+    if (message) {
+      return {
+        status: "error",
+        error: {
+          code,
+          message,
+          ...(details ? { details } : {}),
+        },
+      };
+    }
+  }
+
+  return {
+    error: {
+      code: "UNKNOWN_ERROR",
+      message: fallbackMessage || "Request failed",
+    },
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Refresh coordination
 // ---------------------------------------------------------------------------
@@ -255,6 +319,8 @@ const CREDENTIAL_PATHS: ReadonlySet<string> = new Set([
   "/auth/otp/send",
   "/auth/otp/verify",
   "/auth/register",
+  "/auth/register/complete",
+  "/auth/register/draft",
   "/auth/code/request",
   "/auth/code/status",
   // Восстановление пароля выполняется без сессии: отказ здесь окончателен, и
@@ -300,6 +366,11 @@ interface RequestOptions {
   signal?: AbortSignal;
 }
 
+/** Повтор безопасен только для запросов, не меняющих данные: иначе POST/PATCH/DELETE дублировались бы. */
+function isIdempotentMethod(method: string): boolean {
+  return method === "GET" || method === "HEAD";
+}
+
 async function request<T>(
   method: string,
   path: string,
@@ -313,15 +384,46 @@ async function request<T>(
   if (body !== undefined && !isFormData) headers["Content-Type"] = "application/json";
   if (token !== null) headers.Authorization = `Bearer ${token}`;
 
-  const res = await fetch(buildUrl(path, options.query), {
-    method,
-    headers,
-    body: isFormData ? (body as FormData) : body === undefined ? undefined : JSON.stringify(body),
-    // Allows the backend to move to httpOnly cookies (M0.6.5) without a
-    // client change.
-    credentials: "include",
-    ...(options.signal !== undefined && { signal: options.signal }),
-  });
+  let res: Response;
+  try {
+    res = await fetch(buildUrl(path, options.query), {
+      method,
+      headers,
+      body: isFormData ? (body as FormData) : body === undefined ? undefined : JSON.stringify(body),
+      // Allows the backend to move to httpOnly cookies (M0.6.5) without a
+      // client change.
+      credentials: "include",
+      ...(options.signal !== undefined && { signal: options.signal }),
+    });
+  } catch (networkErr) {
+    if (
+      options.retrying !== true &&
+      isIdempotentMethod(method) &&
+      (!options.signal || !options.signal.aborted)
+    ) {
+      // Кратковременный сетевой сбой или перезапуск контейнера бэкенда: одна повторная попытка
+      await new Promise((r) => setTimeout(r, 700));
+      return request<T>(method, path, body, { ...options, retrying: true });
+    }
+    throw new ApiClientError(0, {
+      error: {
+        code: "NETWORK_ERROR",
+        message: networkErr instanceof Error && networkErr.name === "AbortError"
+          ? "Превышено время ожидания запроса"
+          : "Служба временно недоступна, повторите попытку",
+      },
+    });
+  }
+
+  // При получении 502/503/504 (перезапуск бэкенда за прокси) — пробуем повторить запрос один раз
+  if (
+    (res.status === 502 || res.status === 503 || res.status === 504) &&
+    options.retrying !== true &&
+    isIdempotentMethod(method)
+  ) {
+    await new Promise((r) => setTimeout(r, 800));
+    return request<T>(method, path, body, { ...options, retrying: true });
+  }
 
   // Expired access token: refresh once, then replay the original request.
   //
@@ -367,15 +469,36 @@ async function request<T>(
 
     throw new ApiClientError(
       res.status,
-      isApiErrorBody(parsed)
-        ? parsed
-        : { error: { code: "UNKNOWN_ERROR", message: res.statusText || "Request failed" } },
+      extractApiErrorBody(parsed, res.statusText),
     );
   }
 
   const parsed: unknown = await res.json().catch(() => null);
 
   if (typeof parsed !== "object" || parsed === null || !("data" in parsed)) {
+    if (
+      typeof window !== "undefined" &&
+      !path.includes("/audit-log/client-error")
+    ) {
+      const token = readAccessToken();
+      if (token) {
+        void fetch(buildUrl("/api/v1/tenant/audit-log/client-error"), {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            code: "MALFORMED_RESPONSE",
+            message: "Unexpected response shape from API",
+            method,
+            url: path,
+            statusCode: res.status,
+            page: window.location.pathname,
+          }),
+        }).catch(() => undefined);
+      }
+    }
     throw new ApiClientError(res.status, {
       error: { code: "MALFORMED_RESPONSE", message: "Unexpected response shape from API" },
     });
@@ -388,7 +511,72 @@ async function request<T>(
 // Public API
 // ---------------------------------------------------------------------------
 
+/**
+ * Скачивание бинарного ответа (PDF, XLSX) с тем же адресом API, Bearer-токеном
+ * и однократным обновлением токена при 401, что и у JSON-запросов.
+ */
+async function fetchBlob(
+  path: string,
+  options: RequestOptions & { method?: "GET" | "POST"; body?: unknown } = {},
+): Promise<{ blob: Blob; filename: string | null }> {
+  const token = readAccessToken();
+  const headers: Record<string, string> = {};
+  if (options.body !== undefined) headers["Content-Type"] = "application/json";
+  if (token !== null) headers.Authorization = `Bearer ${token}`;
+
+  const res = await fetch(buildUrl(path, options.query), {
+    method: options.method ?? "GET",
+    headers,
+    body: options.body === undefined ? undefined : JSON.stringify(options.body),
+    credentials: "include",
+    ...(options.signal !== undefined && { signal: options.signal }),
+  });
+
+  if (res.status === 401 && options.retrying !== true && !isCredentialPath(path)) {
+    const refreshed = await refreshAccessToken(token).catch(() => null);
+    if (refreshed !== null) {
+      return fetchBlob(path, { ...options, retrying: true });
+    }
+  }
+
+  if (!res.ok) {
+    const parsed: unknown = await res.json().catch(() => null);
+    throw new ApiClientError(res.status, extractApiErrorBody(parsed, res.statusText));
+  }
+
+  const disposition = res.headers.get("Content-Disposition") ?? "";
+  const encoded = /filename\*=UTF-8''([^;]+)/i.exec(disposition)?.[1];
+  const plain = /filename="?([^";]+)"?/i.exec(disposition)?.[1];
+  let filename: string | null = null;
+  try {
+    filename = encoded !== undefined ? decodeURIComponent(encoded) : (plain ?? null);
+  } catch {
+    filename = plain ?? null;
+  }
+
+  return { blob: await res.blob(), filename };
+}
+
+/** Инициирует скачивание Blob-файла в браузере и освобождает object URL. */
+export function triggerBrowserDownload(blob: Blob, filename: string): void {
+  const url = window.URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  window.URL.revokeObjectURL(url);
+  document.body.removeChild(a);
+}
+
 export const apiClient = {
+  downloadBlob(
+    path: string,
+    options?: RequestOptions & { method?: "GET" | "POST"; body?: unknown },
+  ): Promise<{ blob: Blob; filename: string | null }> {
+    return fetchBlob(path, options);
+  },
+
   get<T>(path: string, options?: RequestOptions): Promise<ApiResponse<T>> {
     return request<T>("GET", path, undefined, options);
   },
@@ -413,3 +601,19 @@ export const apiClient = {
     return request<T>("DELETE", path, undefined, options);
   },
 };
+
+/**
+ * Извлекает человекочитаемое сообщение об ошибке из ApiClientError / Error / unknown.
+ */
+export function getApiErrorMessage(err: unknown, fallback = "Произошла ошибка"): string {
+  if (err instanceof ApiClientError && err.message) {
+    return err.message;
+  }
+  if (err instanceof Error && err.message) {
+    return err.message;
+  }
+  if (typeof err === "string" && err.trim().length > 0) {
+    return err;
+  }
+  return fallback;
+}

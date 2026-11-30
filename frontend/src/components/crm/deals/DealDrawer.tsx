@@ -1,14 +1,15 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { CheckSquare, Clock, FileText, Handshake, Heart, Home, Mail, MoreHorizontal, Paperclip, Pencil, ShieldAlert, Trash2, UserX } from "lucide-react";
+import { CheckSquare, Clock, FileText, Handshake, Heart, Home, Mail, MoreHorizontal, Paperclip, Pencil, ShieldAlert, Trash2, UserX, Wrench } from "lucide-react";
 import { Sheet, SheetHeader, SheetContent } from "@/components/ui/sheet";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { EmptyState } from "@/components/shared/EmptyState";
 import { Skeleton } from "@/components/shared/Skeleton";
 import { ConfirmDialog } from "@/components/shared/ConfirmDialog";
 import { useDeal, useDeleteDeal, useMarkDealPersonal, useUnmarkDealPersonal, useUpdateDeal } from "@/lib/api/use-deals";
+import { useMarkEntityNotificationsRead } from "@/lib/notifications/use-inapp-notifications";
 import { dealTabContents, type DealStageInfo, type DealTabsContext } from "@/components/crm/deals/deal-tabs";
 import { useTabsRenderer } from "@/components/crm/shared/TabsRenderer";
 import { chipInitials, paletteFor } from "@/components/crm/shared/EntityChip";
@@ -47,6 +48,8 @@ function TabIcon({ id }: { id: string }) {
       return <Home className="h-3.5 w-3.5 shrink-0" />;
     case "chat":
       return <Clock className="h-3.5 w-3.5 shrink-0" />;
+    case "repairs":
+      return <Wrench className="h-3.5 w-3.5 shrink-0" />;
     case "tasks":
       return <CheckSquare className="h-3.5 w-3.5 shrink-0" />;
     case "notes":
@@ -61,7 +64,24 @@ function TabIcon({ id }: { id: string }) {
 export function DealDrawer({ dealId, open, onClose, onDelete, isDeleting = false, usersById, pipelines, stagesById }: DealDrawerProps) {
   const router = useRouter();
   const deal = useDeal(dealId);
+  const { markEntityRead: markDealLeadRead } = useMarkEntityNotificationsRead();
+  const lastMarkedDealIdRef = useRef<string | null>(null);
   const [tab, setTab] = useState("home");
+
+  // При открытии карточки сделки один раз снимаем уведомления «Новая заявка» по этой сделке
+  useEffect(() => {
+    if (!open || !dealId) {
+      lastMarkedDealIdRef.current = null;
+      return;
+    }
+    if (lastMarkedDealIdRef.current === dealId) return;
+    lastMarkedDealIdRef.current = dealId;
+    markDealLeadRead({
+      entity_type: "deal",
+      entity_id: dealId,
+      categories: ["lead"],
+    });
+  }, [open, dealId, markDealLeadRead]);
   const [isMaximized, setIsMaximized] = useState(false);
   const [isEditingTitle, setIsEditingTitle] = useState(false);
   const [titleVal, setTitleVal] = useState("");
@@ -76,14 +96,30 @@ export function DealDrawer({ dealId, open, onClose, onDelete, isDeleting = false
   const [showPersonalConfirm, setShowPersonalConfirm] = useState(false);
 
   useEffect(() => {
+    if (!moreMenuOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setMoreMenuOpen(false);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [moreMenuOpen]);
+
+  useEffect(() => {
     setCardView("deal");
   }, [dealId, open]);
 
-  const handleExpand = () => {
+  const handleOpenFullPage = () => {
     if (deal.data) {
       onClose();
       router.push(`/crm/deals/${deal.data.id}`);
     }
+  };
+
+  const handleToggleMaximize = () => {
+    setIsMaximized((prev) => !prev);
   };
 
   const context: DealTabsContext = useMemo(
@@ -141,7 +177,7 @@ export function DealDrawer({ dealId, open, onClose, onDelete, isDeleting = false
   };
 
   return (
-    <Sheet open={open} onClose={onClose} resizable isMaximized={isMaximized}>
+    <Sheet open={open} onClose={onClose} side="right" resizable isMaximized={isMaximized}>
       {cardView === "create_company" && deal.data ? (
         <DrawerCreateCompany
           deal={deal.data}
@@ -157,7 +193,7 @@ export function DealDrawer({ dealId, open, onClose, onDelete, isDeleting = false
             });
             setCardView("deal");
           }}
-          onExpand={handleExpand}
+          onExpand={handleOpenFullPage}
         />
       ) : cardView === "create_contact" && deal.data ? (
         <DrawerCreateContact
@@ -174,7 +210,7 @@ export function DealDrawer({ dealId, open, onClose, onDelete, isDeleting = false
             });
             setCardView("deal");
           }}
-          onExpand={handleExpand}
+          onExpand={handleOpenFullPage}
         />
       ) : (
         <>
@@ -182,8 +218,9 @@ export function DealDrawer({ dealId, open, onClose, onDelete, isDeleting = false
             onClose={onClose}
             onDelete={onDelete === undefined || deal.data === undefined ? undefined : () => onDelete(deal.data!.id)}
             isDeleting={isDeleting || deleteDeal.isPending}
-            onToggleMaximize={handleExpand}
+            onToggleMaximize={handleToggleMaximize}
             isMaximized={isMaximized}
+            onOpenFullPage={handleOpenFullPage}
           >
             {deal.isLoading ? (
               <Skeleton className="h-5 w-40" />
@@ -260,16 +297,36 @@ export function DealDrawer({ dealId, open, onClose, onDelete, isDeleting = false
               </div>
             ) : deal.isError || !deal.data ? (
               <div className="p-5">
-                <EmptyState icon={Handshake} title="Сделка не найдена" description={deal.error?.message ?? "Ошибка загрузки"} />
+                {(() => {
+                  const isNotFound = !deal.isError || deal.error?.status === 404;
+                  return (
+                    <EmptyState
+                      icon={Handshake}
+                      title={isNotFound ? "Сделка не найдена" : "Не удалось загрузить сделку"}
+                      description={deal.error?.message ?? "Ошибка загрузки"}
+                      action={
+                        !isNotFound ? (
+                          <button
+                            type="button"
+                            onClick={() => void deal.refetch()}
+                            className="h-8 rounded-[8px] bg-[#4a38f5] px-3 text-xs font-medium text-white shadow-2xs hover:bg-[#3d2ee0] transition-colors cursor-pointer"
+                          >
+                            Повторить
+                          </button>
+                        ) : undefined
+                      }
+                    />
+                  );
+                })()}
               </div>
             ) : (
               <Tabs value={tab} onValueChange={setTab} className="flex h-full flex-col">
-                <TabsList className="px-4 bg-white border-b border-[#e5e5e5] gap-1 shrink-0">
+                <TabsList className="px-4 bg-white border-b border-[#e5e5e5] gap-1 shrink-0 overflow-x-auto no-scrollbar">
                   {tabs.map((item) => (
                     <TabsTrigger
                       key={item.id}
                       value={item.id}
-                      className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium cursor-pointer"
+                      className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium cursor-pointer shrink-0"
                     >
                       <TabIcon id={item.id} />
                       <span>{item.label}</span>

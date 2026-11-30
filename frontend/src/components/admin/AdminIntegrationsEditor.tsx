@@ -143,6 +143,9 @@ const RECOMMENDED_CHAT_MODELS: Record<LlmProviderType, Array<{ id: string; name:
     { id: "google/gemini-2.5-pro", name: "Google: Gemini 2.5 Pro" },
   ],
   custom: [
+    { id: "agnes-3.0-flash", name: "agnes-3.0-flash (быстрая, стабильная, рекомендуется)" },
+    { id: "glm-4-flash", name: "glm-4-flash (Zhipu AI GLM)" },
+    { id: "qwen-omni-plus", name: "qwen-omni-plus (Alibaba Qwen)" },
     { id: "gpt-4o-mini", name: "gpt-4o-mini" },
     { id: "gpt-4o", name: "gpt-4o" },
   ],
@@ -1186,7 +1189,8 @@ export function AdminIntegrationsEditor() {
                             providers.map((p) => (p.id === provider.id ? { ...p, name: val } : p)),
                           );
                         }}
-                        className="h-7 rounded-[4px] border border-transparent px-1.5 text-base font-semibold text-[#111111] hover:border-[#e5e5e5] focus:border-[#4a38f5] focus:outline-none"
+                        style={{ width: `${Math.max(provider.name.length + 2, 24)}ch` }}
+                        className="h-7 max-w-full rounded-[4px] border border-transparent px-1.5 text-base font-semibold text-[#111111] hover:border-[#e5e5e5] focus:border-[#4a38f5] focus:outline-none"
                       />
                       {provider.isDefault && (
                         <span className="inline-flex items-center gap-1 rounded-full border border-[#4a38f5]/30 bg-indigo-50 px-2 py-0.5 text-xs font-medium text-[#4a38f5]">

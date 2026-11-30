@@ -18,6 +18,7 @@ import {
   Plus,
   Search,
   Settings,
+  type LucideIcon,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import {
@@ -84,12 +85,14 @@ const COLLAPSED_IDENTIFIER_WIDTH = 38;
 
 export interface RecordColumn<T> {
   id: string;
-  header: string;
+  header: ReactNode;
   icon?: React.ComponentType<{ className?: string }>;
-  /** Начальная ширина в px; ниже RECORD_TABLE_COLUMN_MIN_WIDTH не опускается. */
+  /** Начальная ширина в px; ниже RECORD_TABLE_COLUMN_MIN_WIDTH не опускается, если не задана явно меньшая. */
   width?: number;
-  align?: "left" | "right";
+  align?: "left" | "right" | "center";
   sortValue?: (row: T) => string | number;
+  /** Явный флаг сортируемости колонки (нужен при серверной сортировке без клиентского `sortValue`). */
+  sortable?: boolean;
   render: (row: T) => ReactNode;
   /**
    * Колонку можно скрыть. Первая колонка (идентификатор записи) не скрывается —
@@ -129,6 +132,11 @@ export interface RecordTableProps<T> {
   pagination?: ReactNode;
   rowHeight?: number;
   scrollPaddingBottom?: string;
+  sortColumn?: string | null;
+  sortAsc?: boolean;
+  onSortChange?: (columnId: string | null, asc: boolean) => void;
+  /** Отключает локальную пересортировку страницы на клиенте — порядок строк приходит с сервера. */
+  serverSort?: boolean;
 }
 
 export function RecordTable<T>({
@@ -149,9 +157,48 @@ export function RecordTable<T>({
   pagination,
   rowHeight,
   scrollPaddingBottom = "pb-4",
+  sortColumn: externalSortColumn,
+  sortAsc: externalSortAsc,
+  onSortChange,
+  serverSort = false,
 }: RecordTableProps<T>) {
-  const [sortColumn, setSortColumn] = useState<string | null>(null);
-  const [sortAsc, setSortAsc] = useState(false);
+  const [internalSortColumn, setInternalSortColumn] = useState<string | null>(null);
+  const [internalSortAsc, setInternalSortAsc] = useState(false);
+
+  const isControlledSort = externalSortColumn !== undefined;
+  const sortColumn = isControlledSort ? externalSortColumn : internalSortColumn;
+  const sortAsc = externalSortAsc !== undefined ? externalSortAsc : internalSortAsc;
+
+  const handleSortClick = useCallback(
+    (columnId: string) => {
+      let nextColumn: string | null = columnId;
+      let nextAsc = serverSort;
+      if (sortColumn === columnId) {
+        if (serverSort) {
+          if (sortAsc) {
+            nextAsc = false;
+          } else {
+            nextColumn = null;
+            nextAsc = true;
+          }
+        } else {
+          if (!sortAsc) {
+            nextAsc = true;
+          } else {
+            nextColumn = null;
+            nextAsc = false;
+          }
+        }
+      }
+      if (!isControlledSort) {
+        setInternalSortColumn(nextColumn);
+        setInternalSortAsc(nextAsc);
+      }
+      onSortChange?.(nextColumn, nextAsc);
+    },
+    [isControlledSort, serverSort, sortColumn, sortAsc, onSortChange],
+  );
+
   const [columnsMenuOpen, setColumnsMenuOpen] = useState(false);
   const [columnsMenuAnchor, setColumnsMenuAnchor] = useState<"toolbar" | "headerPlus">("toolbar");
   const [columnSearch, setColumnSearch] = useState("");
@@ -350,7 +397,9 @@ export function RecordTable<T>({
   const filteredMenuColumns = useMemo(() => {
     const q = columnSearch.trim().toLowerCase();
     if (!q) return menuColumns;
-    return menuColumns.filter((col) => col.header.toLowerCase().includes(q));
+    return menuColumns.filter((col) =>
+      (typeof col.header === "string" ? col.header : col.id).toLowerCase().includes(q)
+    );
   }, [menuColumns, columnSearch]);
 
   /**
@@ -396,7 +445,7 @@ export function RecordTable<T>({
   const resizeRef = useRef<{ columnId: string; startX: number; startWidth: number } | null>(null);
 
   const sortedRows = useMemo(() => {
-    if (sortColumn === null) return rows;
+    if (serverSort || sortColumn === null) return rows;
     const column = columns.find((entry) => entry.id === sortColumn);
     if (column?.sortValue === undefined) return rows;
 
@@ -407,7 +456,7 @@ export function RecordTable<T>({
       if (typeof a === "number" && typeof b === "number") return (a - b) * factor;
       return String(a).localeCompare(String(b), "ru") * factor;
     });
-  }, [rows, columns, sortColumn, sortAsc]);
+  }, [rows, columns, sortColumn, sortAsc, serverSort]);
 
   // -------------------------------------------------------------------------
   // Ресайз колонки
@@ -425,8 +474,12 @@ export function RecordTable<T>({
         const state = resizeRef.current;
         if (state === null || gridRef.current === null) return;
 
+        const explicitMin =
+          column.width !== undefined && column.width < RECORD_TABLE_COLUMN_MIN_WIDTH
+            ? column.width
+            : RECORD_TABLE_COLUMN_MIN_WIDTH;
         const next = Math.max(
-          RECORD_TABLE_COLUMN_MIN_WIDTH,
+          explicitMin,
           state.startWidth + (moveEvent.clientX - state.startX),
         );
         // Прямая запись в DOM вместо setState: иначе каждый кадр перетаскивания
@@ -441,8 +494,12 @@ export function RecordTable<T>({
         window.removeEventListener("mouseup", onUp);
         if (state === null) return;
 
+        const explicitMin =
+          column.width !== undefined && column.width < RECORD_TABLE_COLUMN_MIN_WIDTH
+            ? column.width
+            : RECORD_TABLE_COLUMN_MIN_WIDTH;
         const finalWidth = Math.round(
-          Math.max(RECORD_TABLE_COLUMN_MIN_WIDTH, state.startWidth + (upEvent.clientX - state.startX)),
+          Math.max(explicitMin, state.startWidth + (upEvent.clientX - state.startX)),
         );
         if (finalWidth === state.startWidth) return;
 
@@ -674,6 +731,12 @@ export function RecordTable<T>({
                   <input
                     type="checkbox"
                     checked={allSelected}
+                    ref={(el) => {
+                      if (el) {
+                        const hasSelection = rows.some((row) => selectedIds?.has(getRowId(row)));
+                        el.indeterminate = !allSelected && hasSelection;
+                      }
+                    }}
                     onChange={toggleAll}
                     aria-label="Выбрать все"
                     className="h-3.5 w-3.5 rounded-[4px] border border-[#d1d5db] text-[#111111] accent-[#111111] cursor-pointer"
@@ -710,6 +773,7 @@ export function RecordTable<T>({
                     "group relative flex items-center overflow-hidden border-r border-[#e5e5e5] px-2.5 text-[12px] font-medium text-[#666666] bg-white transition-colors",
                     index === 0 && "sticky z-20 bg-white border-r border-[#e5e5e5]",
                     column.align === "right" && "justify-end",
+                    column.align === "center" && "justify-center",
                     dragColumnId === column.id && "opacity-40",
                     dropColumnId === column.id && "shadow-[inset_2px_0_0_#3b82f6]",
                     columnDragEnabled && index > 0 && "cursor-grab active:cursor-grabbing",
@@ -720,16 +784,10 @@ export function RecordTable<T>({
                     <GripVertical className="mr-1 h-3 w-3 shrink-0 text-[#cccccc] opacity-0 transition-opacity group-hover:opacity-100" />
                   )}
 
-                  {column.sortValue !== undefined ? (
+                  {(column.sortable ?? (column.sortValue !== undefined || (serverSort && onSortChange !== undefined))) ? (
                     <button
                       type="button"
-                      onClick={() => {
-                        if (sortColumn === column.id) setSortAsc((prev) => !prev);
-                        else {
-                          setSortColumn(column.id);
-                          setSortAsc(false);
-                        }
-                      }}
+                      onClick={() => handleSortClick(column.id)}
                       className={cn(
                         "flex min-w-0 items-center gap-1.5 truncate text-[12px] font-medium transition-colors hover:text-[#111111] cursor-pointer",
                         sortColumn === column.id ? "text-[#111111]" : "text-[#666666]",
@@ -745,7 +803,7 @@ export function RecordTable<T>({
                         <column.icon className="h-3.5 w-3.5 shrink-0 text-[#737373]" />
                       )}
                       {!(index === 0 && identifierCollapsed) && (
-                        <span className="truncate">{column.header}</span>
+                        typeof column.header === "string" ? <span className="truncate">{column.header}</span> : column.header
                       )}
                       {sortColumn === column.id && (
                         <span className="shrink-0 text-[#111111]">
@@ -755,9 +813,13 @@ export function RecordTable<T>({
                     </button>
                   ) : (
                     !(index === 0 && identifierCollapsed) && (
-                      <span className="flex min-w-0 items-center gap-1.5 truncate text-[12px] font-medium text-[#666666]">
+                      <span className={cn(
+                        "flex min-w-0 items-center gap-1.5 truncate text-[12px] font-medium text-[#666666]",
+                        column.align === "center" && "justify-center w-full",
+                        column.align === "right" && "justify-end w-full",
+                      )}>
                         {column.icon && <column.icon className="h-3.5 w-3.5 shrink-0 text-[#737373]" />}
-                        <span className="truncate">{column.header}</span>
+                        {typeof column.header === "string" ? <span className="truncate">{column.header}</span> : column.header}
                       </span>
                     )
                   )}
@@ -876,6 +938,7 @@ export function RecordTable<T>({
                       "flex items-center overflow-hidden border-r border-[#e5e5e5] pl-2.5 pr-1 text-xs text-[#666666]",
                       index === 0 && "sticky z-10 bg-[#fafafa]",
                       column.align === "right" && "justify-end",
+                    column.align === "center" && "justify-center",
                     )}
                     style={index === 0 ? { left: stickyLeft } : undefined}
                   >
@@ -977,7 +1040,7 @@ export function RecordTable<T>({
                         ) : (
                           <Columns3 className="h-4 w-4 shrink-0 text-[#666666]" />
                         )}
-                        <span className="truncate">{column.header}</span>
+                        <span className="truncate">{typeof column.header === "string" ? column.header : column.id}</span>
                       </div>
                       <div className="flex shrink-0 items-center gap-1.5 pl-2">
                         {!canHide ? (
@@ -1010,6 +1073,28 @@ export function RecordTable<T>({
         </>,
         document.body
       )}
+    </div>
+  );
+}
+
+/** Пустое состояние таблицы: иконка + подпись + опциональная кнопка. */
+export function TableEmptyState({
+  icon: Icon,
+  title,
+  description,
+  action,
+}: {
+  icon: LucideIcon;
+  title: string;
+  description: string;
+  action?: ReactNode;
+}) {
+  return (
+    <div className="rounded-[8px] border border-dashed border-[#e5e5e5] bg-[#fafafa] px-6 py-16 text-center">
+      <Icon className="mx-auto h-8 w-8 text-[#888888]" />
+      <p className="mt-3 text-sm font-semibold text-[#111111]">{title}</p>
+      <p className="mt-1 text-sm text-[#666666]">{description}</p>
+      {action !== undefined && <div className="mt-4 flex justify-center">{action}</div>}
     </div>
   );
 }

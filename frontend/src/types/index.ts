@@ -17,7 +17,13 @@ export type Permission =
   | "ai_bots:read"
   | "ai_bots:configure"
   | "tenant:admin"
-  | "billing:manage";
+  | "billing:manage"
+  | "billing:view"
+  | "stories:read"
+  | "stories:write"
+  | "stories:publish"
+  | "chat:read"
+  | "chat:write";
 
 export type Role = "owner" | "admin" | "partner" | "manager" | "technician" | "viewer";
 
@@ -46,7 +52,13 @@ export const CHANNEL_SLUGS = [
 export type ChannelSlug = (typeof CHANNEL_SLUGS)[number];
 
 /** Модули с собственными разделами интерфейса. Зеркалит `MODULE_SLUGS` бэкенда. */
-export const MODULE_SLUGS = ["service_center", "finance", "ai_bots", ...CHANNEL_SLUGS] as const;
+export const MODULE_SLUGS = [
+  "service_center",
+  "finance",
+  "ai_bots",
+  "products_services",
+  ...CHANNEL_SLUGS,
+] as const;
 
 export type ModuleSlug = (typeof MODULE_SLUGS)[number];
 
@@ -72,6 +84,7 @@ export interface CurrentUser {
   role: Role;
   platform_role: PlatformRole | null;
   permissions: Set<Permission>;
+  is_partner?: boolean;
 }
 
 export interface Tenant {
@@ -80,6 +93,10 @@ export interface Tenant {
   /** Personal subdomain: {slug}.getvoxly.ru. */
   slug: string;
   plan: string;
+  is_partner?: boolean;
+  tenant_type?: "partner" | "client";
+  parent_tenant_id?: string | null;
+  owner_partner_id?: string | null;
   installedModules: InstalledModule[];
 }
 
@@ -87,7 +104,7 @@ export interface Tenant {
 // CRM Domain Types
 // ---------------------------------------------------------------------------
 
-export type ContactChannel = "telegram" | "whatsapp" | "rumax" | "phone" | "email";
+export type ContactChannel = "telegram" | "whatsapp" | "max" | "rumax" | "phone" | "email";
 
 export interface ContactCustomFields {
   [key: string]: string | number;

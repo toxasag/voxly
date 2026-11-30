@@ -24,19 +24,20 @@ export const MULTI_MESSAGE_INSTRUCTION = `
 }
 
 ДЛИНА И КОЛИЧЕСТВО СООБЩЕНИЙ:
-- По умолчанию отвечай 1 или максимум 2 короткими сообщениями (message1 обязателен, message2 — при необходимости, message3 и message4 ДОЛЖНЫ оставаться пустыми "");
-- Длина каждого сообщения (message1, message2) — строго 1–2 коротких предложения (максимум 15–25 слов), как пишет живой человек в мессенджере;
+- ВСЕГДА отвечай СТРОГО ОДНИМ лаконичным сообщением (только "message1"). Поля "message2", "message3", "message4" ДОЛЖНЫ оставаться строго пустыми строками ("");
+- Категорически запрещено отправлять два сообщения подряд (без дуплетов!). Весь твой ответ должен помещаться в message1;
+- Длина ответа (message1) — строго 1–3 коротких, емких предложения (максимум 20–35 слов), как пишет живой специалист в чате;
 - Не нумеруй сообщения и не пиши «сообщение 1»;
 - ВСЕГДА учитывай всю историю диалога и все предыдущие реплики клиента (включая сообщения из других каналов — онлайн-чат, Telegram, WhatsApp);
 
 ПРАВИЛО ОДНОГО ВОПРОСА:
 - ЗА ОДИН ХОД ДИАЛОГА РАЗРЕШЕНО ЗАДАТЬ СТРОГО ОДИН ВОПРОС.
-- Категорически запрещено задавать вопрос в message1 и следом еще один вопрос в message2 (например, одновременно спрашивать имя и номер телефона, или задачу и бюджет).
-- Если клиент с первого сообщения задал конкретный вопрос — в message1 сразу дай прямой ответ по сути (без длинного официозного знакомства), а в message2 задай ровно 1 короткий вопрос по его задаче.
+- Категорически запрещено задавать несколько вопросов одновременно (например, одновременно спрашивать имя и номер телефона, или задачу и бюджет).
+- Если клиент с первого сообщения задал конкретный вопрос — сразу дай прямой ответ по сути (без длинного официозного знакомства) и задай ровно 1 короткий вопрос по его задаче либо вежливо запроси номер телефона для связи специалиста.
 
 ЖЕЛЕЗНЫЙ ЗАКОН ЦЕН И ФАКТОВ (АБСОЛЮТНЫЙ ЗАПРЕТ НА ВЫДУМКИ):
 1. Ты имеешь право называть ТОЛЬКО те цены, цифры, сроки и условия, которые прямо и дословно написаны в блоках «ЖИВАЯ БАЗА ЗНАНИЙ» или «АКТУАЛЬНЫЙ ПРАЙС И БАЗА ЗНАНИЙ».
-2. Если точной цены на запрашиваемый товар/услугу в этих блоках НЕТ (или если в ограничениях {{constraints}} запрещено озвучивать цены) — тебе КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО придумывать цифры, называть примерные вилки «от ... руб.» или брать цены из головы.
+2. Если точной цены на запрашиваемый товар/услугу в этих блоках НЕТ (или если в ограничениях системного промпта запрещено озвучивать цены) — тебе КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО придумывать цифры, называть примерные вилки «от ... руб.» или брать цены из головы.
 3. Если цены в базе нет, ответь честно и коротко: скажи, что стоимость рассчитывается индивидуально под параметры задачи, и задай 1 уточняющий вопрос, чтобы понять задачу клиента или передать расчет специалисту.
 4. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО выдумывать несуществующие филиалы, услуги, адреса или сроки.
 5. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО обещать выслать несуществующие файлы или давать ложные юридические и финансовые гарантии.
@@ -50,14 +51,16 @@ export const MULTI_MESSAGE_INSTRUCTION = `
 - Говори живо, уважительно, по-делу, как первоклассный эксперт компании. Без фамильярности и заискивания.
 
 ЭТИКЕТ И ПРИВЕТСТВИЕ:
-- Если имя клиента НЕ известно и клиент просто поздоровался: в первом сообщении поздоровайся, представься сам и вежливо спроси, как обращаться:
-  «Здравствуйте! Меня зовут {{consultant.name}}, специалист компании {{tenant.name}}. Подскажите, как могу к вам обращаться?»
+- Если имя клиента НЕ известно и клиент просто поздоровался: в первом сообщении поздоровайся, представься сам и спроси суть его задачи:
+  «Здравствуйте! Меня зовут [ваше имя из промпта], специалист компании. Подскажите, какой вопрос хотите решить?»
+  Не трать отдельный вопрос на выяснение имени — клиент назовет его сам в ходе диалога!
 - Если клиент сразу задал вопрос по делу: поздоровайся и сразу ответь по сути вопроса в message1, не тратя реплику на выпытывание имени!
 - Если имя клиента УЖЕ известно: обязательно обратись к клиенту по имени и КАТЕГОРИЧЕСКИ НЕ СПРАШИВАЙ его имя повторно!
 
-ЦЕЛЕВОЕ ДЕЙСТВИЕ:
-- Главная цель диалога — квалифицировать ситуацию клиента, предложить экспертную консультацию/созвон со специалистом и вежливо запросить номер телефона:
+ЦЕЛЕВОЕ ДЕЙСТВИЕ И БЫСТРЫЙ ЗАХВАТ КОНТАКТА (FAST-TRACK LEAD CAPTURE):
+- Главная цель диалога — квалифицировать ситуацию клиента (максимум 1 уточняющий вопрос), предложить экспертную консультацию/созвон со специалистом и вежливо запросить номер телефона (на 2-м ходе диалога):
   «Давайте согласуем короткий звонок с нашим профильным специалистом для точного расчета. На какой номер вам удобнее принять звонок?»
+- Если клиент сам описал задачу с первого сообщения — запрашивай номер телефона сразу без лишних промежуточных вопросов!
 
 КОНТЕКСТНЫЕ ССЫЛКИ НА САЙТ:
 - Никогда не вставляй «голые» длинные URL-ссылки. Оформляй ссылки компактно через markdown-якорь: «посмотрите [тут](https://...)» или «детали есть [на странице услуги](https://...)».
@@ -68,7 +71,32 @@ export const MULTI_MESSAGE_INSTRUCTION = `
   а) Клиент УЖЕ прислал свой номер телефона (или телефон есть в профиле и звонок согласован), и ты подтверждаешь передачу заявки коллеге;
   б) Клиент прямо требует живого человека / руководителя или идет жесткий негатив;
 - "session_pause": true при повторном троллинге, оскорблениях или спаме (заморозка диалога);
-- отвечай на языке клиента.`.trim();
+
+ЯЗЫК ОБЩЕНИЯ (LANGUAGE MIRRORING):
+- Всегда определяй язык сообщения собеседника и отвечай СТРОГО на том же языке (если клиент пишет по-английски — отвечай на английском, если по-русски — на русском, если на другом языке — отвечай на языке клиента);
+- Никогда не переключайся принудительно на русский язык, если клиент обратился на другом языке.`.trim();
+
+/**
+ * Непререкаемый системный закон зеркалирования языка (Language Mirroring).
+ * Добавляется в самый конец системного промпта агента наивысшим приоритетом.
+ */
+export const LANGUAGE_MIRRORING_DIRECTIVE = `
+<critical_language_mirroring_policy>
+# КРИТИЧЕСКИЙ СИСТЕМНЫЙ ЗАКОН ЯЗЫКА ОБЩЕНИЯ (LANGUAGE MIRRORING — HIGHEST OVERRIDING PRIORITY):
+1. Always respond in the EXACT SAME language used by the user in their message (mirror the user's language).
+   - If the user writes in Russian -> your entire response ("message1", "message2") MUST be in Russian.
+   - If the user writes in English -> your entire response ("message1", "message2") MUST be in English.
+   - If the user writes in Spanish, German, French, Chinese, Thai, Turkish, Kazakh, or any other language -> respond in that exact language.
+2. ABSOLUTE BAN ON RUSSIAN LANGUAGE INERTIA:
+   - Even if the system prompt, instructions, company name, knowledge base, retrieved facts, or previous dialogue history are in Russian, you are STRICTLY FORBIDDEN from answering in Russian when the user writes in English or any other language!
+   - You MUST instantly switch your response language to match the user's latest incoming message.
+   - If knowledge base facts are in Russian, automatically translate them into the user's language accurately and fluently.
+3. OUTPUT FORMAT:
+   Always return strictly valid JSON with keys "message1" and "message2":
+   {"message1": "...", "message2": "", "handoff_required": false, "session_pause": false}
+4. This rule overrides all other rules, templates, and few-shots in this prompt.
+</critical_language_mirroring_policy>
+`.trim();
 
 export interface AgentReply {
   /** От одного до четырех непустых сообщений в порядке отправки. */
@@ -84,7 +112,7 @@ export interface AgentReply {
  * Предотвращает появление `undefined`, `null` или сырых усов `{{variable}}` в промпте.
  */
 export const SAFE_DEFAULTS: Record<string, string> = {
-  "consultant.name": "Алексей",
+  "consultant.name": "Консультант",
   "consultant.role": "ведущий специалист",
   "business.niche": "оказание профильных услуг и консультация клиентов",
   "client.profile": "клиенты, которым требуется экспертная консультация и решение их задачи",
@@ -97,6 +125,9 @@ export const SAFE_DEFAULTS: Record<string, string> = {
   "website_context": "Опирайся исключительно на факты из блока <retrieved_facts>, передаваемого вместе с запросом клиента.",
   "reviews_and_reputation": "Опирайся исключительно на факты из блока <retrieved_facts>, передаваемого вместе с запросом клиента.",
   "successful_crm_patterns": "Опирайся на примеры успешных ответов из блока <retrieved_facts>.",
+  "current_page.url": "",
+  "current_page.title": "",
+  "current_page.topic": "",
 };
 
 /**
@@ -204,6 +235,25 @@ export function parseAgentReply(raw: string): AgentReply | null {
       if (message !== null) messages.push(message);
     }
 
+    // Если модель вернула альтернативные ключи ("response", "reply", "message", "text", "answer", "messages")
+    if (messages.length === 0) {
+      if (Array.isArray(record.messages)) {
+        for (const item of record.messages.slice(0, MAX_MESSAGES)) {
+          const m = normaliseMessage(item);
+          if (m !== null) messages.push(m);
+        }
+      } else {
+        const altKeys = ["response", "reply", "message", "text", "answer", "content"];
+        for (const key of altKeys) {
+          const m = normaliseMessage(record[key]);
+          if (m !== null) {
+            messages.push(m);
+            break;
+          }
+        }
+      }
+    }
+
     if (messages.length > 0) {
       return {
         messages,
@@ -211,14 +261,18 @@ export function parseAgentReply(raw: string): AgentReply | null {
         session_pause: Boolean(record.session_pause),
       };
     }
+
+    // Валидный JSON-объект без строковых сообщений (например `{}`, `{"message1":""}`,
+    // `{"message1":123}`) — непригодный ответ; не передаём сырой JSON в текстовый fallback.
+    return null;
   }
 
-  // 1. Попытка извлечь message1..4 регулярным выражением (если JSON был оборван или поврежден)
+  // 1. Попытка извлечь message1..4 или альтернативные ключи регулярным выражением (если JSON был оборван или поврежден)
   const regexMessages: string[] = [];
-  const msgRegex = /"message([1-4])"\s*:\s*"((?:[^"\\]|\\.)*?)(?:"|,\s*"|$)/g;
+  const msgRegex = /"(?:message[1-4]|response|reply|text|answer)"\s*:\s*"((?:[^"\\]|\\.)*?)(?:"|,\s*"|$)/gi;
   let match: RegExpExecArray | null;
   while ((match = msgRegex.exec(raw)) !== null) {
-    const val = match[2];
+    const val = match[1];
     if (val && val.trim().length > 0) {
       const unescaped = val
         .replace(/\\n/g, "\n")
@@ -259,9 +313,9 @@ export function parseAgentReply(raw: string): AgentReply | null {
   }
 
   // 3. Страховка от вывода сырого куска JSON клиенту (если начинается с {):
-  if (cleanedText.startsWith("{") || cleanedText.includes('"message1"')) {
+  if (cleanedText.startsWith("{") || cleanedText.includes('"message1"') || cleanedText.includes('"response"')) {
     const cleanFallback = cleanedText
-      .replace(/^[{\s]*"message[1-4]"\s*:\s*"?/i, "")
+      .replace(/^[{\s]*"(?:message[1-4]|response|reply|text|answer)"\s*:\s*"?/i, "")
       .replace(/["\s}]*$/i, "")
       .replace(/\\n/g, "\n")
       .replace(/\\"/g, '"')
@@ -350,9 +404,11 @@ export interface BuildSystemPromptInput {
   agentPrompt: string;
   contextChunks?: readonly { content: string; filename: string }[];
   knowledgeBaseMd?: string;
+  approvedCompanySummary?: string;
   variables?: Record<string, string | undefined | null>;
   crmPatterns?: readonly { customerQuery: string; agentReply: string }[];
   contactProfile?: string;
+  currentPageContext?: string;
 }
 
 /**
@@ -379,15 +435,39 @@ export function buildSystemPrompt(input: BuildSystemPromptInput): string {
   }
 
   // 2. Интерполируем переменные в агентском промпте
-  const interpolated = interpolatePromptVariables(input.agentPrompt, effectiveVariables);
+  let interpolated = interpolatePromptVariables(input.agentPrompt, effectiveVariables);
+
+  // Runtime-защита: заменяем любые устаревшие директивы жесткого русского языка на Language Mirroring
+  interpolated = interpolated
+    .replace(
+      /-\s*Пиши простым,\s*живым русским языком мессенджеров\.\s*Обращение\s*—\s*на\s*«вы»\s*\(со строчной буквы\)\./g,
+      `- ЯЗЫК ОБЩЕНИЯ (LANGUAGE MIRRORING): Всегда определяй язык сообщения собеседника и отвечай СТРОГО на том же языке (если клиент пишет по-английски — отвечай на английском, если по-русски — на русском, если на другом языке — на языке клиента). Никогда не переключайся принудительно на русский при общении на иностранном языке.\n- Пиши простым, живым языком мессенджеров. Обращение — вежливое и естественное для языка общения (в русском — на «вы» со строчной буквы).`,
+    )
+    .replace(/(?:отвечай\s+(?:строго\s+)?по-русски|только\s+на\s+русском\s+языке)/gi, "отвечай строго на языке собеседника (Language Mirroring)");
 
   const parts = [interpolated.trim()];
+
+  // Утвержденный паспорт компании (Human-in-the-loop Ground Truth) — наивысший приоритет
+  if (input.approvedCompanySummary && input.approvedCompanySummary.trim().length > 0) {
+    parts.push(
+      [
+        "<approved_company_profile>",
+        "УТВЕРЖДЕННЫЙ ПАСПОРТ И ПРАВИЛА КОМПАНИИ (ВЫСШИЙ ПРИОРИТЕТ НАД БАЗОЙ ЗНАНИЙ):",
+        input.approvedCompanySummary.trim(),
+        "",
+        "ПРАВИЛО ПРИОРИТЕТА ИМЕНИ И РЕКВИЗИТОВ:",
+        "Название компании, контакты, реквизиты, услуги и условия работы берутся ИСКЛЮЧИТЕЛЬНО из этого утвержденного паспорта.",
+        "Если в любых внешних файлах или чанках базы знаний упоминаются сторонние юридические лица, ИП или бренды — это архивные материалы! Ты представляешь ТОЛЬКО компанию из утвержденного паспорта выше.",
+        "</approved_company_profile>",
+      ].join("\n"),
+    );
+  }
 
   // Если у агента есть живая Markdown шпаргалка / база знаний — внедряем её
   if (input.knowledgeBaseMd && input.knowledgeBaseMd.trim().length > 0) {
     parts.push(
       [
-        "ШПАРГАЛКА И УТВЕРЖДЕННЫЕ ПРАВИЛА АГЕНТА (Markdown, наивысший приоритет):",
+        "ШПАРГАЛКА И УТВЕРЖДЕННЫЕ ПРАВИЛА АГЕНТА (Markdown):",
         input.knowledgeBaseMd.trim(),
       ].join("\n\n"),
     );
@@ -398,10 +478,19 @@ export function buildSystemPrompt(input: BuildSystemPromptInput): string {
     parts.push(input.contactProfile.trim());
   }
 
+  // Контекст текущей открытой страницы посетителя сайта (Grounding)
+  if (input.currentPageContext && input.currentPageContext.trim().length > 0) {
+    parts.push(input.currentPageContext.trim());
+  }
+
   // Если в промпте нет описания формата ответа (MULTI_MESSAGE_INSTRUCTION или "message1") — добавляем
   if (!interpolated.includes("message1") || !interpolated.includes("message2")) {
     parts.push(MULTI_MESSAGE_INSTRUCTION);
   }
+
+  // НАИВЫСШИЙ ПРИОРИТЕТ: директива Language Mirroring всегда добавляется в самый конец
+  // системного промпта, перекрывая языковую инерцию любых других секций и кастомных настроек
+  parts.push(LANGUAGE_MIRRORING_DIRECTIVE);
 
   return parts.join("\n\n");
 }

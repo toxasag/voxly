@@ -39,6 +39,8 @@ export interface OutboundMessage {
   phone?: string;
   attachment?: string;
   attachmentType?: string;
+  dealId?: string;
+  metadata?: Record<string, unknown>;
 }
 
 export type OutboundSender = (message: OutboundMessage) => Promise<OutboundSendResult>;
@@ -71,15 +73,18 @@ export interface TelegramPhoneResolveResult {
 export type TelegramPhoneResolver = (
   tenantId: string,
   phoneDigits: string,
+  options?: { deleteContactAfter?: boolean; firstName?: string; lastName?: string },
 ) => Promise<TelegramPhoneResolveResult>;
 
 export interface TelegramHistorySyncParams {
   tenantId: string;
-  dealId: string;
+  dealId?: string;
+  resolveDealId?: () => Promise<string | null>;
   channelAccountId: string;
   peerId: string;
   username?: string;
   phone?: string;
+  senderName?: string;
   limit?: number;
 }
 
@@ -117,9 +122,10 @@ export function registerTelegramPhoneResolver(resolver: TelegramPhoneResolver): 
 export async function resolveTelegramPhone(
   tenantId: string,
   phoneDigits: string,
+  options?: { deleteContactAfter?: boolean; firstName?: string; lastName?: string },
 ): Promise<TelegramPhoneResolveResult | null> {
   if (!telegramPhoneResolver) return null;
-  return telegramPhoneResolver(tenantId, phoneDigits);
+  return telegramPhoneResolver(tenantId, phoneDigits, options);
 }
 
 /** Транспорт объявляет себя отправителем канала при старте процесса. */

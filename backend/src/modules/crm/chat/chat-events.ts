@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
 
 export interface ChatStreamEvent {
-  type: "message_created" | "delivery_updated" | "typing" | "ai_handoff";
+  type: "message_created" | "delivery_updated" | "typing" | "ai_handoff" | "presence_updated";
   tenantId: string;
   dealId: string;
   data: Record<string, unknown>;
@@ -9,6 +9,11 @@ export interface ChatStreamEvent {
 }
 
 class ChatEventBus extends EventEmitter {
+  constructor() {
+    super();
+    this.setMaxListeners(0);
+  }
+
   emitChatEvent(event: ChatStreamEvent): void {
     this.emit(`tenant:${event.tenantId}`, event);
     if (event.dealId) {

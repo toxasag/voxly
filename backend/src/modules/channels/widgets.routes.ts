@@ -4,7 +4,12 @@ import { authenticatePlugin } from "../../plugins/authenticate.js";
 import { ChannelsService } from "./channels.service.js";
 import { WebchatService } from "./webchat.service.js";
 import { WidgetAnalyticsService, type WidgetEventType } from "./widget-analytics.service.js";
-import { channelStatusSchema, updateChannelAccountSchema } from "./channels.types.js";
+import { GeoEnrichmentService } from "../../services/geo-enrichment.service.js";
+import {
+  channelStatusSchema,
+  cloneChannelAccountSchema,
+  updateChannelAccountSchema,
+} from "./channels.types.js";
 
 const widgetParams = z.object({
   id: z.string().uuid("ID виджета должен быть валидным UUID"),
@@ -101,6 +106,23 @@ export const widgetsRoutes: FastifyPluginAsync = async (app: FastifyInstance) =>
           ? (body.metadata as Record<string, unknown>)
           : {};
 
+      const cfConnectingIp = request.headers["cf-connecting-ip"];
+      const forwarded = request.headers["x-forwarded-for"];
+      const xRealIp = request.headers["x-real-ip"];
+      const clientIp =
+        (typeof cfConnectingIp === "string" ? cfConnectingIp.trim() : null) ||
+        (typeof forwarded === "string" ? forwarded.split(",")[0]?.trim() : Array.isArray(forwarded) ? forwarded[0] : null) ||
+        (typeof xRealIp === "string" ? xRealIp.trim() : null) ||
+        request.ip;
+
+      if (!metadata.geo && clientIp) {
+        const geoService = new GeoEnrichmentService(app.log);
+        const geoData = await geoService.lookupIp(clientIp);
+        if (geoData) {
+          metadata.geo = geoData;
+        }
+      }
+
       const analyticsService = new WidgetAnalyticsService(app.log);
       const result = await analyticsService.trackPublicEvent({
         widgetId: rawKey,
@@ -121,6 +143,18 @@ export const widgetsRoutes: FastifyPluginAsync = async (app: FastifyInstance) =>
   // Авторизованные маршруты управления виджетом в CRM
   const authGuards = [app.requirePermission("tenant:admin")];
 
+  app.get("/list-simple", { onRequest: authGuards }, async (request, reply) => {
+    const list = await channelsService.list(request.tenant_id, "webchat");
+    const widgets = list.map((w) => ({
+      id: w.id,
+      name: w.label || "Онлайн-чат",
+      domain: w.externalId || "",
+      site_domain: w.externalId || "",
+      status: w.status,
+    }));
+    return reply.send({ data: widgets });
+  });
+
   app.get("/:id", { onRequest: authGuards }, async (request, reply) => {
     const { id } = widgetParams.parse(request.params);
     const account = await channelsService.get(request.tenant_id, "webchat", id);
@@ -132,6 +166,13 @@ export const widgetsRoutes: FastifyPluginAsync = async (app: FastifyInstance) =>
     const body = updateChannelAccountSchema.parse(request.body);
     const account = await channelsService.update(request.tenant_id, "webchat", id, body);
     return reply.send({ data: account });
+  });
+
+  app.post("/:id/clone", { onRequest: authGuards }, async (request, reply) => {
+    const { id } = widgetParams.parse(request.params);
+    const body = cloneChannelAccountSchema.parse(request.body);
+    const account = await channelsService.clone(request.tenant_id, "webchat", id, body);
+    return reply.status(201).send({ data: account });
   });
 
   app.patch("/:id/toggle", { onRequest: authGuards }, async (request, reply) => {

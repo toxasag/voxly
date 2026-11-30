@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   AlertCircle,
+  Globe,
   ArrowLeft,
   ArrowUpDown,
   Bot,
@@ -30,6 +31,7 @@ import {
 import { cn } from "@/lib/utils";
 import { Switch } from "@/components/ui/switch";
 import { toast } from "sonner";
+import { AvatarUpload } from "@/components/shared/AvatarUpload";
 import type { ChannelAccountDTO } from "@/lib/api/use-channels";
 import { useChannelAccounts, useUpdateChannelAccount } from "@/lib/api/use-channels";
 import {
@@ -38,6 +40,11 @@ import {
   type MascotId,
 } from "./InteractiveMascot";
 import { CreatePhotoMascotModal } from "./CreatePhotoMascotModal";
+import {
+  WidgetSettings,
+  getTypingEffectFromStorage,
+  setTypingEffectInStorage,
+} from "@/components/widgets/WidgetSettings";
 
 export type WebchatAttentionEffect = "none" | "shimmer" | "pulse" | "glow" | "bounce";
 
@@ -130,44 +137,6 @@ const AVATAR_PRESETS = [
   },
 ];
 
-async function resizeImageFile(file: File, maxSize: number = 256): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      const img = new Image();
-      img.onload = () => {
-        let width = img.width;
-        let height = img.height;
-        if (width > height) {
-          if (width > maxSize) {
-            height = Math.round((height * maxSize) / width);
-            width = maxSize;
-          }
-        } else {
-          if (height > maxSize) {
-            width = Math.round((width * maxSize) / height);
-            height = maxSize;
-          }
-        }
-        const canvas = document.createElement("canvas");
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext("2d");
-        if (!ctx) {
-          resolve(e.target?.result as string);
-          return;
-        }
-        ctx.drawImage(img, 0, 0, width, height);
-        resolve(canvas.toDataURL("image/jpeg", 0.88));
-      };
-      img.onerror = () => reject(new Error("Не удалось прочитать изображение"));
-      img.src = e.target?.result as string;
-    };
-    reader.onerror = () => reject(new Error("Не удалось загрузить файл"));
-    reader.readAsDataURL(file);
-  });
-}
-
 function TelegramIcon({ className = "h-4 w-4" }: { className?: string }) {
   return (
     <svg className={className} viewBox="0 0 24 24" fill="currentColor">
@@ -221,11 +190,16 @@ export function WebchatAppearanceSettings({ account, onBack }: WebchatAppearance
   const [accentColor, setAccentColor] = useState<string>(
     typeof initialCreds.accentColor === "string" ? initialCreds.accentColor : "#F59E0B",
   );
-  const [theme, setTheme] = useState<"dark" | "light" | "auto">(
-    initialCreds.theme === "light" ? "light" : initialCreds.theme === "dark" ? "dark" : "auto",
+  const [theme] = useState<"light">("light");
+  const [locale, setLocale] = useState<"ru" | "en">(
+    initialCreds.locale === "en" || initialCreds.language === "en" ? "en" : "ru",
   );
   const [title, setTitle] = useState<string>(
-    typeof initialCreds.title === "string" ? initialCreds.title : "Онлайн-консультант",
+    typeof initialCreds.title === "string"
+      ? initialCreds.title
+      : initialCreds.locale === "en" || initialCreds.language === "en"
+        ? "Chat with us"
+        : "Онлайн-консультант",
   );
   const [greeting, setGreeting] = useState<string>(
     typeof initialCreds.greeting === "string"
@@ -247,6 +221,9 @@ export function WebchatAppearanceSettings({ account, onBack }: WebchatAppearance
     typeof initialCreds.statusText === "string" && initialCreds.statusText.trim().length > 0
       ? initialCreds.statusText.trim()
       : "Онлайн",
+  );
+  const [typingEffectEnabled, setTypingEffectEnabled] = useState<boolean>(() =>
+    getTypingEffectFromStorage(),
   );
 
   const initialCustomDirs =
@@ -287,9 +264,6 @@ export function WebchatAppearanceSettings({ account, onBack }: WebchatAppearance
   const [consultantAvatar, setConsultantAvatar] = useState<string>(
     typeof initialCreds.consultantAvatar === "string" ? initialCreds.consultantAvatar : "",
   );
-  const [showAvatarUrlInput, setShowAvatarUrlInput] = useState<boolean>(false);
-  const [isUploadingAvatar, setIsUploadingAvatar] = useState<boolean>(false);
-  const avatarFileInputRef = useRef<HTMLInputElement>(null);
 
   // Баннер перехода в мессенджеры (Telegram, WhatsApp, MAX)
   const [showMessengerBanner, setShowMessengerBanner] = useState<boolean>(
@@ -471,30 +445,14 @@ export function WebchatAppearanceSettings({ account, onBack }: WebchatAppearance
     }
   }, [savedSuccess]);
 
-  const handleAvatarFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    try {
-      setIsUploadingAvatar(true);
-      const dataUrl = await resizeImageFile(file, 256);
-      setConsultantAvatar(dataUrl);
-    } catch {
-      // Игнорируем ошибку чтения файла
-    } finally {
-      setIsUploadingAvatar(false);
-      if (avatarFileInputRef.current) {
-        avatarFileInputRef.current.value = "";
-      }
-    }
-  };
-
   const handleSave = () => {
     setSaveError(null);
     updateAccount.mutate(
       {
         id: account.id,
         credentials: {
+          locale,
+          language: locale,
           accentColor,
           theme,
           title,
@@ -526,6 +484,9 @@ export function WebchatAppearanceSettings({ account, onBack }: WebchatAppearance
           // Консультант и маскот
           consultantName: consultantName.trim(),
           consultantAvatar: consultantAvatar.trim(),
+          avatarUrl: consultantAvatar.trim(),
+          botAvatar: consultantAvatar.trim(),
+          logoUrl: consultantAvatar.trim(),
           avatarType,
           mascotId,
           customMascotDirections: customDirections,
@@ -558,7 +519,7 @@ export function WebchatAppearanceSettings({ account, onBack }: WebchatAppearance
     );
   };
 
-  const isDark = theme === "dark" || theme === "auto";
+  const isDark = false;
 
   return (
     <div className="space-y-6">
@@ -705,49 +666,19 @@ export function WebchatAppearanceSettings({ account, onBack }: WebchatAppearance
 
           {/* 2. Тема оформления */}
           <div className="rounded-xl border border-[#e5e5e5] bg-white p-5 shadow-2xs">
-            <h2 className="text-sm font-semibold uppercase tracking-wider text-[#111111]">
-              Тема оформления
-            </h2>
-            <div className="mt-3 grid grid-cols-3 gap-2">
-              <button
-                type="button"
-                onClick={() => setTheme("dark")}
-                className={cn(
-                  "flex items-center justify-center gap-2 rounded-lg border py-2.5 text-xs font-medium transition-colors",
-                  theme === "dark"
-                    ? "border-[#4a38f5] bg-[#4a38f5]/10 text-[#4a38f5]"
-                    : "border-[#e5e5e5] bg-white text-[#666666] hover:border-[#cccccc] hover:text-[#111111]",
-                )}
-              >
-                <Moon className="h-3.5 w-3.5" />
-                Тёмная
-              </button>
-              <button
-                type="button"
-                onClick={() => setTheme("light")}
-                className={cn(
-                  "flex items-center justify-center gap-2 rounded-lg border py-2.5 text-xs font-medium transition-colors",
-                  theme === "light"
-                    ? "border-[#4a38f5] bg-[#4a38f5]/10 text-[#4a38f5]"
-                    : "border-[#e5e5e5] bg-white text-[#666666] hover:border-[#cccccc] hover:text-[#111111]",
-                )}
-              >
-                <Sun className="h-3.5 w-3.5" />
-                Светлая
-              </button>
-              <button
-                type="button"
-                onClick={() => setTheme("auto")}
-                className={cn(
-                  "flex items-center justify-center gap-2 rounded-lg border py-2.5 text-xs font-medium transition-colors",
-                  theme === "auto"
-                    ? "border-[#4a38f5] bg-[#4a38f5]/10 text-[#4a38f5]"
-                    : "border-[#e5e5e5] bg-white text-[#666666] hover:border-[#cccccc] hover:text-[#111111]",
-                )}
-              >
-                <Laptop className="h-3.5 w-3.5" />
-                Авто (ОС)
-              </button>
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold uppercase tracking-wider text-[#111111]">
+                  Тема оформления
+                </h2>
+                <p className="mt-0.5 text-xs text-[#666666]">
+                  Виджет работает в светлой теме (стандарт Twenty CRM Light Canvas).
+                </p>
+              </div>
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-800 self-start sm:self-auto">
+                <Sun className="h-3.5 w-3.5 text-emerald-600" />
+                Светлая тема (активна)
+              </span>
             </div>
           </div>
 
@@ -1183,93 +1114,19 @@ export function WebchatAppearanceSettings({ account, onBack }: WebchatAppearance
             {avatarType === "photo" && (
               <div className="mt-3 space-y-4 rounded-lg border border-[#e5e5e5] bg-[#fafafa] p-4">
                 <div>
-                  <label className="text-xs font-medium text-[#666666]">Фото сотрудника (аватар)</label>
-                  <div className="mt-2 flex items-center gap-4">
-                    {/* Круглая миниатюра аватара */}
-                    <div className="relative flex h-14 w-14 shrink-0 items-center justify-center overflow-hidden rounded-full border-2 border-[#e5e5e5] bg-white shadow-xs">
-                      {consultantAvatar ? (
-                        <img
-                          src={consultantAvatar}
-                          alt={consultantName || "Консультант"}
-                          className="h-full w-full object-cover"
-                        />
-                      ) : (
-                        <User className="h-6 w-6 text-[#888888]" />
-                      )}
-                      {consultantAvatar && (
-                        <button
-                          type="button"
-                          onClick={() => setConsultantAvatar("")}
-                          className="absolute inset-0 flex items-center justify-center bg-black/50 text-white opacity-0 transition-opacity hover:opacity-100 cursor-pointer"
-                          title="Удалить фото"
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </button>
-                      )}
-                    </div>
-
-                    <div className="space-y-1.5 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <input
-                          type="file"
-                          ref={avatarFileInputRef}
-                          accept="image/*"
-                          onChange={handleAvatarFileSelect}
-                          className="hidden"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => avatarFileInputRef.current?.click()}
-                          disabled={isUploadingAvatar}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-[#e5e5e5] bg-white px-3 py-1.5 text-xs font-medium text-[#111111] hover:border-[#cccccc] hover:bg-[#fafafa] transition-colors cursor-pointer"
-                        >
-                          {isUploadingAvatar ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin text-[#4a38f5]" />
-                          ) : (
-                            <Upload className="h-3.5 w-3.5 text-[#666666]" />
-                          )}
-                          <span>Загрузить своё фото</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => setShowAvatarUrlInput((v) => !v)}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-[#e5e5e5] bg-white px-3 py-1.5 text-xs font-medium text-[#666666] hover:text-[#111111] hover:bg-[#fafafa] transition-colors cursor-pointer"
-                        >
-                          <Link2 className="h-3.5 w-3.5 text-[#666666]" />
-                          <span>{showAvatarUrlInput ? "Скрыть URL" : "Указать ссылку"}</span>
-                        </button>
-
-                        {consultantAvatar && (
-                          <button
-                            type="button"
-                            onClick={() => setConsultantAvatar("")}
-                            className="inline-flex items-center gap-1 text-xs text-rose-600 hover:text-rose-700 transition-colors p-1 cursor-pointer"
-                            title="Сбросить фото"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                            <span>Удалить</span>
-                          </button>
-                        )}
-                      </div>
-
-                      {showAvatarUrlInput && (
-                        <div className="pt-1">
-                          <input
-                            type="text"
-                            value={consultantAvatar}
-                            onChange={(e) => setConsultantAvatar(e.target.value)}
-                            placeholder="https://example.com/avatar.jpg"
-                            className="w-full rounded-lg border border-[#e5e5e5] bg-white px-3 py-1.5 text-xs text-[#111111] placeholder:text-[#888888] focus:border-[#4a38f5] focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/20 font-mono"
-                          />
-                        </div>
-                      )}
-
-                      <p className="text-[11px] text-[#888888]">
-                        PNG, JPG или WebP. Рекомендуется квадратное фото с чётким лицом.
-                      </p>
-                    </div>
-                  </div>
+                  <AvatarUpload
+                    value={consultantAvatar}
+                    onChange={(val) => setConsultantAvatar(val)}
+                    onRemove={() => setConsultantAvatar("")}
+                    name={consultantName}
+                    label="Фото сотрудника (аватар)"
+                    hint="PNG, JPG или WebP. Рекомендуется квадратное фото с чётким лицом."
+                    shape="circle"
+                    size="md"
+                    allowUrl
+                    uploadToBackend
+                    deleteSubject="сотрудника"
+                  />
 
                   {/* Готовые пресеты аватаров */}
                   <div className="mt-3 pt-3 border-t border-[#e5e5e5]">
@@ -1333,6 +1190,126 @@ export function WebchatAppearanceSettings({ account, onBack }: WebchatAppearance
               <p className="mt-1 text-[11px] text-[#888888]">
                 Отображается в шапке окна чата и перед сообщениями посетителям сайта.
               </p>
+            </div>
+          </div>
+
+          {/* Язык и локализация виджета (i18n) */}
+          <div className="space-y-4 rounded-xl border border-[#e5e5e5] bg-white p-5 shadow-2xs">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Globe className="h-4 w-4 text-[#4a38f5]" />
+                <h2 className="text-sm font-semibold uppercase tracking-wider text-[#111111]">
+                  Язык интерфейса виджета
+                </h2>
+              </div>
+              <span className="rounded-[4px] border border-[#e5e5e5] bg-[#fafafa] px-2 py-0.5 text-[11px] font-mono font-medium text-[#666666]">
+                {locale === "en" ? "English (EN)" : "Русский (RU)"}
+              </span>
+            </div>
+            <p className="text-xs text-[#666666]">
+              Определяет язык всех служебных кнопок, подсказок, системных уведомлений и окон на клиентском сайте.
+            </p>
+
+            <div className="grid grid-cols-2 gap-3">
+              {/* Русский */}
+              <button
+                type="button"
+                onClick={() => {
+                  setLocale("ru");
+                  if (title === "Chat with us") setTitle("Онлайн-консультант");
+                  if (greeting === "Hello! How can we help you today? Feel free to ask any question.") {
+                    setGreeting("Здравствуйте! Чем я могу вам помочь?");
+                  }
+                  if (placeholder === "Type your message...") setPlaceholder("Напишите сообщение...");
+                  if (statusText === "Online") setStatusText("Онлайн");
+                  if (badgeTextsInput.trim() === "Ask a question") setBadgeTextsInput("Задайте вопрос");
+                }}
+                className={cn(
+                  "flex items-center gap-3 rounded-xl border p-3 text-left transition-all cursor-pointer",
+                  locale === "ru"
+                    ? "border-[#4a38f5] bg-white text-[#111111] ring-2 ring-[#4a38f5] shadow-xs"
+                    : "border-[#e5e5e5] bg-white text-[#666666] hover:border-[#cccccc] hover:text-[#111111]",
+                )}
+              >
+                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#f5f5f5] text-base">
+                  🇷🇺
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-xs font-bold text-[#111111]">Русский</span>
+                    {locale === "ru" && <Check className="h-3.5 w-3.5 text-[#4a38f5] stroke-[3]" />}
+                  </div>
+                  <span className="text-[11px] text-[#888888] leading-tight block mt-0.5">
+                    Стандартные фразы RU
+                  </span>
+                </div>
+              </button>
+
+              {/* English */}
+              <button
+                type="button"
+                onClick={() => {
+                  setLocale("en");
+                  if (title === "Онлайн-консультант" || !title) setTitle("Chat with us");
+                  if (greeting === "Здравствуйте! Чем я могу вам помочь?" || greeting === "Здравствуйте! Чем я могу вам помочь? Напишите ваш вопрос, и я сразу отвечу." || !greeting) {
+                    setGreeting("Hello! How can we help you today? Feel free to ask any question.");
+                  }
+                  if (placeholder === "Напишите сообщение..." || placeholder === "Введите ваш вопрос..." || !placeholder) {
+                    setPlaceholder("Type your message...");
+                  }
+                  if (statusText === "Онлайн" || !statusText) setStatusText("Online");
+                  if (badgeTextsInput.trim() === "Задайте вопрос" || !badgeTextsInput.trim()) setBadgeTextsInput("Ask a question");
+                }}
+                className={cn(
+                  "flex items-center gap-3 rounded-xl border p-3 text-left transition-all cursor-pointer",
+                  locale === "en"
+                    ? "border-[#4a38f5] bg-white text-[#111111] ring-2 ring-[#4a38f5] shadow-xs"
+                    : "border-[#e5e5e5] bg-white text-[#666666] hover:border-[#cccccc] hover:text-[#111111]",
+                )}
+              >
+                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#f5f5f5] text-base">
+                  🇬🇧
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-xs font-bold text-[#111111]">English</span>
+                    {locale === "en" && <Check className="h-3.5 w-3.5 text-[#4a38f5] stroke-[3]" />}
+                  </div>
+                  <span className="text-[11px] text-[#888888] leading-tight block mt-0.5">
+                    English widget UI (EN)
+                  </span>
+                </div>
+              </button>
+            </div>
+
+            <div className="rounded-lg border border-[#fef08a] bg-[#fefce8] p-3 text-xs text-[#854d0e] flex items-center justify-between gap-2">
+              <span>
+                {locale === "en"
+                  ? "Widgets with locale: 'en' display English chrome, consent notices, and pre-chat modals on client websites."
+                  : "Виджеты с локалью 'ru' отображают русский интерфейс, согласие на обработку данных и модалы."}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  if (locale === "en") {
+                    setTitle("Chat with us");
+                    setGreeting("Hello! How can we help you today? Feel free to ask any question.");
+                    setPlaceholder("Type your message...");
+                    setStatusText("Online");
+                    setBadgeTextsInput("Ask a question");
+                  } else {
+                    setTitle("Онлайн-консультант");
+                    setGreeting("Здравствуйте! Чем я могу вам помочь?");
+                    setPlaceholder("Напишите сообщение...");
+                    setStatusText("Онлайн");
+                    setBadgeTextsInput("Задайте вопрос");
+                  }
+                  toast.success(locale === "en" ? "English text templates applied" : "Русские шаблоны текста применены");
+                }}
+                className="shrink-0 font-medium text-[#4a38f5] underline hover:text-[#3d2ee0]"
+              >
+                {locale === "en" ? "Reset to English defaults" : "Сбросить к русским фразам"}
+              </button>
             </div>
           </div>
 
@@ -1814,6 +1791,19 @@ export function WebchatAppearanceSettings({ account, onBack }: WebchatAppearance
                 <p className="mt-0.5 text-[11px] text-[#888888]">Для сайтов с правой кнопкой звонка</p>
               </button>
             </div>
+          </div>
+
+          {/* 5.5 Типинг-эффект (посимвольное появление текста) */}
+          <div className="rounded-xl border border-[#e5e5e5] bg-white p-5 shadow-2xs">
+            <WidgetSettings
+              typingEffectEnabled={typingEffectEnabled}
+              onTypingEffectChange={(val) => {
+                setTypingEffectEnabled(val);
+                setTypingEffectInStorage(val);
+              }}
+              language={locale === "en" ? "en" : "ru"}
+              className="border-none p-0 shadow-none"
+            />
           </div>
 
           {/* 6. Переход в мессенджеры (Telegram, WhatsApp, MAX) */}
@@ -2451,7 +2441,7 @@ export function WebchatAppearanceSettings({ account, onBack }: WebchatAppearance
                       <>
                         {messengerBannerMode === "single" ? (
                           singleTarget === "telegram" && (telegramBot || telegramAccountId) ? (
-                            <div className="flex items-center justify-between border-b border-sky-500/20 bg-sky-500/10 px-3 py-2 text-xs text-sky-600 dark:text-sky-400">
+                            <div className="flex items-center justify-between border-b border-sky-500/20 bg-sky-500/10 px-3 py-2 text-xs text-sky-600">
                               <div className="flex items-center gap-1.5 min-w-0">
                                 <TelegramIcon className="h-3.5 w-3.5 text-sky-500 shrink-0" />
                                 <span className="truncate font-medium">Продолжить в Telegram</span>
@@ -2461,7 +2451,7 @@ export function WebchatAppearanceSettings({ account, onBack }: WebchatAppearance
                               </span>
                             </div>
                           ) : singleTarget === "whatsapp" && (whatsappPhone || whatsappAccountId) ? (
-                            <div className="flex items-center justify-between border-b border-emerald-500/20 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-400">
+                            <div className="flex items-center justify-between border-b border-emerald-500/20 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700">
                               <div className="flex items-center gap-1.5 min-w-0">
                                 <WhatsAppIcon className="h-3.5 w-3.5 text-emerald-600 shrink-0" />
                                 <span className="truncate font-medium">Продолжить в WhatsApp</span>
@@ -2471,7 +2461,7 @@ export function WebchatAppearanceSettings({ account, onBack }: WebchatAppearance
                               </span>
                             </div>
                           ) : singleTarget === "max" && (maxLink || maxAccountId) ? (
-                            <div className="flex items-center justify-between border-b border-indigo-500/20 bg-indigo-500/10 px-3 py-2 text-xs text-indigo-700 dark:text-indigo-400">
+                            <div className="flex items-center justify-between border-b border-indigo-500/20 bg-indigo-500/10 px-3 py-2 text-xs text-indigo-700">
                               <div className="flex items-center gap-1.5 min-w-0">
                                 <MaxIcon className="h-3.5 w-3.5 text-indigo-600 shrink-0" />
                                 <span className="truncate font-medium">Продолжить в MAX</span>
@@ -2549,6 +2539,9 @@ export function WebchatAppearanceSettings({ account, onBack }: WebchatAppearance
                             <p className="mb-0.5 text-[10px] font-semibold text-[#888888]">{consultantName}</p>
                           )}
                           <div
+                            role="status"
+                            aria-live="polite"
+                            aria-label="typing effect"
                             className={cn(
                               "max-w-[90%] rounded-2xl rounded-tl-sm p-3 leading-relaxed shadow-sm",
                               isDark
@@ -2556,7 +2549,15 @@ export function WebchatAppearanceSettings({ account, onBack }: WebchatAppearance
                                 : "bg-[#f5f5f5] text-[#111111] border border-[#e5e5e5]",
                             )}
                           >
-                            {greeting}
+                            <span>{greeting}</span>
+                            {typingEffectEnabled && (
+                              <span
+                                aria-hidden="true"
+                                className="inline-block w-[2px] h-[1.1em] ml-0.5 bg-[#111111] animate-pulse align-middle font-mono font-bold select-none"
+                              >
+                                |
+                              </span>
+                            )}
                           </div>
                         </div>
                       </div>
@@ -2567,7 +2568,7 @@ export function WebchatAppearanceSettings({ account, onBack }: WebchatAppearance
                           className="max-w-[80%] rounded-2xl rounded-tr-sm p-2.5 leading-relaxed text-white shadow-sm"
                           style={{ backgroundColor: accentColor }}
                         >
-                          Здравствуйте! Хочу уточнить детали тарифа.
+                          {locale === "en" ? "Hello! I would like to learn more about the pricing plans." : "Здравствуйте! Хочу уточнить детали тарифа."}
                         </div>
                       </div>
                     </div>
@@ -2626,7 +2627,7 @@ export function WebchatAppearanceSettings({ account, onBack }: WebchatAppearance
                       title="Нажмите, чтобы открыть чат"
                     >
                       <span className="text-center">
-                        {parsedBadgeTexts[previewBadgeIdx % parsedBadgeTexts.length] || "Задайте вопрос"}
+                        {parsedBadgeTexts[previewBadgeIdx % parsedBadgeTexts.length] || (locale === "en" ? "Ask a question" : "Задайте вопрос")}
                       </span>
                       {/* Стрелочка speech-bubble */}
                       <span

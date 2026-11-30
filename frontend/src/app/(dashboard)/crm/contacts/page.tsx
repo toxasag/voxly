@@ -1,29 +1,38 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import {
   AlertCircle,
   Briefcase,
   Building2,
   Calendar,
   Clock,
+  ChevronDown,
+  Download,
   Handshake,
   Linkedin,
   Mail,
+  MapPin,
   Phone,
   Plus,
   RefreshCw,
   Search,
   Tag,
   Trash2,
+  Truck,
+  Upload,
   User,
+  UserCheck,
   Users,
 } from "lucide-react";
 import { toast } from "sonner";
 import { ContactModal } from "@/components/crm/contacts/ContactModal";
+import { ContactImportDialog } from "@/components/crm/contacts/ContactImportDialog";
 import { DrawerCreateContact } from "@/components/crm/deals/DrawerCreateContact";
 import { Sheet } from "@/components/ui/sheet";
 import { ContactCard } from "@/components/crm/contacts/ContactCard";
+import { DropdownMenu, MenuItem } from "@/components/ui/dropdown-menu";
 import { EmptyState } from "@/components/shared/EmptyState";
 import { SkeletonTable } from "@/components/shared/Skeleton";
 import { Guard } from "@/components/shared/Guard";
@@ -36,12 +45,19 @@ import {
   ContactAvatarCell,
   CreatorCell,
   PillBadge,
+  formatDateTwenty,
 } from "@/components/crm/shared/twenty-table-helpers";
 import { TagPill } from "@/components/ui/tag";
 import { CompanyCard } from "@/components/crm/companies/CompanyCard";
+import { TableBulkBar } from "@/components/crm/shared/TableBulkBar";
+import {
+  WarehousePagination,
+  type WarehouseLimit,
+} from "@/components/warehouse/WarehousePagination";
+import { useTableSelection } from "@/lib/hooks/use-table-selection";
 import { useCompany, useCompanyStats } from "@/lib/api/use-companies";
 import { formatPhone } from "@/lib/utils/phone";
-import { timeAgo } from "@/lib/utils";
+import { formatDateTime, timeAgo } from "@/lib/utils";
 import { useRecordParam } from "@/lib/utils/use-record-param";
 import {
   DEFAULT_PAGE_SIZE,
@@ -50,23 +66,32 @@ import {
   useContacts,
   useCreateContact,
   useDeleteContact,
+  useBulkDeleteContacts,
   useUpdateContact,
+  useExportContacts,
   type ContactDTO,
 } from "@/lib/api/use-contacts";
 import type { ContactChannel, CreateContactPayload } from "@/schemas/contact.schema";
 import { cn } from "@/lib/utils";
 
 const CHANNEL_TAG_COLORS: Record<ContactChannel, "sky" | "emerald" | "violet" | "amber" | "cyan"> = {
-  telegram: "sky", whatsapp: "emerald", rumax: "violet", phone: "amber", email: "cyan",
+  telegram: "sky", whatsapp: "emerald", max: "violet", rumax: "violet", phone: "amber", email: "cyan",
 };
 
 const CHANNEL_FILTERS = [
   { value: "all", label: "Все" },
+  { value: "max", label: "MAX" },
   { value: "telegram", label: "Telegram" },
   { value: "whatsapp", label: "WhatsApp" },
   { value: "rumax", label: "RuMAX" },
   { value: "phone", label: "Телефон" },
   { value: "email", label: "E-mail" },
+] as const;
+
+const CONTACT_TYPE_FILTERS = [
+  { value: "all", label: "Все" },
+  { value: "customer", label: "Клиенты" },
+  { value: "vendor", label: "Поставщики" },
 ] as const;
 
 const PAGE_SIZE = DEFAULT_PAGE_SIZE;
@@ -90,12 +115,60 @@ function contactsPlural(count: number): string {
 }
 
 function ContactsPageContent() {
+  const searchParams = useSearchParams();
+  const router = useRouter();
+  const pathname = usePathname();
+
+  const sortParam = searchParams.get("sort");
+  const orderParam = searchParams.get("order");
+  const sortColumn = sortParam || null;
+  const sortAsc = orderParam === "asc";
+
   const [searchInput, setSearchInput] = useState("");
   const [search, setSearch] = useState("");
   const [channelFilter, setChannelFilter] = useState<ContactChannel | "all">("all");
+  const [contactTypeFilter, setContactTypeFilter] = useState<"all" | "customer" | "vendor">("all");
   const [page, setPage] = useState(1);
+  const [limit, setLimit] = useState<WarehouseLimit>(25);
+
+  const handleSortChange = useCallback(
+    (columnId: string | null, asc: boolean) => {
+      const next = new URLSearchParams(searchParams.toString());
+      if (columnId) {
+        next.set("sort", columnId);
+        next.set("order", asc ? "asc" : "desc");
+      } else {
+        next.delete("sort");
+        next.delete("order");
+      }
+      setPage(1);
+      router.replace(`${pathname}?${next.toString()}`, { scroll: false });
+    },
+    [pathname, router, searchParams],
+  );
   const [createOpen, setCreateOpen] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
   const [editTarget, setEditTarget] = useState<ContactDTO | null>(null);
+
+  const exportMutation = useExportContacts();
+
+  const handleExport = useCallback(
+    async (format: "csv" | "xlsx") => {
+      try {
+        toast.info(`Экспорт контактов в ${format.toUpperCase()} запущен...`);
+        await exportMutation.mutateAsync({
+          format,
+          search: search || undefined,
+          channel: channelFilter !== "all" ? channelFilter : undefined,
+          contact_type: contactTypeFilter !== "all" ? contactTypeFilter : undefined,
+        });
+        toast.success(`Файл контактов (${format.toUpperCase()}) успешно скачан`);
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Не удалось экспортировать контакты");
+      }
+    },
+    [exportMutation, search, channelFilter, contactTypeFilter],
+  );
   /**
    * Открытая карточка хранится идентификатором, а не объектом.
    *
@@ -124,7 +197,6 @@ function ContactsPageContent() {
     openRecord: setCompanyDetailId,
     closeRecord: closeCompanyDetail,
   } = useRecordParam("company");
-  const [selected, setSelected] = useState<Set<string>>(new Set());
   const [deleteTarget, setDeleteTarget] = useState<ContactDTO | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
   const [bulkDeleteConfirmOpen, setBulkDeleteConfirmOpen] = useState(false);
@@ -134,9 +206,13 @@ function ContactsPageContent() {
   // Debounced so typing does not fire a request per keystroke.
   useEffect(() => {
     const handle = setTimeout(() => {
-      setSearch(searchInput.trim());
-      setPage(1);
-      setSelected(new Set());
+      const nextSearch = searchInput.trim();
+      setSearch((prev) => {
+        if (prev !== nextSearch) {
+          setPage(1);
+        }
+        return nextSearch;
+      });
     }, SEARCH_DEBOUNCE_MS);
 
     return () => clearTimeout(handle);
@@ -145,13 +221,17 @@ function ContactsPageContent() {
   const query = useContacts({
     search: search.length > 0 ? search : undefined,
     channel: channelFilter === "all" ? undefined : channelFilter,
-    limit: PAGE_SIZE,
-    offset: (page - 1) * PAGE_SIZE,
+    contactType: contactTypeFilter === "all" ? undefined : contactTypeFilter,
+    limit,
+    offset: (page - 1) * limit,
+    sort: sortColumn ?? undefined,
+    order: sortColumn ? (sortAsc ? "asc" : "desc") : undefined,
   });
 
   const createContact = useCreateContact();
   const updateContact = useUpdateContact();
   const deleteContact = useDeleteContact();
+  const bulkDeleteContacts = useBulkDeleteContacts();
   const companyDetail = useCompany(companyDetailId);
   const companyStats = useCompanyStats(companyDetailId);
 
@@ -161,8 +241,22 @@ function ContactsPageContent() {
     ? null
     : contacts.find((contact) => contact.id === detailId) ?? null;
   const total = query.data?.total ?? 0;
-  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
-  const hasFilters = search.length > 0 || channelFilter !== "all";
+  const totalPages = Math.max(1, Math.ceil(total / limit));
+  const hasFilters = search.length > 0 || channelFilter !== "all" || contactTypeFilter !== "all";
+
+  const pageContactIds = useMemo(() => contacts.map((c) => c.id), [contacts]);
+  const contactsFiltersPayload = useMemo(
+    () => ({
+      search: search.length > 0 ? search : undefined,
+      channel: channelFilter !== "all" ? channelFilter : undefined,
+      contact_type: contactTypeFilter !== "all" ? contactTypeFilter : undefined,
+    }),
+    [search, channelFilter, contactTypeFilter],
+  );
+  const selection = useTableSelection({
+    filterKey: JSON.stringify(contactsFiltersPayload),
+    totalCount: total,
+  });
 
   // Deleting the last row of the last page would otherwise leave the user on an
   // empty page with no way back.
@@ -214,27 +308,28 @@ function ContactsPageContent() {
   const bulkDelete = useCallback(async () => {
     setBulkDeleteConfirmOpen(false);
     setIsBulkDeleting(true);
-    const ids = Array.from(selected);
-    let successCount = 0;
-    for (const id of ids) {
-      try {
-        await deleteContact.mutateAsync(id);
-        successCount++;
-      } catch (error) {
-        toast.error(error instanceof Error ? error.message : "Не удалось удалить контакт");
-        break;
+    try {
+      const payload = selection.buildBulkPayload(contactsFiltersPayload);
+      const res = await bulkDeleteContacts.mutateAsync(payload);
+      toast.success(`Удалено контактов: ${res.count}`);
+      if (detailId !== null && selection.isRowSelected(detailId)) {
+        closeDetail();
       }
-    }
-    setIsBulkDeleting(false);
-    setSelected(new Set());
-    if (detailId !== null && selected.has(detailId)) {
-      closeDetail();
-    }
-    if (successCount > 0) {
-      toast.success(`Удалено контактов: ${successCount}`);
+      selection.clear();
       void query.refetch();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Не удалось удалить контакты");
+    } finally {
+      setIsBulkDeleting(false);
     }
-  }, [selected, deleteContact, detailId, closeDetail, query]);
+  }, [
+    selection,
+    contactsFiltersPayload,
+    bulkDeleteContacts,
+    detailId,
+    closeDetail,
+    query,
+  ]);
 
   const editInitialValues = useMemo(
     () => (editTarget === null ? undefined : toContactFormValues(editTarget)),
@@ -307,6 +402,28 @@ function ContactsPageContent() {
         ),
     },
     {
+      id: "contact_type",
+      header: "Тип",
+      icon: Users,
+      width: 120,
+      sortValue: (contact) => (contact.contactType === "vendor" ? "Поставщик" : "Клиент"),
+      render: (contact) => (
+        <RecordCellShell align="left">
+          {contact.contactType === "vendor" ? (
+            <TagPill color="amber" className="gap-1">
+              <Truck className="h-3 w-3" />
+              Поставщик
+            </TagPill>
+          ) : (
+            <TagPill color="emerald" className="gap-1">
+              <UserCheck className="h-3 w-3" />
+              Клиент
+            </TagPill>
+          )}
+        </RecordCellShell>
+      ),
+    },
+    {
       id: "email",
       header: "Электронные п...",
       icon: Mail,
@@ -322,8 +439,8 @@ function ContactsPageContent() {
     },
     {
       id: "created_by",
-      header: "Создано",
-      icon: Clock,
+      header: "Кем создано",
+      icon: UserCheck,
       width: 140,
       sortValue: (contact) => contact.createdByName ?? contact.createdBy ?? "",
       render: (contact) => (
@@ -393,15 +510,15 @@ function ContactsPageContent() {
       id: "created",
       header: "Дата создания",
       icon: Calendar,
-      width: 140,
+      width: 160,
       sortValue: (contact) => contact.createdAt,
       render: (contact) => (
         <RecordCellShell align="left">
           <span
-            title={new Intl.DateTimeFormat("ru-RU", { day: "2-digit", month: "long", year: "numeric" }).format(new Date(contact.createdAt))}
-            className="text-[13px] text-[#111111]"
+            title={formatDateTime(contact.createdAt)}
+            className="text-[13px] text-[#111111] whitespace-nowrap font-normal"
           >
-            {timeAgo(contact.createdAt)}
+            {formatDateTwenty(contact.createdAt)}
           </span>
         </RecordCellShell>
       ),
@@ -443,6 +560,58 @@ function ContactsPageContent() {
           ) : null}
         </RecordCellShell>
       ),
+    },
+    {
+      id: "city",
+      header: "Город",
+      icon: Building2,
+      width: 140,
+      hideable: true,
+      defaultHidden: true,
+      sortValue: (contact) => contact.city ?? "",
+      render: (contact) =>
+        isEditing(contact.id, "city") ? (
+          <RecordCellEditor
+            value={contact.city ?? ""}
+            onCancel={() => setEditing(null)}
+            onCommit={(value) => commitContact(contact, { city: value.trim() })}
+          />
+        ) : (
+          <RecordCellShell
+            editable
+            isEmpty={!contact.city}
+            emptyLabel="город"
+            onStartEdit={() => setEditing({ rowId: contact.id, columnId: "city" })}
+          >
+            <span className="truncate text-xs text-[#111111]">{contact.city}</span>
+          </RecordCellShell>
+        ),
+    },
+    {
+      id: "address",
+      header: "Адрес",
+      icon: MapPin,
+      width: 180,
+      hideable: true,
+      defaultHidden: true,
+      sortValue: (contact) => contact.address ?? "",
+      render: (contact) =>
+        isEditing(contact.id, "address") ? (
+          <RecordCellEditor
+            value={contact.address ?? ""}
+            onCancel={() => setEditing(null)}
+            onCommit={(value) => commitContact(contact, { address: value.trim() })}
+          />
+        ) : (
+          <RecordCellShell
+            editable
+            isEmpty={!contact.address}
+            emptyLabel="адрес"
+            onStartEdit={() => setEditing({ rowId: contact.id, columnId: "address" })}
+          >
+            <span className="truncate text-xs text-[#111111]">{contact.address}</span>
+          </RecordCellShell>
+        ),
     },
     {
       id: "channel",
@@ -490,6 +659,47 @@ function ContactsPageContent() {
               <RefreshCw className="h-3.5 w-3.5 animate-spin" />Обновляем
             </span>
           )}
+
+          {/* Экспорт контактов */}
+          <DropdownMenu
+            trigger={
+              <button
+                type="button"
+                disabled={exportMutation.isPending}
+                className="flex h-8 items-center gap-1.5 rounded-[8px] border border-[#e5e5e5] bg-white px-2.5 text-xs font-medium text-[#111111] shadow-2xs transition-colors hover:border-[#cccccc] hover:bg-[#f7f7f7] disabled:opacity-50 cursor-pointer"
+                title="Экспорт контактов в Excel или CSV"
+              >
+                <Download className="h-3.5 w-3.5 text-[#666666]" />
+                <span className="hidden sm:inline">Экспорт</span>
+                <ChevronDown className="h-3 w-3 text-[#888888]" />
+              </button>
+            }
+          >
+            <MenuItem
+              label="Экспорт в Excel (.xlsx)"
+              hint="XLSX"
+              onSelect={() => handleExport("xlsx")}
+            />
+            <MenuItem
+              label="Экспорт в CSV (.csv)"
+              hint="CSV (UTF-8)"
+              onSelect={() => handleExport("csv")}
+            />
+          </DropdownMenu>
+
+          {/* Импорт контактов */}
+          <Guard requiredPermission="contacts:write">
+            <button
+              type="button"
+              onClick={() => setImportOpen(true)}
+              className="flex h-8 items-center gap-1.5 rounded-[8px] border border-[#e5e5e5] bg-white px-2.5 text-xs font-medium text-[#111111] shadow-2xs transition-colors hover:border-[#cccccc] hover:bg-[#f7f7f7] cursor-pointer"
+              title="Импорт контактов из Excel или CSV"
+            >
+              <Upload className="h-3.5 w-3.5 text-[#666666]" />
+              <span className="hidden sm:inline">Импорт</span>
+            </button>
+          </Guard>
+
           <Guard requiredPermission="contacts:write">
             <button type="button" onClick={() => setCreateOpen(true)}
               className="flex items-center gap-1.5 rounded-[8px] bg-[#4a38f5] px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-[#3b2be0]">
@@ -506,6 +716,30 @@ function ContactsPageContent() {
             placeholder="Поиск по имени, телефону, e-mail, компании..." aria-label="Поиск контактов"
             className="h-8 w-full rounded-[4px] border border-[#e5e5e5] bg-white py-1.5 pl-8 pr-3 text-xs text-[#111111] placeholder:text-[#888888] focus:border-[#4a38f5] focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/20" />
         </div>
+
+        {/* Фильтры типа: Все / Клиенты / Поставщики */}
+        <div className="flex items-center gap-1 border-r border-[#e5e5e5] pr-2">
+          {CONTACT_TYPE_FILTERS.map((filter) => (
+            <button
+              key={filter.value}
+              type="button"
+              onClick={() => {
+                setContactTypeFilter(filter.value);
+                setPage(1);
+              }}
+              aria-pressed={contactTypeFilter === filter.value}
+              className={cn(
+                "shrink-0 whitespace-nowrap rounded-[8px] border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer",
+                contactTypeFilter === filter.value
+                  ? "border-[#4a38f5] bg-[#4a38f5]/10 text-[#4a38f5] font-semibold"
+                  : "border-[#e5e5e5] bg-white text-[#666666] hover:bg-[#fafafa] hover:text-[#111111]",
+              )}
+            >
+              {filter.label}
+            </button>
+          ))}
+        </div>
+
         {/*
           Фильтры каналов на 360px не помещались в ряд и выносили страницу за
           край. Как на задачах: горизонтальная прокрутка до `md:`, с `md:` —
@@ -514,7 +748,7 @@ function ContactsPageContent() {
         <div className="-mx-4 flex items-center gap-1.5 overflow-x-auto px-4 md:mx-0 md:flex-wrap md:px-0">
           {CHANNEL_FILTERS.map((filter) => (
             <button key={filter.value} type="button"
-              onClick={() => { setChannelFilter(filter.value === "all" ? "all" : filter.value); setPage(1); setSelected(new Set()); }}
+              onClick={() => { setChannelFilter(filter.value === "all" ? "all" : filter.value); setPage(1); }}
               aria-pressed={channelFilter === filter.value}
               className={cn("shrink-0 whitespace-nowrap rounded-[8px] border px-2.5 py-1 text-xs font-medium transition-colors",
                 channelFilter === filter.value
@@ -549,7 +783,7 @@ function ContactsPageContent() {
             ? "Измените поисковый запрос или фильтр по каналу."
             : "Создайте первый контакт, чтобы начать работу."}
           action={hasFilters ? (
-            <button type="button" onClick={() => { setSearchInput(""); setChannelFilter("all"); setSelected(new Set()); }}
+            <button type="button" onClick={() => { setSearchInput(""); setChannelFilter("all"); setContactTypeFilter("all"); setPage(1); selection.clear(); }}
               className="rounded-[8px] border border-[#e5e5e5] bg-white px-3.5 py-1.5 text-xs font-medium text-[#111111] hover:bg-[#fafafa]">
               Сбросить фильтры
             </button>
@@ -568,50 +802,45 @@ function ContactsPageContent() {
             getRowId={(contact) => contact.id}
             columns={contactColumns}
             tableId="contacts"
+            serverSort={true}
             selectable={true}
-            selectedIds={selected}
-            onSelectionChange={setSelected}
+            selectedIds={selection.getPageSelectedIds(pageContactIds)}
+            sortColumn={sortColumn}
+            sortAsc={sortAsc}
+            onSortChange={handleSortChange}
+            onSelectionChange={(next) => selection.onPageSelectionChange(next, pageContactIds)}
             onRowClick={editing === null ? (contact) => setDetailId(contact.id) : undefined}
             // Enter на ячейке в фокусе открывает тот же редактор, что и клик:
             // состояние правки уже описано парой {rowId, columnId}.
             onCellEdit={(contact, columnId) => setEditing({ rowId: contact.id, columnId })}
             bulkBar={
-              <div className="flex flex-wrap items-center gap-3 rounded-[8px] border border-[#e5e5e5] bg-white px-4 py-2.5 shadow-2xs">
-                <span className="text-xs font-medium text-[#111111]">
-                  Выбрано: {selected.size}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setSelected(new Set())}
-                  className="text-xs text-[#666666] hover:text-[#111111] transition-colors cursor-pointer"
-                >
-                  Снять выделение
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setBulkDeleteConfirmOpen(true)}
-                  disabled={isBulkDeleting}
-                  className="flex items-center gap-1.5 rounded-[8px] bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-50 cursor-pointer"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                  Удалить
-                </button>
-              </div>
+              <TableBulkBar
+                selectedCount={selection.effectiveSelectedCount}
+                totalCount={total}
+                isAllSelected={selection.isAllSelected}
+                excludedCount={selection.excludedCount}
+                entityNamePlural="контактов"
+                pageItemCount={contacts.length}
+                onSelectAll={selection.selectAllAcrossPages}
+                onClearSelection={selection.clear}
+                onDelete={() => setBulkDeleteConfirmOpen(true)}
+                isDeleting={isBulkDeleting}
+              />
             }
             pagination={
-              totalPages > 1 ? (
-                <div className="flex items-center justify-between border-t border-[#e5e5e5] px-4 py-3">
-                  <button type="button" onClick={() => setPage((p) => Math.max(1, p - 1))} disabled={page <= 1}
-                    className="rounded-[8px] border border-[#e5e5e5] bg-white px-3 py-1.5 text-xs text-[#666666] transition-colors hover:bg-[#fafafa] hover:text-[#111111] disabled:opacity-40">
-                    Назад
-                  </button>
-                  <span className="text-xs text-[#888888]">Страница {page} из {totalPages}</span>
-                  <button type="button" onClick={() => setPage((p) => Math.min(totalPages, p + 1))} disabled={page >= totalPages}
-                    className="rounded-[8px] border border-[#e5e5e5] bg-white px-3 py-1.5 text-xs text-[#666666] transition-colors hover:bg-[#fafafa] hover:text-[#111111] disabled:opacity-40">
-                    Вперёд
-                  </button>
-                </div>
-              ) : undefined
+              <WarehousePagination
+                total={total}
+                page={page}
+                pages={totalPages}
+                limit={limit}
+                entityLabel="контактов"
+                onPageChange={setPage}
+                onLimitChange={(newLimit) => {
+                  setLimit(newLimit as WarehouseLimit);
+                  setPage(1);
+                }}
+                disabled={query.isLoading}
+              />
             }
           />
         </div>
@@ -635,6 +864,12 @@ function ContactsPageContent() {
       {editTarget !== null && (
         <ContactModal open onClose={() => setEditTarget(null)} onSubmit={handleUpdate} initial={editInitialValues} />
       )}
+
+      <ContactImportDialog
+        open={importOpen}
+        onClose={() => setImportOpen(false)}
+        onSuccess={() => void query.refetch()}
+      />
 
       {detailTarget !== null && (
         <ContactCard contact={detailTarget}
@@ -671,8 +906,16 @@ function ContactsPageContent() {
         open={bulkDeleteConfirmOpen}
         onClose={() => setBulkDeleteConfirmOpen(false)}
         onConfirm={bulkDelete}
-        title={`Удалить контакты: ${selected.size}?`}
-        description="Контакты будут перемещены в корзину (мягкое удаление). В связанных сделках останется ссылка на удалённый контакт."
+        title={
+          selection.isAllSelected
+            ? `Удалить контакты (${selection.effectiveSelectedCount})?`
+            : `Удалить контакты: ${selection.effectiveSelectedCount}?`
+        }
+        description={
+          selection.isAllSelected
+            ? `Выбранные контакты (${selection.effectiveSelectedCount} шт.), соответствующие текущим фильтрам, будут перемещены в корзину.`
+            : "Контакты будут перемещены в корзину (мягкое удаление). В связанных сделках останется ссылка на удалённый контакт."
+        }
         confirmLabel="Удалить"
         variant="destructive"
         isPending={isBulkDeleting}
@@ -691,7 +934,9 @@ export default function ContactsPage() {
           description="У вашей роли нет права contacts:read. Запросите доступ у администратора рабочего пространства." />
       }
     >
-      <ContactsPageContent />
+      <Suspense fallback={<SkeletonTable rows={10} />}>
+        <ContactsPageContent />
+      </Suspense>
     </Guard>
   );
 }

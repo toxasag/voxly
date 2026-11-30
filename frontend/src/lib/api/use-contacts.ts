@@ -7,13 +7,16 @@ import {
   type UseMutationResult,
   type UseQueryResult,
 } from "@tanstack/react-query";
-import { apiClient, type ApiClientError, type ApiMeta } from "@/lib/api/apiClient";
+import { apiClient, triggerBrowserDownload, type ApiClientError, type ApiMeta } from "@/lib/api/apiClient";
 import type {
   ContactChannel,
+  ContactType,
   CreateContactPayload,
   SocialKind,
   UpdateContactPayload,
 } from "@/schemas/contact.schema";
+
+export type { ContactType } from "@/schemas/contact.schema";
 
 // ---------------------------------------------------------------------------
 // DTOs — mirror backend/src/modules/crm/contacts/contacts.types.ts.
@@ -45,14 +48,23 @@ export interface ContactDTO {
   phones: ContactPhoneDTO[];
   email: string | null;
   telegramUsername: string | null;
+  telegramChatId?: number | string | null;
   whatsapp: string | null;
   socials: ContactSocialDTO[];
   jobTitle: string;
   companyName: string;
   companyId: string | null;
+  companyInn?: string | null;
+  birthDate?: string | null;
   channel: ContactChannel;
+  name?: string | null;
+  messengerId?: string | null;
+  messengerName?: string | null;
+  contactType: ContactType;
   /** Twenty: person.linkedinLink, группа social на карточке. */
   linkedinLink: string;
+  city?: string;
+  address?: string;
   sourceMetadata?: Record<string, unknown> | null;
   customFields: Record<string, unknown>;
   notes: string;
@@ -80,8 +92,14 @@ export interface ContactsQueryParams {
   search?: string;
   companyId?: string;
   channel?: ContactChannel;
+  contactType?: ContactType;
+  contact_type?: ContactType;
   limit?: number;
   offset?: number;
+  sort?: string;
+  order?: "asc" | "desc";
+  sortBy?: string;
+  sortOrder?: "asc" | "desc";
 }
 
 /** Metadata returned by DELETE when the contact still had linked deals. */
@@ -143,8 +161,11 @@ export function useContacts(
           search: params.search,
           company_id: params.companyId,
           channel: params.channel,
+          contact_type: params.contactType ?? params.contact_type,
           limit,
           offset,
+          sort: params.sort ?? params.sortBy,
+          order: params.order ?? params.sortOrder,
         },
       });
 
@@ -259,6 +280,30 @@ export function useDeleteContact(): UseMutationResult<
   });
 }
 
+export interface BulkActionPayload {
+  mode: "ids" | "all";
+  ids?: string[];
+  excluded_ids?: string[];
+  filters?: Record<string, unknown>;
+}
+
+export function useBulkDeleteContacts(): UseMutationResult<
+  { count: number },
+  ApiClientError,
+  BulkActionPayload
+> {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (payload) => {
+      const res = await apiClient.post<{ count: number }>(`${BASE_PATH}/bulk-delete`, payload);
+      return res.data;
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: contactKeys.all });
+    },
+  });
+}
+
 export function useSetContactPersonal(): UseMutationResult<
   ContactDTO,
   ApiClientError,
@@ -339,6 +384,37 @@ export function useContactLookup(
     enabled: Boolean(phone && phone.trim().replace(/[^\d+]/g, "").length >= 4),
   });
 }
+
+export interface EnrichContactResult {
+  contactId: string;
+  phone: string;
+  ok: boolean;
+  enrichedFields: string[];
+  channelsChecked: string[];
+  error?: string;
+}
+
+export function useEnrichContact(): UseMutationResult<
+  EnrichContactResult,
+  ApiClientError,
+  string
+> {
+  const queryClient = useQueryClient();
+
+  return useMutation<EnrichContactResult, ApiClientError, string>({
+    mutationFn: async (contactId: string) => {
+      const res = await apiClient.post<EnrichContactResult>(
+        `${BASE_PATH}/${contactId}/enrich`,
+        {},
+      );
+      return res.data;
+    },
+    onSuccess: (_, contactId) => {
+      void queryClient.invalidateQueries({ queryKey: contactKeys.all });
+      void queryClient.invalidateQueries({ queryKey: contactKeys.detail(contactId) });
+    },
+  });
+}
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -387,7 +463,171 @@ export function toContactFormValues(contact: ContactDTO): CreateContactPayload {
     company_id: contact.companyId ?? "",
     channel: contact.channel,
     linkedin_link: contact.linkedinLink,
+    city: contact.city ?? "",
+    address: contact.address ?? "",
     notes: contact.notes,
     custom_fields: customFields,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Импорт и экспорт контактов (ETL)
+// ---------------------------------------------------------------------------
+
+export interface ContactImportParseResultDTO {
+  headers: string[];
+  sampleRows: string[][];
+  rows?: string[][];
+  allRows?: string[][];
+  totalRows: number;
+  detectedDelimiter?: string;
+  suggestedMapping: Record<string, string>;
+}
+
+export interface ContactImportValidatePayload {
+  rows: string[][];
+  mapping: Record<string, string>;
+  skipFirstRow?: boolean;
+}
+
+export interface ContactImportDuplicateDTO {
+  rowIndex: number;
+  existingContactId: string;
+  existingName: string;
+  field: "phone" | "email";
+  value: string;
+  rowPreview?: string;
+}
+
+export interface ContactImportValidateResultDTO {
+  totalRows: number;
+  validRows: number;
+  validCount?: number;
+  duplicatesCount: number;
+  duplicateCount?: number;
+  duplicates: ContactImportDuplicateDTO[];
+  errorsCount: number;
+  errorCount?: number;
+  errors: { rowIndex: number; error: string }[];
+  sampleParsed: {
+    rowIndex: number;
+    fullName: string;
+    phone: string;
+    email?: string;
+    companyName?: string;
+  }[];
+  sampleValid?: Array<{
+    first_name: string;
+    last_name?: string;
+    phone?: string;
+    email?: string;
+    company_name?: string;
+    company_inn?: string;
+    birth_date?: string;
+  }>;
+}
+
+export interface ContactImportCommitPayload {
+  rows: string[][];
+  mapping: Record<string, string>;
+  skipFirstRow?: boolean;
+  duplicateStrategy: "skip" | "update" | "create_anyway";
+  createDeal?: boolean;
+  dealOptions?: {
+    titleMode: "field" | "random" | "template";
+    titleField?: string;
+    titleTemplate?: string;
+    pipelineId?: string;
+    stageId?: string;
+  };
+  triggerResearch?: boolean;
+}
+
+export interface ContactImportCommitResultDTO {
+  total: number;
+  imported: number;
+  importedCount?: number;
+  updated: number;
+  updatedCount?: number;
+  skipped: number;
+  skippedCount?: number;
+  dealsCreated: number;
+  dealsCreatedCount?: number;
+  researchTriggered: number;
+  researchTriggeredCount?: number;
+  errorCount?: number;
+  errors?: { rowIndex: number; error: string }[];
+}
+
+export function useParseContactImport() {
+  return useMutation<
+    ContactImportParseResultDTO,
+    ApiClientError,
+    FormData | { fileBase64?: string; csvText?: string; filename?: string; delimiter?: string }
+  >({
+    mutationFn: async (payload) => {
+      const res = await apiClient.post<ContactImportParseResultDTO>(
+        "/api/v1/crm/contacts/import/parse",
+        payload,
+      );
+      return res.data;
+    },
+  });
+}
+
+export function useValidateContactImport() {
+  return useMutation<ContactImportValidateResultDTO, ApiClientError, ContactImportValidatePayload>({
+    mutationFn: async (payload) => {
+      const res = await apiClient.post<ContactImportValidateResultDTO>(
+        "/api/v1/crm/contacts/import/validate",
+        payload,
+      );
+      return res.data;
+    },
+  });
+}
+
+export function useCommitContactImport() {
+  const queryClient = useQueryClient();
+  return useMutation<ContactImportCommitResultDTO, ApiClientError, ContactImportCommitPayload>({
+    mutationFn: async (payload) => {
+      const res = await apiClient.post<ContactImportCommitResultDTO>(
+        "/api/v1/crm/contacts/import/commit",
+        payload,
+      );
+      return res.data;
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: contactKeys.all });
+      void queryClient.invalidateQueries({ queryKey: ["deals"] });
+    },
+  });
+}
+
+export interface ExportContactsPayload {
+  format?: "csv" | "xlsx";
+  search?: string;
+  channel?: ContactChannel;
+  contact_type?: ContactType;
+  contactType?: ContactType;
+}
+
+export async function downloadContactsExport(payload: ExportContactsPayload = {}): Promise<void> {
+  const { blob, filename } = await apiClient.downloadBlob("/api/v1/crm/contacts/export", {
+    method: "POST",
+    body: {
+      format: payload.format || "csv",
+      search: payload.search,
+      channel: payload.channel,
+      contact_type: payload.contactType ?? payload.contact_type,
+    },
+  });
+  const fallback = payload.format === "xlsx" ? "contacts.xlsx" : "contacts.csv";
+  triggerBrowserDownload(blob, filename ?? fallback);
+}
+
+export function useExportContacts() {
+  return useMutation({
+    mutationFn: (payload: ExportContactsPayload = {}) => downloadContactsExport(payload),
+  });
 }

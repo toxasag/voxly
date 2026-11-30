@@ -1,7 +1,8 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useMemo, useState, useEffect } from "react";
 import {
+  AlertTriangle,
   ArrowLeft,
   Briefcase,
   Building2,
@@ -17,16 +18,21 @@ import {
   Linkedin,
   Loader2,
   Mail,
+  MapPin,
   Maximize2,
+  MessageCircle,
   MoreHorizontal,
   Pencil,
   Phone,
   Plus,
   RotateCcw,
+  Send,
+  Truck,
+  UserCheck,
   X,
 } from "lucide-react";
 import { toast } from "sonner";
-import { useCreateContact } from "@/lib/api/use-contacts";
+import { useCreateContact, useFindDuplicateContacts, contactFullName } from "@/lib/api/use-contacts";
 import { useCompanies } from "@/lib/api/use-companies";
 import { useTenantUsers } from "@/lib/api/use-tenant-users";
 import { EntityChip } from "@/components/crm/shared/EntityChip";
@@ -80,15 +86,33 @@ export function DrawerCreateContact({
   const effectiveDealTitle = rawDealTitle ?? deal?.title ?? "";
   const [tab, setTab] = useState("home");
   const [name, setName] = useState("");
+  const [contactType, setContactType] = useState<"customer" | "vendor">("customer");
   const [isEditingTitle, setIsEditingTitle] = useState(false);
   const [email, setEmail] = useState("");
   const [phone, setPhone] = useState("");
+  const [maxAccount, setMaxAccount] = useState("");
+  const [telegram, setTelegram] = useState("");
+  const [whatsapp, setWhatsapp] = useState("");
   const [companyName, setCompanyName] = useState(deal?.companyName ?? "");
   const [companyId, setCompanyId] = useState(deal?.companyId ?? "");
   const [jobTitle, setJobTitle] = useState("");
   const [linkedin, setLinkedin] = useState("");
+  const [city, setCity] = useState("");
+  const [address, setAddress] = useState("");
   const [isFavorite, setIsFavorite] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setMoreMenuOpen(false);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [moreMenuOpen]);
 
   // Group collapses
   const [generalOpen, setGeneralOpen] = useState(true);
@@ -102,6 +126,15 @@ export function DrawerCreateContact({
   const tenantUsers = useTenantUsers();
   const companies = useCompanies({ limit: 50 });
   const createContact = useCreateContact();
+  const [debouncedPhone, setDebouncedPhone] = useState("");
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedPhone(phone.trim());
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [phone]);
+  const duplicatesQuery = useFindDuplicateContacts(debouncedPhone);
+  const duplicates = duplicatesQuery.data ?? [];
 
   const currentUserName = useMemo(() => {
     const list = tenantUsers.data ?? [];
@@ -115,17 +148,40 @@ export function DrawerCreateContact({
     const firstName = parts[0] || "Новый контакт";
     const lastName = parts.slice(1).join(" ") || "";
 
+    const socialsList: Array<{ kind: "max" | "telegram" | "whatsapp"; value: string }> = [];
+    if (maxAccount.trim()) {
+      socialsList.push({ kind: "max", value: maxAccount.trim() });
+    }
+    if (telegram.trim()) {
+      socialsList.push({ kind: "telegram", value: telegram.trim() });
+    }
+    if (whatsapp.trim()) {
+      socialsList.push({ kind: "whatsapp", value: whatsapp.trim() });
+    }
+
+    const explicitChannel = maxAccount.trim()
+      ? "max"
+      : telegram.trim()
+        ? "telegram"
+        : whatsapp.trim()
+          ? "whatsapp"
+          : "phone";
+
     createContact.mutate(
       {
         first_name: firstName,
         last_name: lastName,
+        contact_type: contactType,
         email: email.trim() || undefined,
         phones: phone.trim() ? [{ number: phone.trim(), calling_code: "+7", country_code: "RU" }] : undefined,
+        socials: socialsList.length > 0 ? socialsList : undefined,
         company_name: companyName.trim() || undefined,
         company_id: companyId || undefined,
         job_title: jobTitle.trim() || undefined,
-        channel: "phone",
+        channel: explicitChannel,
         linkedin_link: linkedin.trim() || undefined,
+        city: city.trim() || undefined,
+        address: address.trim() || undefined,
       },
       {
         onSuccess: (created) => {
@@ -303,6 +359,30 @@ export function DrawerCreateContact({
           <span className="text-xs font-semibold text-[#111111]">Поля</span>
         </div>
 
+        {/* Предупреждение о найденном дубликате по номеру */}
+        {duplicates.length > 0 && (
+          <div className="mx-4 my-2 flex items-center justify-between rounded-[8px] border border-[#fef08a] bg-[#fefce8] p-2.5 text-xs text-[#854d0e] shadow-2xs">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-[#854d0e]" />
+              <span className="truncate">
+                Контакт с таким номером уже есть: <strong>{contactFullName(duplicates[0])}</strong>
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                const dup = duplicates[0];
+                onSuccess?.(dup.id, contactFullName(dup));
+                onCreated?.({ id: dup.id, name: contactFullName(dup) });
+                onClose();
+              }}
+              className="shrink-0 rounded-[6px] bg-[#854d0e] px-2 py-1 text-[11px] font-medium text-white hover:bg-[#713f12] transition-colors cursor-pointer ml-2"
+            >
+              Выбрать его
+            </button>
+          </div>
+        )}
+
         {/* Группа 1: Общее */}
         <div>
           <button
@@ -316,6 +396,36 @@ export function DrawerCreateContact({
           </button>
           {generalOpen && (
             <div className="space-y-0.5 py-0.5">
+              <FieldRow icon={contactType === "vendor" ? Truck : UserCheck} label="Тип контакта">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setContactType("customer")}
+                    className={cn(
+                      "inline-flex items-center gap-1 rounded-[4px] px-2 py-0.5 text-xs font-medium transition-colors cursor-pointer",
+                      contactType === "customer"
+                        ? "bg-[#dcfce7] text-[#15803d]"
+                        : "bg-[#f5f5f5] text-[#666666] hover:bg-[#ebebeb]",
+                    )}
+                  >
+                    <UserCheck className="h-3 w-3" />
+                    <span>Клиент</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setContactType("vendor")}
+                    className={cn(
+                      "inline-flex items-center gap-1 rounded-[4px] px-2 py-0.5 text-xs font-medium transition-colors cursor-pointer",
+                      contactType === "vendor"
+                        ? "bg-[#fef9c3] text-[#a16207]"
+                        : "bg-[#f5f5f5] text-[#666666] hover:bg-[#ebebeb]",
+                    )}
+                  >
+                    <Truck className="h-3 w-3" />
+                    <span>Поставщик</span>
+                  </button>
+                </div>
+              </FieldRow>
               <FieldRow icon={Mail} label="Электронные...">
                 <input
                   type="email"
@@ -331,6 +441,24 @@ export function DrawerCreateContact({
                   placeholder="Телефоны"
                   value={phone}
                   onChange={(e) => setPhone(e.target.value)}
+                  className="w-full bg-transparent text-xs text-[#111111] placeholder:text-[#888888] outline-none"
+                />
+              </FieldRow>
+              <FieldRow icon={Building2} label="Город">
+                <input
+                  type="text"
+                  placeholder="Город"
+                  value={city}
+                  onChange={(e) => setCity(e.target.value)}
+                  className="w-full bg-transparent text-xs text-[#111111] placeholder:text-[#888888] outline-none"
+                />
+              </FieldRow>
+              <FieldRow icon={MapPin} label="Адрес">
+                <input
+                  type="text"
+                  placeholder="Адрес"
+                  value={address}
+                  onChange={(e) => setAddress(e.target.value)}
                   className="w-full bg-transparent text-xs text-[#111111] placeholder:text-[#888888] outline-none"
                 />
               </FieldRow>
@@ -351,6 +479,33 @@ export function DrawerCreateContact({
           </button>
           {socialOpen && (
             <div className="space-y-0.5 py-0.5">
+              <FieldRow icon={MessageCircle} label="MAX">
+                <input
+                  type="text"
+                  placeholder="Найдётся после сохранения или введите вручную"
+                  value={maxAccount}
+                  onChange={(e) => setMaxAccount(e.target.value)}
+                  className="w-full bg-transparent text-xs text-[#111111] placeholder:text-[#888888] outline-none"
+                />
+              </FieldRow>
+              <FieldRow icon={Send} label="Telegram">
+                <input
+                  type="text"
+                  placeholder="Найдётся после сохранения или @username"
+                  value={telegram}
+                  onChange={(e) => setTelegram(e.target.value)}
+                  className="w-full bg-transparent text-xs text-[#111111] placeholder:text-[#888888] outline-none"
+                />
+              </FieldRow>
+              <FieldRow icon={Phone} label="WhatsApp">
+                <input
+                  type="text"
+                  placeholder="Найдётся после сохранения или введите номер"
+                  value={whatsapp}
+                  onChange={(e) => setWhatsapp(e.target.value)}
+                  className="w-full bg-transparent text-xs text-[#111111] placeholder:text-[#888888] outline-none"
+                />
+              </FieldRow>
               <FieldRow icon={Linkedin} label="LinkedIn">
                 <input
                   type="text"

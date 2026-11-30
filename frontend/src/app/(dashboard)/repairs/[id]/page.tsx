@@ -1,48 +1,62 @@
 "use client";
 
-import { useState, useCallback, useEffect } from "react";
-import { useParams, notFound } from "next/navigation";
+import { useState, useCallback, useEffect, useMemo } from "react";
+import { useParams, useRouter, notFound } from "next/navigation";
 import {
   ChevronLeft, Wrench, User, Calendar, Banknote, Building2,
   FileText, History, MessageCircle, Printer, Receipt, CheckCircle2,
-  Loader2, Pencil, Check, X, Phone, Mail, Briefcase, Tag, Hash,
-  AlertCircle,
+  Loader2, Pencil, Check, X, Phone, Mail, Briefcase,
+  AlertCircle, ExternalLink, Clock, Users, NotebookPen,
+  SlidersHorizontal, Smartphone, Tag, Layers, Cpu, Bug, Flag, PackagePlus,
 } from "lucide-react";
 import Link from "next/link";
 import { toast } from "sonner";
 import { RepairStatusStepper } from "@/components/repairs/detail/RepairStatusStepper";
 import { WorkItemsTable } from "@/components/repairs/detail/WorkItemsTable";
 import { PartsTable } from "@/components/repairs/detail/PartsTable";
+import { PartAddModal } from "@/components/repairs/detail/PartAddModal";
 import { FinancialSummary } from "@/components/repairs/detail/FinancialSummary";
-import { RepairReceiptModal } from "@/components/repairs/RepairReceiptModal";
-import { RepairWorkOrderModal } from "@/components/repairs/RepairWorkOrderModal";
-import { InvoiceCreateModal } from "@/components/finance/InvoiceCreateModal";
+import { formatOrderNumber } from "@/components/repairs/RepairsTable";
+import { PrintDocumentModal } from "@/components/repairs/PrintDocumentModal";
+import { PrintTemplateSettingsDrawer } from "@/components/repairs/PrintTemplateSettingsDrawer";
+import { usePrintTemplates } from "@/lib/api/use-print-templates";
+import { ContactPickerModal } from "@/components/repairs/detail/ContactPickerModal";
+import { CompanyPickerModal } from "@/components/repairs/detail/CompanyPickerModal";
 import { CrmChatView } from "@/components/crm/shared/CrmChatView";
+import { RepairNotesSection } from "@/components/repairs/RepairNotesSection";
+import { DictionarySelectField } from "@/components/repairs/DictionarySelectField";
 import { TagPill, type TagColor } from "@/components/ui/tag";
+import { StatusBadge } from "@/components/shared/StatusBadge";
+import { ConfirmDialog } from "@/components/shared/ConfirmDialog";
 import { Guard } from "@/components/shared/Guard";
 import { isModuleInstalled } from "@/lib/context/tenant";
 import { useAuth } from "@/lib/auth/use-auth";
-import type { WorkItem, PartItem, RepairTicket, RepairStatus } from "@/lib/repairs/repairs.types";
-import { getRepairStatusLabel, getRepairStatusColors, EQUIPMENT_TYPES } from "@/lib/repairs/repairs.types";
+import type { RepairTicket, RepairStatus, RepairPriority } from "@/lib/repairs/repairs.types";
+import { getRepairStatusLabel, getRepairStatusColors } from "@/lib/repairs/repairs.types";
 import {
   useRepair,
   useChangeRepairStatus,
   useRepairWorks,
   useRepairParts,
   useUpdateRepair,
+  useRepairMasters,
+  useRepairDictionaries,
   useSearchEquipmentBySerial,
+  type RepairMasterDTO,
+  type ServiceDictionariesDTO,
 } from "@/lib/api/use-repairs";
 import { useTeamMembers } from "@/lib/api/use-team";
 import { cn } from "@/lib/utils";
 
-type DetailTab = "details" | "work_parts" | "history" | "finance" | "chat";
+type DetailTab = "details" | "notes" | "work_parts" | "history" | "finance" | "chat";
 
 const TABS: { key: DetailTab; label: string; icon: typeof FileText }[] = [
   { key: "details", label: "Данные заказа", icon: FileText },
   { key: "work_parts", label: "Работы и запчасти", icon: Wrench },
-  { key: "history", label: "История", icon: History },
   { key: "finance", label: "Финансы", icon: Receipt },
   { key: "chat", label: "Чат", icon: MessageCircle },
+  { key: "notes", label: "Заметки", icon: NotebookPen },
+  { key: "history", label: "История", icon: History },
 ];
 
 function formatDate(iso: string): string {
@@ -88,23 +102,116 @@ function getStatusBadge(status: string): { label: string; color: TagColor } {
 
 export default function RepairDetailPage() {
   const params = useParams<{ id: string }>();
+  const router = useRouter();
   const { tenant } = useAuth();
   const displayTenant = tenant ?? { tenantName: "", plan: "", installedModules: [] };
   const hasFinance = isModuleInstalled(displayTenant.installedModules, "finance");
   const [tab, setTab] = useState<DetailTab>("details");
+  const [unsavedWorkDraft, setUnsavedWorkDraft] = useState<string | null>(null);
+  const [unsavedPartDraft, setUnsavedPartDraft] = useState<string | null>(null);
+  const [pendingLeaveAction, setPendingLeaveAction] = useState<
+    { type: "tab"; targetTab: DetailTab } | { type: "back" } | null
+  >(null);
 
-  const { data: detail, isLoading, isError, error } = useRepair(params.id);
+  const hasUnsavedWorkOrPartDraft =
+    tab === "work_parts" && Boolean(unsavedWorkDraft || unsavedPartDraft);
+
+  const unsavedDraftList = useMemo(() => {
+    const labels: string[] = [];
+    if (unsavedWorkDraft) labels.push(`работа «${unsavedWorkDraft}»`);
+    if (unsavedPartDraft) labels.push(`запчасть «${unsavedPartDraft}»`);
+    return labels.join(" и ");
+  }, [unsavedWorkDraft, unsavedPartDraft]);
+
+  const handleSelectTab = useCallback(
+    (nextTab: DetailTab) => {
+      if (nextTab === tab) return;
+      if (hasUnsavedWorkOrPartDraft && nextTab !== "work_parts") {
+        setPendingLeaveAction({ type: "tab", targetTab: nextTab });
+        return;
+      }
+      setTab(nextTab);
+    },
+    [tab, hasUnsavedWorkOrPartDraft],
+  );
+
+  const handleBackClick = useCallback(
+    (e: React.MouseEvent<HTMLAnchorElement>) => {
+      if (!hasUnsavedWorkOrPartDraft) return;
+      e.preventDefault();
+      setPendingLeaveAction({ type: "back" });
+    },
+    [hasUnsavedWorkOrPartDraft],
+  );
+
+  const handleConfirmLeaveWorkParts = useCallback(() => {
+    const action = pendingLeaveAction;
+    setPendingLeaveAction(null);
+    setUnsavedWorkDraft(null);
+    setUnsavedPartDraft(null);
+    if (!action) return;
+    if (action.type === "tab") {
+      setTab(action.targetTab);
+    } else if (action.type === "back") {
+      router.push("/repairs");
+    }
+  }, [pendingLeaveAction, router]);
+
+  useEffect(() => {
+    if (!hasUnsavedWorkOrPartDraft) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+  }, [hasUnsavedWorkOrPartDraft]);
+
+  const { data: detail, isLoading, isError, error, refetch: refetchRepair } = useRepair(params.id);
   const { data: works = [] } = useRepairWorks(params.id);
   const { data: parts = [] } = useRepairParts(params.id);
+  const { data: mastersData } = useRepairMasters();
   const { data: teamData } = useTeamMembers();
-  const teamMembers = teamData?.members ?? [];
+  const teamMembers: RepairMasterDTO[] = useMemo(() => {
+    if (mastersData && mastersData.length > 0) return mastersData;
+    return (teamData?.members ?? [])
+      .filter((m) => m.status === "active" && m.role !== "viewer")
+      .map((m) => ({
+        id: m.id,
+        fullName: m.fullName,
+        email: m.email,
+        phone: m.phone,
+        role: m.role,
+      }));
+  }, [mastersData, teamData]);
 
   const changeStatusMutation = useChangeRepairStatus();
   const updateMutation = useUpdateRepair();
+  const dictionariesQuery = useRepairDictionaries();
+  const dictionaries: ServiceDictionariesDTO = useMemo(
+    () =>
+      dictionariesQuery.data ?? {
+        types: [],
+        brands: [],
+        models: [],
+        accessories: [],
+        malfunctions: [],
+      },
+    [dictionariesQuery.data],
+  );
 
-  const [receiptOpen, setReceiptOpen] = useState(false);
-  const [workOrderOpen, setWorkOrderOpen] = useState(false);
-  const [invoiceCreateOpen, setInvoiceCreateOpen] = useState(false);
+  const { data: visiblePrintTemplates = [] } = usePrintTemplates({ visibleOnly: true });
+  const [printModalOpen, setPrintModalOpen] = useState(false);
+  const [printModalSlug, setPrintModalSlug] = useState<string>("work_order");
+  const [settingsDrawerOpen, setSettingsDrawerOpen] = useState(false);
+  const [contactPickerOpen, setContactPickerOpen] = useState(false);
+  const [companyPickerOpen, setCompanyPickerOpen] = useState(false);
+  const [partAddModalOpen, setPartAddModalOpen] = useState(false);
+
+  const openPrintTemplate = useCallback((slugOrId: string) => {
+    setPrintModalSlug(slugOrId);
+    setPrintModalOpen(true);
+  }, []);
 
   // История по серийному номеру оборудования
   const serialNumber = detail?.equipment?.serialNumber ?? "";
@@ -113,7 +220,27 @@ export default function RepairDetailPage() {
 
   // Состояние инлайн-редактирования карточки наряда
   const [isEditing, setIsEditing] = useState(false);
-  const [editForm, setEditForm] = useState({
+  const [editForm, setEditForm] = useState<{
+    customerName: string;
+    customerPhone: string;
+    customerEmail: string;
+    companyName: string;
+    companyInn: string;
+    dealTitle: string;
+    dealNote: string;
+    equipmentType: string;
+    equipmentBrand: string;
+    equipmentModel: string;
+    equipmentSerial: string;
+    packageContentsItems: string[];
+    appearance: string;
+    malfunctions: string[];
+    defectDescription: string;
+    priority: RepairPriority;
+    notes: string;
+    masterId: string;
+    estimatedCost: string;
+  }>({
     customerName: "",
     customerPhone: "",
     customerEmail: "",
@@ -125,15 +252,39 @@ export default function RepairDetailPage() {
     equipmentBrand: "",
     equipmentModel: "",
     equipmentSerial: "",
-    packageContents: "",
+    packageContentsItems: [],
     appearance: "",
+    malfunctions: [],
     defectDescription: "",
+    priority: "normal",
+    notes: "",
     masterId: "",
     estimatedCost: "0",
   });
 
+  const selectedBrandId = useMemo(() => {
+    if (!editForm.equipmentBrand) return undefined;
+    const found = dictionaries.brands.find(
+      (b) => b.name.toLowerCase() === editForm.equipmentBrand.trim().toLowerCase(),
+    );
+    return found?.id;
+  }, [dictionaries.brands, editForm.equipmentBrand]);
+
   const syncFormFromDetail = useCallback(() => {
     if (!detail) return;
+    const pkgItems =
+      Array.isArray(detail.equipment?.packageContentsItems) && detail.equipment.packageContentsItems.length > 0
+        ? detail.equipment.packageContentsItems
+        : detail.equipment?.packageContents
+          ? detail.equipment.packageContents.split(/,\s*/).map((s) => s.trim()).filter(Boolean)
+          : [];
+    const malfItems = Array.isArray(detail.malfunctions) ? detail.malfunctions.filter(Boolean) : [];
+    const rawDesc = (detail.defectDescription ?? "").trim();
+    const extraDesc =
+      malfItems.length > 0 && rawDesc === malfItems.join(", ").trim()
+        ? ""
+        : rawDesc;
+
     setEditForm({
       customerName: detail.customerName ?? "",
       customerPhone: detail.customerPhone ?? "",
@@ -146,9 +297,12 @@ export default function RepairDetailPage() {
       equipmentBrand: detail.equipment?.brand ?? "",
       equipmentModel: detail.equipment?.model ?? "",
       equipmentSerial: detail.equipment?.serialNumber ?? "",
-      packageContents: detail.equipment?.packageContents ?? "",
+      packageContentsItems: pkgItems,
       appearance: detail.equipment?.appearance ?? "",
-      defectDescription: detail.defectDescription ?? "",
+      malfunctions: malfItems,
+      defectDescription: extraDesc,
+      priority: detail.priority ?? "normal",
+      notes: detail.notes ?? "",
       masterId: detail.masterId ?? "",
       estimatedCost: String(detail.estimatedCost ?? 0),
     });
@@ -156,9 +310,6 @@ export default function RepairDetailPage() {
 
   useEffect(() => {
     if (detail && !isLoading) {
-      setReceiptOpen(false);
-      setWorkOrderOpen(false);
-      setInvoiceCreateOpen(false);
       syncFormFromDetail();
     }
   }, [detail, isLoading, syncFormFromDetail]);
@@ -175,26 +326,43 @@ export default function RepairDetailPage() {
 
   const handleSaveEdit = async () => {
     if (!detail) return;
+
+    const eqType = editForm.equipmentType.trim();
+    const eqBrand = editForm.equipmentBrand.trim();
+    const eqModel = editForm.equipmentModel.trim();
+    const trimmedDesc = editForm.defectDescription.trim();
+
+    if (!eqType || !eqBrand || !eqModel) {
+      toast.error("Укажите тип оборудования, бренд и модель");
+      return;
+    }
+
+    if (editForm.malfunctions.length === 0 && trimmedDesc.length === 0) {
+      toast.error("Укажите хотя бы одну заявленную неисправность или описание");
+      return;
+    }
+
     const estNum = parseFloat(editForm.estimatedCost);
+    const trimmedDealNote = editForm.dealNote.trim();
+    const prevDealNote = (detail.dealNote ?? "").trim();
 
     try {
       await updateMutation.mutateAsync({
         id: detail.id,
         payload: {
-          customer_name: editForm.customerName.trim() || undefined,
-          customer_phone: editForm.customerPhone.trim() || undefined,
-          customer_email: editForm.customerEmail.trim() || undefined,
-          company_name: editForm.companyName.trim() || undefined,
-          company_inn: editForm.companyInn.trim() || undefined,
           deal_title: editForm.dealTitle.trim() || undefined,
-          deal_note: editForm.dealNote.trim() || undefined,
-          equipment_type: editForm.equipmentType.trim() || undefined,
-          equipment_brand: editForm.equipmentBrand.trim() || undefined,
-          equipment_model: editForm.equipmentModel.trim() || undefined,
-          equipment_serial: editForm.equipmentSerial.trim() || undefined,
-          package_contents: editForm.packageContents.trim() || undefined,
-          appearance: editForm.appearance.trim() || undefined,
-          defect_description: editForm.defectDescription.trim() || undefined,
+          deal_note: trimmedDealNote !== prevDealNote ? trimmedDealNote : undefined,
+          equipment_type: eqType,
+          equipment_brand: eqBrand,
+          equipment_model: eqModel,
+          equipment_serial: editForm.equipmentSerial.trim(),
+          package_contents_items: editForm.packageContentsItems,
+          package_contents: editForm.packageContentsItems.join(", "),
+          appearance: editForm.appearance.trim(),
+          malfunctions: editForm.malfunctions,
+          defect_description: trimmedDesc,
+          priority: editForm.priority,
+          notes: editForm.notes.trim(),
           master_id: editForm.masterId || undefined,
           estimated_cost: !isNaN(estNum) && estNum >= 0 ? estNum : undefined,
         },
@@ -203,6 +371,78 @@ export default function RepairDetailPage() {
       setIsEditing(false);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Не удалось обновить наряд-заказ");
+    }
+  };
+
+  const handleMasterChange = async (newMasterId: string) => {
+    if (!detail) return;
+    const member = teamMembers.find((m) => m.id === newMasterId);
+    const masterName = member ? member.fullName : "";
+    try {
+      await updateMutation.mutateAsync({
+        id: detail.id,
+        payload: {
+          master_id: newMasterId || undefined,
+          master_name: masterName || undefined,
+        },
+      });
+      setEditForm((prev) => ({ ...prev, masterId: newMasterId }));
+      toast.success(member ? `Ответственный мастер: ${member.fullName}` : "Мастер снят с заказа");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Не удалось изменить мастера");
+    }
+  };
+
+  const handleSelectContact = async (c: {
+    id: string;
+    name: string;
+    phone: string;
+    email?: string | null;
+    companyId?: string | null;
+    companyName?: string | null;
+  }) => {
+    if (!detail) return;
+    try {
+      await updateMutation.mutateAsync({
+        id: detail.id,
+        payload: {
+          customer_id: c.id,
+        },
+      });
+      setEditForm((prev) => ({
+        ...prev,
+        customerName: c.name,
+        customerPhone: c.phone,
+        customerEmail: c.email ?? "",
+        companyName: c.companyName ?? prev.companyName,
+      }));
+      toast.success(`Клиент наряда изменён: ${c.name}`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Не удалось обновить клиента");
+    }
+  };
+
+  const handleSelectCompany = async (comp: {
+    id: string | null;
+    name: string | null;
+    inn: string | null;
+  }) => {
+    if (!detail) return;
+    try {
+      await updateMutation.mutateAsync({
+        id: detail.id,
+        payload: {
+          company_id: comp.id ?? "",
+        },
+      });
+      setEditForm((prev) => ({
+        ...prev,
+        companyName: comp.name ?? "",
+        companyInn: comp.inn ?? "",
+      }));
+      toast.success(comp.id ? `Компания наряда: ${comp.name}` : "Компания отвязана (физ. лицо)");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Не удалось обновить компанию");
     }
   };
 
@@ -246,6 +486,7 @@ export default function RepairDetailPage() {
         deal_note: detail.dealNote ?? null,
         deal_budget: detail.dealBudget ?? null,
         deal_stage_name: detail.dealStageName ?? null,
+        deal_payment_status: detail.dealPaymentStatus ?? detail.paymentStatus ?? "unpaid",
         company_id: detail.companyId ?? null,
         company_name: detail.companyName ?? null,
         company_inn: detail.companyInn ?? null,
@@ -253,17 +494,21 @@ export default function RepairDetailPage() {
         customer_phone: detail.customerPhone,
         customer_email: detail.customerEmail ?? null,
         customer_id: detail.customerId,
+        additional_contacts: detail.additionalContacts ?? [],
         equipment: {
           type: detail.equipment.type,
           brand: detail.equipment.brand,
           model: detail.equipment.model,
           serial_number: detail.equipment.serialNumber,
           package_contents: detail.equipment.packageContents,
+          package_contents_items: detail.equipment.packageContentsItems ?? [],
           appearance: detail.equipment.appearance,
         },
         defect_description: detail.defectDescription,
+        malfunctions: detail.malfunctions ?? [],
         defect_photos: detail.defectPhotos,
         status: detail.status,
+        payment_status: detail.paymentStatus || (detail.status === "issued" ? "paid" : "unpaid"),
         priority: detail.priority,
         master_id: detail.masterId,
         master_name: detail.masterName,
@@ -287,15 +532,22 @@ export default function RepairDetailPage() {
           description: w.description,
           master_name: w.masterName,
           master_id: w.masterId,
+          quantity: w.quantity ?? 1,
+          unit_price: w.unitPrice ?? (w.quantity && w.quantity > 0 ? w.cost / w.quantity : w.cost),
           cost: w.cost,
         })),
         parts_used: parts.map((p) => ({
           id: p.id,
+          warehouse_item_id: p.warehouseItemId ?? null,
+          status: p.status ?? "used",
           name: p.name,
           article: p.article,
           quantity: p.quantity,
           retail_price: p.retailPrice,
           cost_price: p.costPrice,
+          consumed_at: p.consumedAt ?? null,
+          cost_source: p.costSource ?? "manual",
+          batch_allocations: p.batchAllocations ?? [],
         })),
         nextStatus: detail.nextStatus,
         allowedTransitions: detail.allowedTransitions,
@@ -312,10 +564,6 @@ export default function RepairDetailPage() {
     }
     notFound();
   }
-
-  const workTotal = works.reduce((s, w) => s + w.cost, 0);
-  const partsRetail = parts.reduce((s, p) => s + p.retailPrice * p.quantity, 0);
-  const grandTotal = workTotal + partsRetail;
 
   if (isLoading || !ticket) {
     return (
@@ -341,14 +589,15 @@ export default function RepairDetailPage() {
           <div className="flex items-center gap-3">
             <Link
               href="/repairs"
+              onClick={handleBackClick}
               className="flex items-center gap-1.5 rounded-[8px] px-3 py-1.5 text-[13px] text-[#666666] hover:text-[#111111] hover:bg-[#fafafa] transition-colors"
             >
               <ChevronLeft className="h-4 w-4" />
               Назад
             </Link>
             <div className="h-4 w-px bg-[#e5e5e5]" />
-            <span className="text-[13px] font-mono tabular-nums font-semibold text-[#111111]">
-              №{ticket.ticket_number}
+            <span className="text-[13px] font-sans tabular-nums font-semibold text-[#111111]">
+              {formatOrderNumber(ticket.ticket_number)}
             </span>
             <span
               className={cn(
@@ -360,33 +609,58 @@ export default function RepairDetailPage() {
             </span>
           </div>
 
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setReceiptOpen(true)}
-              className="flex items-center gap-1.5 rounded-[8px] border border-[#e5e5e5] bg-white px-3 py-1.5 text-xs font-medium text-[#111111] shadow-2xs hover:bg-[#fafafa] transition-colors cursor-pointer"
-            >
-              <Printer className="h-3.5 w-3.5 text-[#666666]" />
-              Акт приемки
-            </button>
-            <button
-              type="button"
-              onClick={() => setWorkOrderOpen(true)}
-              className="flex items-center gap-1.5 rounded-[8px] border border-[#e5e5e5] bg-white px-3 py-1.5 text-xs font-medium text-[#111111] shadow-2xs hover:bg-[#fafafa] transition-colors cursor-pointer"
-            >
-              <Printer className="h-3.5 w-3.5 text-[#666666]" />
-              Акт выполненных работ
-            </button>
-            {hasFinance && (
-              <button
-                type="button"
-                onClick={() => setInvoiceCreateOpen(true)}
-                className="flex items-center gap-1.5 rounded-[8px] border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-700 hover:bg-emerald-100 transition-colors cursor-pointer"
-              >
-                <Receipt className="h-3.5 w-3.5" />
-                Создать счёт
-              </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {visiblePrintTemplates.length > 0 ? (
+              visiblePrintTemplates.map((tpl) => (
+                <button
+                  key={tpl.id}
+                  type="button"
+                  onClick={() => openPrintTemplate(tpl.slug || tpl.id)}
+                  title={tpl.name}
+                  className="flex items-center gap-1.5 rounded-[8px] border border-[#e5e5e5] bg-white px-3 py-1.5 text-xs font-medium text-[#111111] shadow-2xs hover:bg-[#fafafa] hover:border-[#cccccc] transition-colors cursor-pointer max-w-[240px]"
+                >
+                  <Printer className="h-3.5 w-3.5 text-[#666666] shrink-0" />
+                  <span className="truncate">{tpl.name}</span>
+                </button>
+              ))
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => openPrintTemplate("work_order")}
+                  className="flex items-center gap-1.5 rounded-[8px] border border-[#e5e5e5] bg-white px-3 py-1.5 text-xs font-medium text-[#111111] shadow-2xs hover:bg-[#fafafa] transition-colors cursor-pointer"
+                >
+                  <Printer className="h-3.5 w-3.5 text-[#666666]" />
+                  Акт приема-передачи
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openPrintTemplate("completion_act")}
+                  className="flex items-center gap-1.5 rounded-[8px] border border-[#e5e5e5] bg-white px-3 py-1.5 text-xs font-medium text-[#111111] shadow-2xs hover:bg-[#fafafa] transition-colors cursor-pointer"
+                >
+                  <Printer className="h-3.5 w-3.5 text-[#666666]" />
+                  Акт выполненных работ
+                </button>
+              </>
             )}
+            <button
+              type="button"
+              onClick={() => setPartAddModalOpen(true)}
+              className="flex items-center gap-1.5 rounded-[8px] bg-[#4a38f5] px-3 py-1.5 text-xs font-semibold text-white shadow-2xs hover:bg-[#3d2ee0] transition-colors cursor-pointer"
+              title="Добавить запчасть в наряд"
+            >
+              <PackagePlus className="h-3.5 w-3.5" />
+              Добавить запчасть
+            </button>
+            <button
+              type="button"
+              onClick={() => setSettingsDrawerOpen(true)}
+              className="flex items-center gap-1.5 rounded-[8px] border border-[#e5e5e5] bg-white px-3 py-1.5 text-xs font-medium text-[#666666] shadow-2xs hover:text-[#4a38f5] hover:bg-[#fafafa] transition-colors cursor-pointer"
+              title="Настройки шаблонов и реквизитов"
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5 text-[#4a38f5]" />
+              Настроить
+            </button>
             {ticket.status === "ready" && (
               <button
                 type="button"
@@ -458,9 +732,20 @@ export default function RepairDetailPage() {
 
             {/* Client & Company Card */}
             <div className="rounded-[8px] border border-[#e5e5e5] bg-white p-3.5 shadow-2xs space-y-3">
-              <span className="text-[11px] font-semibold text-[#888888] uppercase tracking-wider">
-                Клиент и компания
-              </span>
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold text-[#888888] uppercase tracking-wider">
+                  Клиент и компания
+                </span>
+                {!isEditing && (
+                  <button
+                    type="button"
+                    onClick={() => setContactPickerOpen(true)}
+                    className="text-[11px] font-medium text-[#4a38f5] hover:underline cursor-pointer"
+                  >
+                    Сменить
+                  </button>
+                )}
+              </div>
 
               {!isEditing ? (
                 <div className="space-y-2.5">
@@ -469,12 +754,23 @@ export default function RepairDetailPage() {
                       {ticket.customer_name ? ticket.customer_name[0] : "К"}
                     </div>
                     <div className="min-w-0 flex-1">
-                      <p className="text-[13px] font-semibold text-[#111111] truncate">
-                        {ticket.customer_name}
-                      </p>
+                      {ticket.customer_id ? (
+                        <Link
+                          href={`/crm/contacts?record=${ticket.customer_id}`}
+                          className="text-[13px] font-semibold text-[#111111] hover:text-[#4a38f5] hover:underline inline-flex items-center gap-1 group truncate max-w-full"
+                          title="Открыть карточку контакта в CRM"
+                        >
+                          <span className="truncate">{ticket.customer_name}</span>
+                          <ExternalLink className="h-3 w-3 opacity-0 group-hover:opacity-100 text-[#4a38f5] shrink-0 transition-opacity" />
+                        </Link>
+                      ) : (
+                        <p className="text-[13px] font-semibold text-[#111111] truncate">
+                          {ticket.customer_name}
+                        </p>
+                      )}
                       <div className="flex items-center gap-1.5 text-xs text-[#666666]">
                         <Phone className="h-3 w-3 text-[#888888]" />
-                        <span>{ticket.customer_phone}</span>
+                        <span className="font-mono">{ticket.customer_phone}</span>
                       </div>
                       {ticket.customer_email && (
                         <div className="flex items-center gap-1.5 text-xs text-[#666666] truncate mt-0.5">
@@ -487,9 +783,30 @@ export default function RepairDetailPage() {
 
                   {ticket.company_name ? (
                     <div className="mt-2 rounded-[6px] border border-[#f0f0f0] bg-[#fafafa] p-2 text-xs">
-                      <div className="flex items-center gap-1.5 font-medium text-[#111111]">
-                        <Building2 className="h-3.5 w-3.5 text-[#666666]" />
-                        <span className="truncate">{ticket.company_name}</span>
+                      <div className="flex items-center justify-between font-medium text-[#111111]">
+                        {ticket.company_id ? (
+                          <Link
+                            href={`/crm/companies?record=${ticket.company_id}`}
+                            className="flex items-center gap-1.5 truncate hover:text-[#4a38f5] hover:underline group"
+                            title="Открыть компанию в CRM"
+                          >
+                            <Building2 className="h-3.5 w-3.5 text-[#666666] shrink-0" />
+                            <span className="truncate group-hover:text-[#4a38f5]">{ticket.company_name}</span>
+                            <ExternalLink className="h-2.5 w-2.5 opacity-0 group-hover:opacity-100 text-[#4a38f5] shrink-0 transition-opacity" />
+                          </Link>
+                        ) : (
+                          <div className="flex items-center gap-1.5 truncate">
+                            <Building2 className="h-3.5 w-3.5 text-[#666666] shrink-0" />
+                            <span className="truncate">{ticket.company_name}</span>
+                          </div>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setCompanyPickerOpen(true)}
+                          className="text-[11px] font-medium text-[#4a38f5] hover:underline cursor-pointer shrink-0 ml-2"
+                        >
+                          Сменить
+                        </button>
                       </div>
                       {ticket.company_inn && (
                         <p className="mt-0.5 text-[11px] text-[#666666] font-mono">
@@ -498,58 +815,64 @@ export default function RepairDetailPage() {
                       )}
                     </div>
                   ) : (
-                    <p className="text-[11px] text-[#888888]">Физ. лицо (без компании)</p>
+                    <div className="mt-2 flex items-center justify-between text-xs pt-1 border-t border-[#f0f0f0]">
+                      <p className="text-[11px] text-[#888888]">Физ. лицо (без компании)</p>
+                      <button
+                        type="button"
+                        onClick={() => setCompanyPickerOpen(true)}
+                        className="text-[11px] font-medium text-[#4a38f5] hover:underline cursor-pointer"
+                      >
+                        Привязать юр. лицо
+                      </button>
+                    </div>
                   )}
                 </div>
               ) : (
-                <div className="space-y-2 text-xs">
-                  <div>
-                    <label className="text-[11px] text-[#666666] mb-0.5 block">ФИО клиента *</label>
-                    <input
-                      type="text"
-                      value={editForm.customerName}
-                      onChange={(e) => setEditForm((prev) => ({ ...prev, customerName: e.target.value }))}
-                      className="w-full rounded-[6px] border border-[#e5e5e5] bg-white px-2.5 py-1 text-xs text-[#111111] focus:border-[#4a38f5] focus:outline-none"
-                    />
+                <div className="space-y-3 text-xs">
+                  {/* Customer in Edit Mode */}
+                  <div className="rounded-[6px] border border-[#e5e5e5] bg-[#fafafa] p-2.5 space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-semibold text-[#888888] uppercase tracking-wider">
+                        Клиент
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setContactPickerOpen(true)}
+                        className="text-[11px] font-medium text-[#4a38f5] hover:underline cursor-pointer"
+                      >
+                        Выбрать из CRM
+                      </button>
+                    </div>
+                    <p className="font-semibold text-[#111111]">{editForm.customerName || ticket.customer_name}</p>
+                    <p className="text-[11px] text-[#666666] font-mono">{editForm.customerPhone || ticket.customer_phone}</p>
                   </div>
-                  <div>
-                    <label className="text-[11px] text-[#666666] mb-0.5 block">Телефон *</label>
-                    <input
-                      type="text"
-                      value={editForm.customerPhone}
-                      onChange={(e) => setEditForm((prev) => ({ ...prev, customerPhone: e.target.value }))}
-                      className="w-full rounded-[6px] border border-[#e5e5e5] bg-white px-2.5 py-1 text-xs text-[#111111] focus:border-[#4a38f5] focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label className="text-[11px] text-[#666666] mb-0.5 block">Email</label>
-                    <input
-                      type="email"
-                      value={editForm.customerEmail}
-                      onChange={(e) => setEditForm((prev) => ({ ...prev, customerEmail: e.target.value }))}
-                      placeholder="client@mail.ru"
-                      className="w-full rounded-[6px] border border-[#e5e5e5] bg-white px-2.5 py-1 text-xs text-[#111111] focus:border-[#4a38f5] focus:outline-none"
-                    />
-                  </div>
-                  <div className="border-t border-[#f0f0f0] pt-2">
-                    <label className="text-[11px] text-[#666666] mb-0.5 block">Компания</label>
-                    <input
-                      type="text"
-                      value={editForm.companyName}
-                      onChange={(e) => setEditForm((prev) => ({ ...prev, companyName: e.target.value }))}
-                      placeholder="ООО «Ромашка»"
-                      className="w-full rounded-[6px] border border-[#e5e5e5] bg-white px-2.5 py-1 text-xs text-[#111111] focus:border-[#4a38f5] focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label className="text-[11px] text-[#666666] mb-0.5 block">ИНН компании</label>
-                    <input
-                      type="text"
-                      value={editForm.companyInn}
-                      onChange={(e) => setEditForm((prev) => ({ ...prev, companyInn: e.target.value }))}
-                      placeholder="10-12 цифр"
-                      className="w-full rounded-[6px] border border-[#e5e5e5] bg-white px-2.5 py-1 text-xs text-[#111111] focus:border-[#4a38f5] focus:outline-none font-mono"
-                    />
+
+                  {/* Company in Edit Mode */}
+                  <div className="rounded-[6px] border border-[#e5e5e5] bg-[#fafafa] p-2.5 space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-semibold text-[#888888] uppercase tracking-wider">
+                        Компания
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setCompanyPickerOpen(true)}
+                        className="text-[11px] font-medium text-[#4a38f5] hover:underline cursor-pointer"
+                      >
+                        Выбрать / Сменить
+                      </button>
+                    </div>
+                    {editForm.companyName || ticket.company_name ? (
+                      <div>
+                        <p className="font-semibold text-[#111111]">{editForm.companyName || ticket.company_name}</p>
+                        {(editForm.companyInn || ticket.company_inn) && (
+                          <p className="text-[11px] text-[#666666] font-mono">
+                            ИНН: {editForm.companyInn || ticket.company_inn}
+                          </p>
+                        )}
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-[#888888]">Физ. лицо (без компании)</p>
+                    )}
                   </div>
                 </div>
               )}
@@ -565,12 +888,24 @@ export default function RepairDetailPage() {
                 <div className="space-y-2">
                   {ticket.deal_title ? (
                     <div>
-                      <div className="inline-flex items-center gap-1.5 rounded-[4px] bg-[#4a38f5]/10 border border-[#4a38f5]/20 px-2 py-0.5 text-xs font-medium text-[#4a38f5]">
-                        <Briefcase className="h-3 w-3" />
-                        <span className="truncate">{ticket.deal_title}</span>
-                      </div>
+                      {ticket.deal_id ? (
+                        <Link
+                          href={`/crm/deals?record=${ticket.deal_id}`}
+                          className="inline-flex items-center gap-1.5 rounded-[4px] bg-[#4a38f5]/10 border border-[#4a38f5]/20 px-2 py-0.5 text-xs font-medium text-[#4a38f5] hover:bg-[#4a38f5]/20 transition-colors group"
+                          title="Открыть сделку в CRM"
+                        >
+                          <Briefcase className="h-3 w-3 shrink-0" />
+                          <span className="truncate">{ticket.deal_title}</span>
+                          <ExternalLink className="h-2.5 w-2.5 opacity-0 group-hover:opacity-100 transition-opacity shrink-0" />
+                        </Link>
+                      ) : (
+                        <div className="inline-flex items-center gap-1.5 rounded-[4px] bg-[#4a38f5]/10 border border-[#4a38f5]/20 px-2 py-0.5 text-xs font-medium text-[#4a38f5]">
+                          <Briefcase className="h-3 w-3 shrink-0" />
+                          <span className="truncate">{ticket.deal_title}</span>
+                        </div>
+                      )}
 
-                      <div className="flex items-center gap-2 mt-2 text-xs text-[#666666]">
+                      <div className="flex flex-wrap items-center gap-1.5 mt-2 text-xs text-[#666666]">
                         {ticket.deal_stage_name && (
                           <span className="rounded bg-[#f0f0f0] px-1.5 py-0.5 text-[11px] text-[#666666]">
                             {ticket.deal_stage_name}
@@ -581,6 +916,23 @@ export default function RepairDetailPage() {
                             {formatCost(ticket.deal_budget)}
                           </span>
                         )}
+                        <StatusBadge
+                          variant={
+                            ticket.deal_payment_status === "paid"
+                              ? "success"
+                              : ticket.deal_payment_status === "invoiced"
+                                ? "warning"
+                                : "neutral"
+                          }
+                          size="sm"
+                          withDot
+                        >
+                          {ticket.deal_payment_status === "paid"
+                            ? "Оплачен"
+                            : ticket.deal_payment_status === "invoiced"
+                              ? "Выставлен счет"
+                              : "Не оплачен"}
+                        </StatusBadge>
                       </div>
                     </div>
                   ) : (
@@ -589,8 +941,17 @@ export default function RepairDetailPage() {
 
                   {ticket.deal_note && (
                     <div className="rounded-[4px] border border-[#fef08a] bg-[#fefce8] p-2 text-xs text-[#854d0e] leading-relaxed">
-                      <div className="font-medium text-[11px] text-[#854d0e]/80 uppercase mb-0.5">
-                        Заметка к сделке
+                      <div className="flex items-center justify-between mb-0.5">
+                        <span className="font-medium text-[11px] text-[#854d0e]/80 uppercase">
+                          Заметка к сделке
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleSelectTab("notes")}
+                          className="text-[10px] text-[#854d0e] hover:underline cursor-pointer"
+                        >
+                          Все заметки
+                        </button>
                       </div>
                       {ticket.deal_note}
                     </div>
@@ -643,10 +1004,30 @@ export default function RepairDetailPage() {
                     </span>
                   </div>
                   <div className="text-[#666666]">
-                    Комплектация:{" "}
-                    <span className="text-[#111111]">
-                      {ticket.equipment.package_contents || "Без комплекта"}
-                    </span>
+                    <span>Комплектация: </span>
+                    {(() => {
+                      const items =
+                        ticket.equipment.package_contents_items && ticket.equipment.package_contents_items.length > 0
+                          ? ticket.equipment.package_contents_items
+                          : ticket.equipment.package_contents
+                            ? ticket.equipment.package_contents.split(/,\s*/).map((s) => s.trim()).filter(Boolean)
+                            : [];
+                      if (items.length === 0) {
+                        return <span className="text-[#111111]">Без комплекта</span>;
+                      }
+                      return (
+                        <div className="mt-1 flex flex-wrap gap-1">
+                          {items.map((item) => (
+                            <span
+                              key={item}
+                              className="inline-flex items-center rounded-[4px] border border-[#e5e5e5] bg-[#fbfbfb] px-1.5 py-0.5 text-[11px] font-medium text-[#111111]"
+                            >
+                              {item}
+                            </span>
+                          ))}
+                        </div>
+                      );
+                    })()}
                   </div>
                   <div className="text-[#666666]">
                     Внешний вид:{" "}
@@ -656,159 +1037,256 @@ export default function RepairDetailPage() {
                   </div>
                 </div>
               ) : (
-                <div className="space-y-2 text-xs">
+                <div className="space-y-2.5 text-xs">
+                  <DictionarySelectField
+                    label="Тип оборудования"
+                    required
+                    icon={Smartphone}
+                    category="type"
+                    mode="single"
+                    placeholder="Выберите тип..."
+                    items={dictionaries.types}
+                    value={editForm.equipmentType}
+                    onChange={(val) =>
+                      setEditForm((prev) => ({ ...prev, equipmentType: (val as string) || "" }))
+                    }
+                  />
+                  <DictionarySelectField
+                    label="Бренд"
+                    required
+                    icon={Tag}
+                    category="brand"
+                    mode="single"
+                    placeholder="Выберите бренд..."
+                    items={dictionaries.brands}
+                    value={editForm.equipmentBrand}
+                    onChange={(val) => {
+                      const nextBrand = (val as string) || "";
+                      setEditForm((prev) => {
+                        const isDifferent =
+                          nextBrand.trim().toLowerCase() !== prev.equipmentBrand.trim().toLowerCase();
+                        return {
+                          ...prev,
+                          equipmentBrand: nextBrand,
+                          equipmentModel: isDifferent ? "" : prev.equipmentModel,
+                        };
+                      });
+                    }}
+                  />
+                  <DictionarySelectField
+                    label="Модель"
+                    required
+                    icon={Layers}
+                    category="model"
+                    brandName={editForm.equipmentBrand}
+                    brandId={selectedBrandId}
+                    mode="single"
+                    placeholder={editForm.equipmentBrand ? "Выберите модель..." : "Сначала выберите бренд"}
+                    items={dictionaries.models}
+                    value={editForm.equipmentModel}
+                    onChange={(val) =>
+                      setEditForm((prev) => ({ ...prev, equipmentModel: (val as string) || "" }))
+                    }
+                  />
                   <div>
-                    <label className="text-[11px] text-[#666666] mb-0.5 block">Тип устройства</label>
-                    <select
-                      value={editForm.equipmentType}
-                      onChange={(e) => setEditForm((prev) => ({ ...prev, equipmentType: e.target.value }))}
-                      className="w-full rounded-[6px] border border-[#e5e5e5] bg-white px-2.5 py-1 text-xs text-[#111111] focus:border-[#4a38f5] focus:outline-none"
-                    >
-                      <option value="">Выберите тип...</option>
-                      {EQUIPMENT_TYPES.map((t) => (
-                        <option key={t} value={t}>
-                          {t}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    <div>
-                      <label className="text-[11px] text-[#666666] mb-0.5 block">Бренд</label>
-                      <input
-                        type="text"
-                        value={editForm.equipmentBrand}
-                        onChange={(e) => setEditForm((prev) => ({ ...prev, equipmentBrand: e.target.value }))}
-                        className="w-full rounded-[6px] border border-[#e5e5e5] bg-white px-2.5 py-1 text-xs text-[#111111] focus:border-[#4a38f5] focus:outline-none"
-                      />
-                    </div>
-                    <div>
-                      <label className="text-[11px] text-[#666666] mb-0.5 block">Модель</label>
-                      <input
-                        type="text"
-                        value={editForm.equipmentModel}
-                        onChange={(e) => setEditForm((prev) => ({ ...prev, equipmentModel: e.target.value }))}
-                        className="w-full rounded-[6px] border border-[#e5e5e5] bg-white px-2.5 py-1 text-xs text-[#111111] focus:border-[#4a38f5] focus:outline-none"
-                      />
-                    </div>
-                  </div>
-                  <div>
-                    <label className="text-[11px] text-[#666666] mb-0.5 block">Серийный номер (S/N)</label>
+                    <label className="text-xs font-medium text-slate-700 mb-1 block">Серийный номер (S/N)</label>
                     <input
                       type="text"
+                      placeholder="S/N или IMEI..."
                       value={editForm.equipmentSerial}
                       onChange={(e) => setEditForm((prev) => ({ ...prev, equipmentSerial: e.target.value }))}
-                      className="w-full rounded-[6px] border border-[#e5e5e5] bg-white px-2.5 py-1 text-xs text-[#111111] focus:border-[#4a38f5] focus:outline-none font-mono"
+                      className="h-9 w-full rounded-lg border border-[#e5e5e5] bg-white px-3 text-xs text-[#111111] placeholder:text-slate-400 focus:border-[#4a38f5] focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/20 font-mono tabular-nums"
                     />
                   </div>
+                  <DictionarySelectField
+                    label="Комплектация"
+                    icon={Cpu}
+                    category="accessory"
+                    mode="multi"
+                    placeholder="Выберите или добавьте комплектующие..."
+                    items={dictionaries.accessories}
+                    value={editForm.packageContentsItems}
+                    onChange={(val) =>
+                      setEditForm((prev) => ({ ...prev, packageContentsItems: val as string[] }))
+                    }
+                  />
                   <div>
-                    <label className="text-[11px] text-[#666666] mb-0.5 block">Комплектация</label>
+                    <label className="text-xs font-medium text-slate-700 mb-1 block">Внешний вид</label>
                     <input
                       type="text"
-                      value={editForm.packageContents}
-                      onChange={(e) => setEditForm((prev) => ({ ...prev, packageContents: e.target.value }))}
-                      className="w-full rounded-[6px] border border-[#e5e5e5] bg-white px-2.5 py-1 text-xs text-[#111111] focus:border-[#4a38f5] focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label className="text-[11px] text-[#666666] mb-0.5 block">Внешний вид</label>
-                    <input
-                      type="text"
+                      placeholder="Б/У, потертости корпуса, без повреждений..."
                       value={editForm.appearance}
                       onChange={(e) => setEditForm((prev) => ({ ...prev, appearance: e.target.value }))}
-                      className="w-full rounded-[6px] border border-[#e5e5e5] bg-white px-2.5 py-1 text-xs text-[#111111] focus:border-[#4a38f5] focus:outline-none"
+                      className="h-9 w-full rounded-lg border border-[#e5e5e5] bg-white px-3 text-xs text-[#111111] placeholder:text-slate-400 focus:border-[#4a38f5] focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/20"
                     />
                   </div>
-                </div>
-              )}
-            </div>
-
-            {/* Master Assignment Card */}
-            <div className="rounded-[8px] border border-[#e5e5e5] bg-white p-3.5 shadow-2xs">
-              <span className="text-[11px] font-semibold text-[#888888] uppercase tracking-wider block mb-2">
-                Ответственный мастер
-              </span>
-
-              {!isEditing ? (
-                <div className="flex items-center gap-2">
-                  <User className="h-4 w-4 text-[#888888]" />
-                  <span className="text-xs font-medium text-[#111111]">
-                    {ticket.master_name || "Не назначен"}
-                  </span>
-                </div>
-              ) : (
-                <select
-                  value={editForm.masterId}
-                  onChange={(e) => setEditForm((prev) => ({ ...prev, masterId: e.target.value }))}
-                  className="w-full rounded-[6px] border border-[#e5e5e5] bg-white px-2.5 py-1 text-xs text-[#111111] focus:border-[#4a38f5] focus:outline-none"
-                >
-                  <option value="">Не назначен</option>
-                  {teamMembers.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.fullName}
-                    </option>
-                  ))}
-                </select>
-              )}
-            </div>
-
-            {/* Cost Card */}
-            <div className="rounded-[8px] border border-[#e5e5e5] bg-white p-3.5 shadow-2xs space-y-2">
-              <span className="text-[11px] font-semibold text-[#888888] uppercase tracking-wider block">
-                Финансы заказа
-              </span>
-
-              {!isEditing ? (
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="text-[#666666]">Предв. стоимость</span>
-                    <span className="font-semibold text-[#111111] tabular-nums font-mono">
-                      {formatCost(ticket.estimated_cost)}
-                    </span>
-                  </div>
-                  {grandTotal > 0 && (
-                    <div className="flex items-center justify-between border-t border-[#f0f0f0] pt-2 text-xs">
-                      <span className="text-[#666666]">Итого по наряду</span>
-                      <span className="font-bold text-[#111111] tabular-nums font-mono text-[13px]">
-                        {formatCost(grandTotal)}
-                      </span>
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <div>
-                  <label className="text-[11px] text-[#666666] mb-0.5 block">
-                    Предварительная стоимость (₽)
-                  </label>
-                  <input
-                    type="number"
-                    min={0}
-                    value={editForm.estimatedCost}
-                    onChange={(e) => setEditForm((prev) => ({ ...prev, estimatedCost: e.target.value }))}
-                    className="w-full rounded-[6px] border border-[#e5e5e5] bg-white px-2.5 py-1 text-xs text-[#111111] focus:border-[#4a38f5] focus:outline-none font-mono"
-                  />
                 </div>
               )}
             </div>
 
             {/* Defect Description Card */}
-            <div className="rounded-[8px] border border-[#e5e5e5] bg-white p-3.5 shadow-2xs space-y-2">
+            <div className="rounded-[8px] border border-[#e5e5e5] bg-white p-3.5 shadow-2xs space-y-2.5">
               <span className="text-[11px] font-semibold text-[#888888] uppercase tracking-wider block">
                 Неисправность со слов клиента
               </span>
 
               {!isEditing ? (
-                <p className="text-xs text-[#111111] leading-relaxed whitespace-pre-wrap">
-                  {ticket.defect_description || "Описание не указано."}
-                </p>
+                <div className="space-y-2">
+                  {ticket.malfunctions && ticket.malfunctions.length > 0 && (
+                    <div className="flex flex-wrap gap-1">
+                      {ticket.malfunctions.map((m) => (
+                        <span
+                          key={m}
+                          className="inline-flex items-center rounded-[4px] border border-[#4a38f5]/20 bg-[#4a38f5]/5 px-2 py-0.5 text-[11px] font-medium text-[#4a38f5]"
+                        >
+                          {m}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  {(() => {
+                    const malfJoined = (ticket.malfunctions ?? []).join(", ").trim();
+                    const desc = (ticket.defect_description ?? "").trim();
+                    const showDesc = desc && desc !== malfJoined;
+                    if (showDesc) {
+                      return (
+                        <p className="text-xs text-[#111111] leading-relaxed whitespace-pre-wrap">
+                          {desc}
+                        </p>
+                      );
+                    }
+                    if (!ticket.malfunctions || ticket.malfunctions.length === 0) {
+                      return (
+                        <p className="text-xs text-[#888888]">
+                          Описание не указано.
+                        </p>
+                      );
+                    }
+                    return null;
+                  })()}
+                </div>
               ) : (
-                <textarea
-                  rows={3}
-                  value={editForm.defectDescription}
-                  onChange={(e) => setEditForm((prev) => ({ ...prev, defectDescription: e.target.value }))}
-                  className="w-full rounded-[6px] border border-[#e5e5e5] bg-white px-2.5 py-1 text-xs text-[#111111] focus:border-[#4a38f5] focus:outline-none resize-none leading-relaxed"
-                />
+                <div className="space-y-2.5">
+                  <DictionarySelectField
+                    label="Заявленные неисправности"
+                    required
+                    icon={Bug}
+                    category="malfunction"
+                    mode="multi"
+                    placeholder="Выберите неисправности..."
+                    items={dictionaries.malfunctions}
+                    value={editForm.malfunctions}
+                    onChange={(val) =>
+                      setEditForm((prev) => ({ ...prev, malfunctions: val as string[] }))
+                    }
+                  />
+                  <div>
+                    <label className="text-xs font-medium text-slate-700 mb-1 block">
+                      Дополнительное описание
+                    </label>
+                    <textarea
+                      rows={3}
+                      placeholder="Подробности со слов клиента..."
+                      value={editForm.defectDescription}
+                      onChange={(e) => setEditForm((prev) => ({ ...prev, defectDescription: e.target.value }))}
+                      className="w-full rounded-lg border border-[#e5e5e5] bg-white px-3 py-2 text-xs text-[#111111] placeholder:text-slate-400 focus:border-[#4a38f5] focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/20 resize-none leading-relaxed"
+                    />
+                  </div>
+                </div>
               )}
+            </div>
+
+            {/* Master Assignment, Priority & Notes Card */}
+            <div className="rounded-[8px] border border-[#e5e5e5] bg-white p-3.5 shadow-2xs space-y-3">
+              <div className="space-y-1.5">
+                <span className="text-[11px] font-semibold text-[#888888] uppercase tracking-wider block">
+                  Ответственный мастер
+                </span>
+                <div className="flex items-center gap-2">
+                  <User className="h-4 w-4 text-[#888888] shrink-0" />
+                  <select
+                    value={isEditing ? editForm.masterId : (ticket.master_id ?? "")}
+                    onChange={(e) => {
+                      const newId = e.target.value;
+                      if (isEditing) {
+                        setEditForm((prev) => ({ ...prev, masterId: newId }));
+                      } else {
+                        handleMasterChange(newId);
+                      }
+                    }}
+                    disabled={updateMutation.isPending}
+                    className="h-8 w-full rounded-[6px] border border-[#e5e5e5] bg-white px-2 text-xs font-medium text-[#111111] hover:border-[#cccccc] focus:border-[#4a38f5] focus:outline-none cursor-pointer transition-colors"
+                  >
+                    <option value="">Не назначен</option>
+                    {teamMembers.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.fullName}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="pt-2.5 border-t border-[#f0f0f0] space-y-1.5">
+                <span className="text-[11px] font-semibold text-[#888888] uppercase tracking-wider flex items-center gap-1">
+                  <Flag className="h-3 w-3 text-[#888888]" />
+                  Приоритет
+                </span>
+                {!isEditing ? (
+                  <span
+                    className={cn(
+                      "inline-flex items-center text-xs font-medium",
+                      ticket.priority === "urgent"
+                        ? "text-rose-600"
+                        : ticket.priority === "high"
+                          ? "text-amber-600"
+                          : ticket.priority === "low"
+                            ? "text-[#888888]"
+                            : "text-[#111111]",
+                    )}
+                  >
+                    {ticket.priority === "urgent"
+                      ? "Срочный"
+                      : ticket.priority === "high"
+                        ? "Высокий"
+                        : ticket.priority === "low"
+                          ? "Низкий"
+                          : "Обычный"}
+                  </span>
+                ) : (
+                  <select
+                    value={editForm.priority}
+                    onChange={(e) =>
+                      setEditForm((prev) => ({ ...prev, priority: e.target.value as RepairPriority }))
+                    }
+                    className="h-8 w-full rounded-[6px] border border-[#e5e5e5] bg-white px-2 text-xs font-medium text-[#111111] focus:border-[#4a38f5] focus:outline-none cursor-pointer"
+                  >
+                    <option value="low">Низкий</option>
+                    <option value="normal">Обычный</option>
+                    <option value="high">Высокий</option>
+                    <option value="urgent">Срочный</option>
+                  </select>
+                )}
+              </div>
+
+              <div className="pt-2.5 border-t border-[#f0f0f0] space-y-1.5">
+                <span className="text-[11px] font-semibold text-[#888888] uppercase tracking-wider block">
+                  Примечания к наряду
+                </span>
+                {!isEditing ? (
+                  <p className="text-xs text-[#111111] leading-relaxed whitespace-pre-wrap">
+                    {ticket.notes || <span className="text-[#888888]">Примечания не указаны</span>}
+                  </p>
+                ) : (
+                  <textarea
+                    rows={2}
+                    placeholder="Дополнительные пожелания клиента..."
+                    value={editForm.notes}
+                    onChange={(e) => setEditForm((prev) => ({ ...prev, notes: e.target.value }))}
+                    className="w-full rounded-lg border border-[#e5e5e5] bg-white px-3 py-2 text-xs text-[#111111] placeholder:text-slate-400 focus:border-[#4a38f5] focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/20 resize-none leading-relaxed"
+                  />
+                )}
+              </div>
             </div>
           </div>
 
@@ -821,7 +1299,7 @@ export default function RepairDetailPage() {
                   <button
                     key={t.key}
                     type="button"
-                    onClick={() => setTab(t.key)}
+                    onClick={() => handleSelectTab(t.key)}
                     className={cn(
                       "flex items-center gap-1.5 rounded-[8px] px-3 py-2 text-xs font-medium transition-colors cursor-pointer",
                       tab === t.key
@@ -837,29 +1315,250 @@ export default function RepairDetailPage() {
             </div>
 
             <div className="flex-1 overflow-y-auto p-6 space-y-6 bg-[#fbfbfb]">
-              {/* Вкладка 1: Данные заказа */}
+              {/* Вкладка 1: Данные заказа — 4 информативных блока */}
               {tab === "details" && (
-                <div className="space-y-4">
-                  <div className="text-sm text-[#111111] leading-relaxed whitespace-pre-wrap">
-                    {ticket.notes || "Дополнительных примечаний нет."}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                  {/* Блок 1: Сроки и статус выполнения */}
+                  <div className="rounded-[8px] border border-[#e5e5e5] bg-white p-5 shadow-2xs space-y-4">
+                    <div className="flex items-center justify-between pb-3 border-b border-[#f0f0f0]">
+                      <div className="flex items-center gap-2">
+                        <Clock className="h-4 w-4 text-[#4a38f5]" />
+                        <h3 className="text-[13px] font-semibold text-[#111111]">
+                          Сроки и статус выполнения
+                        </h3>
+                      </div>
+                      <span
+                        className={cn(
+                          "inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium",
+                          getRepairStatusColors(ticket.status),
+                        )}
+                      >
+                        {getRepairStatusLabel(ticket.status)}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                      <div className="rounded-[6px] bg-[#fafafa] p-2.5 border border-[#f0f0f0]">
+                        <span className="text-[#888888] block text-[11px] mb-1">Принят в сервис</span>
+                        <span className="font-medium text-[#111111]">{formatDate(ticket.received_at)}</span>
+                      </div>
+                      <div className="rounded-[6px] bg-[#fafafa] p-2.5 border border-[#f0f0f0]">
+                        <span className="text-[#888888] block text-[11px] mb-1">Завершение ремонта</span>
+                        <span className="font-medium text-[#111111]">
+                          {ticket.completed_at ? formatDate(ticket.completed_at) : "В процессе"}
+                        </span>
+                      </div>
+                      <div className="rounded-[6px] bg-[#fafafa] p-2.5 border border-[#f0f0f0]">
+                        <span className="text-[#888888] block text-[11px] mb-1">Выдача клиенту</span>
+                        <span className="font-medium text-[#111111]">
+                          {ticket.delivered_at ? formatDate(ticket.delivered_at) : "Ожидает выдачи"}
+                        </span>
+                      </div>
+                      <div className="rounded-[6px] bg-[#fafafa] p-2.5 border border-[#f0f0f0]">
+                        <span className="text-[#888888] block text-[11px] mb-1">Приоритет наряда</span>
+                        <span
+                          className={cn(
+                            "font-medium",
+                            ticket.priority === "urgent"
+                              ? "text-rose-600"
+                              : ticket.priority === "high"
+                                ? "text-amber-600"
+                                : ticket.priority === "low"
+                                  ? "text-[#888888]"
+                                  : "text-[#111111]",
+                          )}
+                        >
+                          {ticket.priority === "urgent"
+                            ? "Срочный"
+                            : ticket.priority === "high"
+                              ? "Высокий"
+                              : ticket.priority === "low"
+                                ? "Низкий"
+                                : "Стандартный"}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="pt-2 flex items-center justify-between text-xs border-t border-[#f0f0f0]">
+                      <span className="text-[#666666]">Ответственный мастер:</span>
+                      <span className="font-medium text-[#111111]">
+                        {ticket.master_name || "Не назначен"}
+                      </span>
+                    </div>
                   </div>
-                  <div className="rounded-[8px] border border-[#e5e5e5] bg-white p-4 shadow-2xs space-y-1.5">
-                    <p className="text-xs text-[#666666]">Создан: {formatDate(ticket.received_at)}</p>
-                    {ticket.completed_at && (
-                      <p className="text-xs text-[#666666]">Завершён: {formatDate(ticket.completed_at)}</p>
-                    )}
-                    {ticket.delivered_at && (
-                      <p className="text-xs text-[#666666]">Выдан: {formatDate(ticket.delivered_at)}</p>
+
+                  {/* Блок 2: Связанная сделка CRM */}
+                  <div className="rounded-[8px] border border-[#e5e5e5] bg-white p-5 shadow-2xs space-y-4">
+                    <div className="flex items-center justify-between pb-3 border-b border-[#f0f0f0]">
+                      <div className="flex items-center gap-2">
+                        <Briefcase className="h-4 w-4 text-[#4a38f5]" />
+                        <h3 className="text-[13px] font-semibold text-[#111111]">
+                          Связанная сделка CRM
+                        </h3>
+                      </div>
+                      {ticket.deal_id && (
+                        <Link
+                          href={`/crm/deals?record=${ticket.deal_id}`}
+                          className="inline-flex items-center gap-1 text-xs font-medium text-[#4a38f5] hover:underline"
+                        >
+                          Перейти в CRM
+                          <ExternalLink className="h-3 w-3" />
+                        </Link>
+                      )}
+                    </div>
+
+                    {ticket.deal_id ? (
+                      <div className="space-y-3">
+                        <div className="rounded-[6px] border border-[#e5e5e5] bg-[#fafafa] p-3 space-y-2">
+                          <div className="flex items-center justify-between">
+                            <Link
+                              href={`/crm/deals?record=${ticket.deal_id}`}
+                              className="text-[13px] font-semibold text-[#111111] hover:text-[#4a38f5] hover:underline truncate"
+                            >
+                              {ticket.deal_title || `Сделка по наряду ${ticket.ticket_number}`}
+                            </Link>
+                            {ticket.deal_budget !== null && ticket.deal_budget !== undefined && (
+                              <span className="font-mono tabular-nums font-semibold text-[#111111] text-xs">
+                                {formatCost(ticket.deal_budget)}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs pt-1 border-t border-[#f0f0f0]">
+                            <div className="flex items-center gap-2">
+                              <span className="text-[#888888]">Этап воронки:</span>
+                              <span className="rounded-[4px] bg-white border border-[#e5e5e5] px-2 py-0.5 text-[11px] font-medium text-[#111111]">
+                                {ticket.deal_stage_name || "Новый лид"}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-[#888888]">Статус оплаты:</span>
+                              <StatusBadge
+                                variant={
+                                  ticket.deal_payment_status === "paid"
+                                    ? "success"
+                                    : ticket.deal_payment_status === "invoiced"
+                                      ? "warning"
+                                      : "neutral"
+                                }
+                                size="sm"
+                                withDot
+                              >
+                                {ticket.deal_payment_status === "paid"
+                                  ? "Оплачен"
+                                  : ticket.deal_payment_status === "invoiced"
+                                    ? "Выставлен счет"
+                                    : "Не оплачен"}
+                              </StatusBadge>
+                            </div>
+                          </div>
+                        </div>
+
+                        {ticket.deal_note && (
+                          <div className="rounded-[4px] border border-[#fef08a] bg-[#fefce8] p-2.5 text-xs text-[#854d0e] leading-relaxed">
+                            <div className="font-medium text-[11px] text-[#854d0e]/80 uppercase mb-0.5">
+                              Заметка к сделке
+                            </div>
+                            {ticket.deal_note}
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="rounded-[6px] border border-dashed border-[#e5e5e5] p-6 text-center text-xs text-[#888888]">
+                        Сделка CRM не привязана к данному наряду.
+                      </div>
                     )}
                   </div>
+
+                  {/* Интерактивный блок заметок и истории наряда */}
+                  <RepairNotesSection
+                    orderId={ticket.id}
+                    ticketNumber={ticket.ticket_number}
+                    dealId={ticket.deal_id}
+                    dealTitle={ticket.deal_title}
+                  />
+
+                  {/* Блок 4: Примечания и доверенные лица */}
+                  <div className="rounded-[8px] border border-[#e5e5e5] bg-white p-5 shadow-2xs space-y-4">
+                    <div className="flex items-center gap-2 pb-3 border-b border-[#f0f0f0]">
+                      <Users className="h-4 w-4 text-[#4a38f5]" />
+                      <h3 className="text-[13px] font-semibold text-[#111111]">
+                        Примечания и доверенные лица
+                      </h3>
+                    </div>
+
+                    <div className="space-y-3">
+                      <div>
+                        <span className="text-[11px] font-semibold text-[#888888] uppercase tracking-wider block mb-1">
+                          Примечания к заказу
+                        </span>
+                        <div className="rounded-[6px] bg-[#fafafa] border border-[#f0f0f0] p-3 text-xs text-[#111111] leading-relaxed min-h-[48px] whitespace-pre-wrap">
+                          {ticket.notes || "Примечания не указаны."}
+                        </div>
+                      </div>
+
+                      <div>
+                        <span className="text-[11px] font-semibold text-[#888888] uppercase tracking-wider block mb-1.5">
+                          Доверенные лица / Доп. контакты
+                        </span>
+                        {ticket.additional_contacts && ticket.additional_contacts.length > 0 ? (
+                          <div className="space-y-1.5">
+                            {ticket.additional_contacts.map((ac, idx) => (
+                              <div
+                                key={idx}
+                                className="flex items-center justify-between rounded-[6px] border border-[#f0f0f0] bg-[#fafafa] px-3 py-2 text-xs"
+                              >
+                                <div>
+                                  <span className="font-medium text-[#111111]">{ac.name}</span>
+                                  {ac.role && (
+                                    <span className="ml-1.5 text-[11px] text-[#666666]">({ac.role})</span>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-1.5 text-[#666666] font-mono">
+                                  <Phone className="h-3 w-3 text-[#888888]" />
+                                  <span>{ac.phone}</span>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <p className="text-xs text-[#888888] italic">
+                            Доверенные лица не указаны при приёмке.
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Вкладка: Заметки */}
+              {tab === "notes" && (
+                <div className="space-y-6 max-w-4xl">
+                  <RepairNotesSection
+                    orderId={ticket.id}
+                    ticketNumber={ticket.ticket_number}
+                    dealId={ticket.deal_id}
+                    dealTitle={ticket.deal_title}
+                    fullWidth
+                  />
                 </div>
               )}
 
               {/* Вкладка 2: Работы и запчасти */}
               {tab === "work_parts" && (
                 <div className="space-y-6">
-                  <WorkItemsTable orderId={ticket.id} items={ticket.work_items} />
-                  <PartsTable items={ticket.parts_used} onChange={() => {}} />
+                  <WorkItemsTable
+                    orderId={ticket.id}
+                    items={ticket.work_items}
+                    onDraftStateChange={setUnsavedWorkDraft}
+                  />
+                  <PartsTable
+                    orderId={ticket.id}
+                    items={ticket.parts_used}
+                    onChange={() => {}}
+                    onDraftStateChange={setUnsavedPartDraft}
+                  />
                 </div>
               )}
 
@@ -941,7 +1640,7 @@ export default function RepairDetailPage() {
                                 <span className="text-[#888888]">Сделка CRM:</span>{" "}
                                 {item.dealTitle ? (
                                   <Link
-                                    href={`/crm/deals/${item.dealId}`}
+                                    href={`/crm/deals?record=${item.dealId}`}
                                     className="font-medium text-[#4a38f5] hover:underline"
                                   >
                                     {item.dealTitle}
@@ -953,10 +1652,25 @@ export default function RepairDetailPage() {
                             </div>
 
                             {/* Неисправность */}
-                            {item.defectDescription && (
-                              <div className="text-xs bg-[#fafafa] p-2.5 rounded-[6px] border border-[#f0f0f0]">
-                                <span className="text-[#888888] font-medium mr-1.5">Неисправность:</span>
-                                <span className="text-[#222222]">{item.defectDescription}</span>
+                            {((item.malfunctions && item.malfunctions.length > 0) || item.defectDescription) && (
+                              <div className="text-xs bg-[#fafafa] p-2.5 rounded-[6px] border border-[#f0f0f0] space-y-1.5">
+                                <span className="text-[#888888] font-medium block">Неисправность:</span>
+                                {item.malfunctions && item.malfunctions.length > 0 && (
+                                  <div className="flex flex-wrap gap-1">
+                                    {item.malfunctions.map((m) => (
+                                      <span
+                                        key={m}
+                                        className="inline-flex items-center rounded-[4px] border border-[#4a38f5]/20 bg-[#4a38f5]/5 px-1.5 py-0.5 text-[11px] font-medium text-[#4a38f5]"
+                                      >
+                                        {m}
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+                                {item.defectDescription &&
+                                  item.defectDescription.trim() !== (item.malfunctions ?? []).join(", ").trim() && (
+                                    <span className="text-[#222222] block">{item.defectDescription}</span>
+                                  )}
                               </div>
                             )}
 
@@ -983,7 +1697,7 @@ export default function RepairDetailPage() {
                             )}
 
                             {/* Мастер и стоимость */}
-                            <div className="grid grid-cols-2 gap-2 pt-2 border-t border-[#f0f0f0] text-xs">
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-2 border-t border-[#f0f0f0] text-xs">
                               <div className="flex items-center gap-1.5 text-[#666666]">
                                 <User className="h-3.5 w-3.5 text-[#888888]" />
                                 <span>Мастер: <strong className="text-[#111111] font-medium">{item.masterName || "—"}</strong></span>
@@ -1009,12 +1723,23 @@ export default function RepairDetailPage() {
 
               {/* Вкладка 4: Финансы (агрегация работ/запчастей + создание счета) */}
               {tab === "finance" && (
-                <div className="space-y-6 max-w-2xl">
+                <div className="space-y-6 w-full max-w-6xl">
                   <FinancialSummary
+                    repairOrderId={ticket.id}
+                    ticketNumber={ticket.ticket_number}
                     workItems={ticket.work_items}
                     parts={ticket.parts_used}
                     hasFinanceModule={hasFinance}
-                    onGenerateInvoice={() => setInvoiceCreateOpen(true)}
+                    companyId={ticket.company_id}
+                    companyName={ticket.company_name}
+                    companyInn={ticket.company_inn}
+                    customerName={ticket.customer_name}
+                    customerPhone={ticket.customer_phone}
+                    dealId={ticket.deal_id}
+                    dealTitle={ticket.deal_title}
+                    paymentStatus={ticket.payment_status}
+                    dealPaymentStatus={ticket.deal_payment_status}
+                    onRefresh={() => void refetchRepair()}
                   />
                 </div>
               )}
@@ -1052,26 +1777,49 @@ export default function RepairDetailPage() {
         </div>
       </div>
 
-      <RepairReceiptModal open={receiptOpen} ticket={ticket} onClose={() => setReceiptOpen(false)} />
-      <RepairWorkOrderModal open={workOrderOpen} ticket={ticket} onClose={() => setWorkOrderOpen(false)} />
-      <InvoiceCreateModal
-        open={invoiceCreateOpen}
-        onClose={() => setInvoiceCreateOpen(false)}
-        onSubmit={() => setInvoiceCreateOpen(false)}
-        prefilled={[
-          ...ticket.work_items.map((wi) => ({
-            description: wi.description,
-            unit_price: wi.cost,
-            source: "repair_work" as const,
-            source_label: ticket.ticket_number,
-          })),
-          ...ticket.parts_used.map((pi) => ({
-            description: pi.name,
-            unit_price: pi.retail_price,
-            source: "repair_part" as const,
-            source_label: ticket.ticket_number,
-          })),
-        ]}
+      <PrintDocumentModal
+        open={printModalOpen}
+        orderId={ticket.id}
+        orderNumber={ticket.ticket_number}
+        initialSlug={printModalSlug}
+        onClose={() => setPrintModalOpen(false)}
+      />
+      <PrintTemplateSettingsDrawer
+        open={settingsDrawerOpen}
+        onClose={() => setSettingsDrawerOpen(false)}
+        orderId={ticket?.id}
+        order={ticket}
+      />
+      <ContactPickerModal
+        open={contactPickerOpen}
+        onClose={() => setContactPickerOpen(false)}
+        currentContactId={ticket.customer_id}
+        onSelect={handleSelectContact}
+      />
+      <CompanyPickerModal
+        open={companyPickerOpen}
+        onClose={() => setCompanyPickerOpen(false)}
+        currentCompanyId={ticket.company_id}
+        onSelect={handleSelectCompany}
+      />
+      <PartAddModal
+        open={partAddModalOpen}
+        onClose={() => setPartAddModalOpen(false)}
+        orderId={ticket.id}
+      />
+      <ConfirmDialog
+        open={pendingLeaveAction !== null}
+        onClose={() => setPendingLeaveAction(null)}
+        onConfirm={handleConfirmLeaveWorkParts}
+        title="Позиция не добавлена в заказ"
+        description={
+          unsavedDraftList
+            ? `Вы выбрали ${unsavedDraftList}, но не нажали кнопку «+» для добавления. Если уйти сейчас, эти данные не сохранятся.`
+            : "Вы ввели работу или запчасть, но не нажали кнопку «+» для добавления. Уйти без сохранения?"
+        }
+        cancelLabel="Вернуться и нажать «+»"
+        confirmLabel="Уйти без сохранения"
+        variant="destructive"
       />
     </Guard>
   );

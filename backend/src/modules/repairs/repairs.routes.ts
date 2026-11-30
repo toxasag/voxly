@@ -1,7 +1,10 @@
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 import { z } from "zod";
 import { RepairsService } from "./repairs.service.js";
+import { InvoicesService } from "../finance/invoices.service.js";
+import { innLookupService } from "../integrations/inn-lookup.service.js";
 import {
+  changePaymentStatusSchema,
   changeStatusSchema,
   createBatchRepairSchema,
   createNoteSchema,
@@ -10,7 +13,9 @@ import {
   createRepairSchema,
   createRepairServiceCatalogSchema,
   createWorkSchema,
+  createWorksBatchSchema,
   renameDictionaryItemSchema,
+  repairPaymentStatusSchema,
   repairPrioritySchema,
   repairStatusSchema,
   updatePartSchema,
@@ -19,16 +24,22 @@ import {
 } from "./repairs.types.js";
 import { authenticatePlugin } from "../../plugins/authenticate.js";
 import { NotFoundError } from "../../plugins/errorHandler.js";
+import { bulkActionSchema, sortDirSchema } from "../../lib/table-query.js";
 
 const listQuerySchema = z.object({
   deal_id: z.string().uuid().optional(),
-  status: repairStatusSchema.optional(),
+  status: z.union([repairStatusSchema, z.literal("active")]).optional(),
+  payment_status: repairPaymentStatusSchema.optional(),
   priority: repairPrioritySchema.optional(),
   master_id: z.string().uuid().optional(),
   customer_id: z.string().uuid().optional(),
   search: z.string().max(200).optional(),
   limit: z.coerce.number().int().positive().max(100).default(25),
   offset: z.coerce.number().int().nonnegative().default(0),
+  sort: z.string().max(64).optional(),
+  order: sortDirSchema.optional(),
+  sort_by: z.string().max(64).optional(),
+  sort_dir: sortDirSchema.optional(),
 });
 
 const clientLookupQuerySchema = z.object({
@@ -48,7 +59,7 @@ const categoryParamSchema = z.object({
 
 const dictionaryItemParamsSchema = z.object({
   category: z.string().min(1).max(50),
-  id: z.string().uuid("id must be a UUID"),
+  id: z.string().min(1).max(150),
 });
 
 const serialQuerySchema = z.object({
@@ -84,20 +95,42 @@ export default async function repairsRoutes(app: FastifyInstance): Promise<void>
   app.get("", { onRequest: canRead }, async (request, reply) => {
     const params = listQuerySchema.parse(request.query);
 
-    const { items, total } = await service.list(request.tenant_id, {
+    const {
+      items,
+      total,
+      inProgressCount,
+      readyCount,
+      paidAmount,
+      paidCount,
+      unpaidAmount,
+      unpaidCount,
+    } = await service.list(request.tenant_id, {
       dealId: params.deal_id,
       status: params.status,
+      paymentStatus: params.payment_status,
       priority: params.priority,
       masterId: params.master_id,
       customerId: params.customer_id,
       search: params.search,
       limit: params.limit,
       offset: params.offset,
+      sortBy: params.sort_by ?? params.sort,
+      sortDir: params.sort_dir ?? params.order,
     });
 
     return reply.send({
       data: items,
-      meta: { limit: params.limit, offset: params.offset, total },
+      meta: {
+        limit: params.limit,
+        offset: params.offset,
+        total,
+        inProgressCount,
+        readyCount,
+        paidAmount,
+        paidCount,
+        unpaidAmount,
+        unpaidCount,
+      },
     });
   });
 
@@ -108,10 +141,23 @@ export default async function repairsRoutes(app: FastifyInstance): Promise<void>
     return reply.send({ data: result });
   });
 
+  // GET /repairs/lookup-client — alias for client-lookup with messenger enrichment
+  app.get("/lookup-client", { onRequest: canRead }, async (request, reply) => {
+    const params = clientLookupQuerySchema.parse(request.query);
+    const result = await service.clientLookup(request.tenant_id, params);
+    return reply.send({ data: result });
+  });
+
   // GET /repairs/dictionaries — retrieve service center dictionary lists
   app.get("/dictionaries", { onRequest: canRead }, async (request, reply) => {
     const dictionaries = await service.getDictionaries(request.tenant_id);
     return reply.send({ data: dictionaries });
+  });
+
+  // GET /repairs/masters — retrieve active technicians and masters for the tenant
+  app.get("/masters", { onRequest: canRead }, async (request, reply) => {
+    const masters = await service.listMasters(request.tenant_id);
+    return reply.send({ data: masters });
   });
 
   // GET /repairs/dictionaries/brands — retrieve brands list
@@ -225,6 +271,95 @@ export default async function repairsRoutes(app: FastifyInstance): Promise<void>
     return reply.send({ data: result });
   });
 
+  // PATCH & PUT /repairs/catalog/services/:id — update service in catalog
+  const handleUpdateCatalogService = async (request: FastifyRequest, reply: FastifyReply) => {
+    const { id } = idParamsSchema.parse(request.params);
+    const { servicesService } = await import("../services/services.service.js");
+    const { updateServiceSchema } = await import("../services/services.types.js");
+    const body = updateServiceSchema.parse(request.body);
+    const updated = await servicesService.update(request.tenant_id, id, body);
+    return reply.send({ data: updated });
+  };
+  app.patch("/catalog/services/:id", { onRequest: canWrite }, handleUpdateCatalogService);
+  app.put("/catalog/services/:id", { onRequest: canWrite }, handleUpdateCatalogService);
+
+  // GET /repairs/lookup-inn — поиск реквизитов организации по ИНН (DaData / ФНС ЕГРЮЛ)
+  app.get("/lookup-inn", { onRequest: canRead }, async (request, reply) => {
+    const { inn } = z.object({ inn: z.string().min(10).max(12) }).parse(request.query);
+    const result = await innLookupService.lookup(inn);
+    if (!result) {
+      return reply.status(404).send({ error: "Организация по данному ИНН не найдена" });
+    }
+    return reply.send({ data: result });
+  });
+
+  // POST /repairs/batch-status — пакетное изменение статуса (ids или mode="all")
+  app.post("/batch-status", { onRequest: canWrite }, async (request, reply) => {
+    const body = bulkActionSchema
+      .extend({
+        status: repairStatusSchema,
+        comment: z.string().max(2000).optional(),
+      })
+      .superRefine((val, ctx) => {
+        if (val.mode === "ids" && (!val.ids || val.ids.length === 0)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: "At least one ID is required",
+            path: ["ids"],
+          });
+        }
+      })
+      .parse(request.body);
+
+    const result = await service.batchUpdateStatus(
+      request.tenant_id,
+      body,
+      body.status,
+      { id: request.authUser.id, name: request.authUser.name },
+      body.comment,
+    );
+    return reply.send({ data: result });
+  });
+
+  // POST /repairs/batch-payment-status — пакетное изменение статуса оплаты
+  app.post("/batch-payment-status", { onRequest: canWrite }, async (request, reply) => {
+    const body = bulkActionSchema
+      .extend({
+        payment_status: repairPaymentStatusSchema,
+      })
+      .superRefine((val, ctx) => {
+        if (val.mode === "ids" && (!val.ids || val.ids.length === 0)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: "At least one ID is required",
+            path: ["ids"],
+          });
+        }
+      })
+      .parse(request.body);
+
+    const result = await service.batchUpdatePaymentStatus(request.tenant_id, body, body.payment_status);
+    return reply.send({ data: result });
+  });
+
+  // POST /repairs/batch-delete — пакетное удаление наряд-заказов
+  app.post("/batch-delete", { onRequest: canWrite }, async (request, reply) => {
+    const body = bulkActionSchema
+      .superRefine((val, ctx) => {
+        if (val.mode === "ids" && (!val.ids || val.ids.length === 0)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: "At least one ID is required",
+            path: ["ids"],
+          });
+        }
+      })
+      .parse(request.body);
+
+    const result = await service.batchDelete(request.tenant_id, body);
+    return reply.send({ data: result });
+  });
+
   app.get("/:id", { onRequest: canRead }, async (request, reply) => {
     const { id } = idParamsSchema.parse(request.params);
     const order = await service.getDetail(request.tenant_id, id);
@@ -273,6 +408,15 @@ export default async function repairsRoutes(app: FastifyInstance): Promise<void>
     return reply.send({ data: order });
   });
 
+  // PATCH /repairs/:id/payment-status — смена статуса оплаты (unpaid / invoiced / paid)
+  app.patch("/:id/payment-status", { onRequest: canWrite }, async (request, reply) => {
+    const { id } = idParamsSchema.parse(request.params);
+    const body = changePaymentStatusSchema.parse(request.body);
+
+    const order = await service.updatePaymentStatus(request.tenant_id, id, body.payment_status);
+    return reply.send({ data: order });
+  });
+
   app.delete("/:id", { onRequest: canWrite }, async (request, reply) => {
     const { id } = idParamsSchema.parse(request.params);
     const deleted = await service.softDelete(request.tenant_id, id);
@@ -297,6 +441,19 @@ export default async function repairsRoutes(app: FastifyInstance): Promise<void>
     return reply.send({ data: totals });
   });
 
+  app.get("/:id/deal-acts", { onRequest: canRead }, async (request, reply) => {
+    const { id } = idParamsSchema.parse(request.params);
+    const acts = await service.getDealActs(request.tenant_id, id);
+    return reply.send({ data: acts });
+  });
+
+  app.get("/:id/invoices", { onRequest: canRead }, async (request, reply) => {
+    const { id } = idParamsSchema.parse(request.params);
+    const invoicesService = new InvoicesService();
+    const invoices = await invoicesService.forRepair(request.tenant_id, id);
+    return reply.send({ data: invoices });
+  });
+
   // -------------------------------------------------------------------------
   // Works
   // -------------------------------------------------------------------------
@@ -316,6 +473,21 @@ export default async function repairsRoutes(app: FastifyInstance): Promise<void>
     return reply.status(201).send({
       data: work,
       meta: { totals: await service.totals(request.tenant_id, id) },
+    });
+  });
+
+  app.post("/:id/works/batch", { onRequest: canWrite }, async (request, reply) => {
+    const { id } = idParamsSchema.parse(request.params);
+    const body = createWorksBatchSchema.parse(request.body);
+    const result = await service.addWorksBatch(request.tenant_id, id, body.items);
+
+    return reply.status(201).send({
+      data: result.items,
+      meta: {
+        totals: await service.totals(request.tenant_id, id),
+        addedCount: result.addedCount,
+        mergedCount: result.mergedCount,
+      },
     });
   });
 
@@ -408,6 +580,15 @@ export default async function repairsRoutes(app: FastifyInstance): Promise<void>
     );
 
     return reply.status(201).send({ data: note });
+  });
+
+  app.delete("/:id/notes/:itemId", { onRequest: canWrite }, async (request, reply) => {
+    const { id, itemId } = nestedParamsSchema.parse(request.params);
+    const deleted = await service.deleteNote(request.tenant_id, id, itemId);
+
+    if (!deleted) throw new NotFoundError("Note not found");
+
+    return reply.send({ data: { id: itemId, deleted: true } });
   });
 
   app.get("/:id/photos", { onRequest: canRead }, async (request, reply) => {

@@ -3,20 +3,25 @@
 import { useMemo, useState } from "react";
 import {
   BarChart3,
+  Check,
   CheckCircle2,
   Copy,
   ExternalLink,
   Globe,
+  Info,
+  KeyRound,
   Loader2,
   Megaphone,
   Pencil,
   Plus,
   Radio,
+  RefreshCw,
   Search,
   Send,
   Share2,
   ShieldCheck,
   Sparkles,
+  Target,
   Trash2,
   XCircle,
 } from "lucide-react";
@@ -26,6 +31,8 @@ import {
   useUpdateAnalyticsIntegration,
   useDeleteAnalyticsIntegration,
   useTestAnalyticsIntegrationById,
+  useReplayAnalyticsConversions,
+  useAnalyticsConversionAttempts,
   type AnalyticsIntegrationDTO,
   type AnalyticsProvider,
   type CanonicalAnalyticsProvider,
@@ -75,12 +82,12 @@ const PROVIDERS_CATALOG: ProviderMeta[] = [
   {
     provider: "google_ads",
     name: "Google Ads",
-    badge: "Offline Conversion Import",
-    description: "Передача ценности выигранных сделок и квалифицированных лидов по GCLID в Google Рекламу.",
-    counterLabel: "Customer ID / Conversion ID",
+    badge: "API & GA4 MP",
+    description: "Серверная передача офлайн-конверсий по GCLID/GBRAID/WBRAID через связанный поток GA4 или напрямую через Google Ads API v17.",
+    counterLabel: "Customer ID (CID)",
     counterPlaceholder: "123-456-7890",
-    tokenLabel: "Conversion Action Label",
-    tokenPlaceholder: "AbC_123456789",
+    tokenLabel: "Conversion Action ID / Label",
+    tokenPlaceholder: "123456789 или dOAeCP6H_b0dEJ3mu4pF",
     tokenKey: "conversionLabel",
   },
   {
@@ -108,12 +115,67 @@ const PROVIDERS_CATALOG: ProviderMeta[] = [
   },
 ];
 
+interface YandexGoalGuide {
+  id: string;
+  name: string;
+  identifier: string;
+  aliases: string[];
+  triggerCondition: string;
+  type: string;
+  payloadInfo: string;
+}
+
+const YANDEX_GOALS: YandexGoalGuide[] = [
+  {
+    id: "lead",
+    name: "Новый квалифицированный лид",
+    identifier: "lead",
+    aliases: ["submit_lead", "lead_qualified"],
+    triggerCondition: "Получены контакты клиента (телефон, email, telegram) или сделка переведена в этап «Новый лид»",
+    type: "JavaScript-событие",
+    payloadInfo: "Передаётся ClientID, номер телефона, email и UTM-метки источника",
+  },
+  {
+    id: "purchase",
+    name: "Успешная продажа / Оплата",
+    identifier: "purchase",
+    aliases: ["sale", "order_paid"],
+    triggerCondition: "Сделка успешно закрыта и переведена в статус «Успешно реализована»",
+    type: "JavaScript-событие",
+    payloadInfo: "Передаётся сумма сделки (бюджет в рублях), валюта RUB и ClientID",
+  },
+  {
+    id: "chat",
+    name: "Первое сообщение в чат / Мессенджер",
+    identifier: "chat",
+    aliases: ["getvoxly_messenger_click", "first_message"],
+    triggerCondition: "Посетитель отправил первое входящее сообщение через веб-чат или мессенджер",
+    type: "JavaScript-событие",
+    payloadInfo: "Передаётся ClientID посетителя, платформа чата и URL страницы",
+  },
+];
+
 export function ServerConversionIntegrationsView() {
   const { data: integrations = [], isLoading, refetch } = useAnalyticsIntegrations();
   const createMutation = useCreateAnalyticsIntegration();
   const updateMutation = useUpdateAnalyticsIntegration();
   const deleteMutation = useDeleteAnalyticsIntegration();
   const testMutation = useTestAnalyticsIntegrationById();
+  const replayMutation = useReplayAnalyticsConversions();
+  const { data: attempts = [] } = useAnalyticsConversionAttempts();
+
+  const handleReplayConversions = async () => {
+    try {
+      const res = await replayMutation.mutateAsync();
+      const sentCount = res.results.filter((r) => r.success).length;
+      toast.success(
+        `Синхронизация завершена: обработано ${res.queuedCount} сделок, успешно отправлено ${sentCount} конверсий`,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      toast.error(`Ошибка синхронизации: ${msg}`);
+    }
+  };
 
   // Фильтрация и поиск
   const [selectedSiteFilter, setSelectedSiteFilter] = useState<string>("all");
@@ -135,6 +197,9 @@ export function ServerConversionIntegrationsView() {
   const [sheetSiteUrl, setSheetSiteUrl] = useState("");
   const [sheetCounterId, setSheetCounterId] = useState("");
   const [sheetToken, setSheetToken] = useState("");
+  const [sheetDeveloperToken, setSheetDeveloperToken] = useState("");
+  const [sheetGa4MeasurementId, setSheetGa4MeasurementId] = useState("");
+  const [sheetGa4ApiSecret, setSheetGa4ApiSecret] = useState("");
   const [sheetTestEventCode, setSheetTestEventCode] = useState("");
   const [sheetIsActive, setSheetIsActive] = useState(true);
   const [sheetEventRules, setSheetEventRules] = useState({
@@ -142,6 +207,7 @@ export function ServerConversionIntegrationsView() {
     onDealWon: true,
     onFirstMessage: true,
   });
+  const [copiedGoal, setCopiedGoal] = useState<string | null>(null);
 
   // Уникальные сайты для фильтра в тулбаре
   const uniqueSites = useMemo(() => {
@@ -196,6 +262,9 @@ export function ServerConversionIntegrationsView() {
     setSheetSiteUrl("");
     setSheetCounterId("");
     setSheetToken("");
+    setSheetDeveloperToken("");
+    setSheetGa4MeasurementId("");
+    setSheetGa4ApiSecret("");
     setSheetTestEventCode("");
     setSheetIsActive(true);
     setSheetEventRules({
@@ -218,6 +287,9 @@ export function ServerConversionIntegrationsView() {
     const meta = PROVIDERS_CATALOG.find((p) => p.provider === canonical);
     const tokenVal = meta ? (cfg[meta.tokenKey] as string) || "" : "";
     setSheetToken(tokenVal);
+    setSheetDeveloperToken((cfg.developerToken as string) || "");
+    setSheetGa4MeasurementId((cfg.ga4MeasurementId as string) || "");
+    setSheetGa4ApiSecret((cfg.ga4ApiSecret as string) || "");
     setSheetTestEventCode((cfg.testEventCode as string) || "");
 
     setSheetIsActive(item.isActive);
@@ -252,7 +324,19 @@ export function ServerConversionIntegrationsView() {
       credentials.apiSecret = sheetToken.trim();
     } else if (sheetProvider === "google_ads") {
       credentials.conversionId = sheetCounterId.trim();
+      credentials.customerId = sheetCounterId.trim();
       credentials.conversionLabel = sheetToken.trim();
+      credentials.conversionActionId = sheetToken.trim();
+      credentials.accessToken = sheetToken.trim();
+      if (sheetDeveloperToken.trim()) {
+        credentials.developerToken = sheetDeveloperToken.trim();
+      }
+      if (sheetGa4MeasurementId.trim()) {
+        credentials.ga4MeasurementId = sheetGa4MeasurementId.trim();
+      }
+      if (sheetGa4ApiSecret.trim()) {
+        credentials.ga4ApiSecret = sheetGa4ApiSecret.trim();
+      }
     } else if (sheetProvider === "meta") {
       credentials.pixelId = sheetCounterId.trim();
       credentials.accessToken = sheetToken.trim();
@@ -342,13 +426,13 @@ export function ServerConversionIntegrationsView() {
           success: isSuccess,
           status: res.status,
           message: isSuccess
-            ? `Конверсия доставлена (HTTP ${res.status})`
+            ? (res.responseSnippet || `Конверсия доставлена (HTTP ${res.status})`)
             : `Ошибка доставки (HTTP ${res.status}): ${res.error || "Проверьте токены"}`,
         },
       }));
 
       if (isSuccess) {
-        toast.success(`Тестовое событие успешно отправлено в ${res.provider}`);
+        toast.success(res.responseSnippet || `Счётчик успешно проверен`);
       } else {
         toast.error(`Ответ ${res.status}: ${res.error || "Ошибка авторизации или ID"}`);
       }
@@ -357,6 +441,15 @@ export function ServerConversionIntegrationsView() {
     } finally {
       setTestingId(null);
     }
+  };
+
+  const handleCopyGoal = (identifier: string) => {
+    void navigator.clipboard.writeText(identifier);
+    setCopiedGoal(identifier);
+    toast.success(`Идентификатор «${identifier}» скопирован`);
+    setTimeout(() => {
+      setCopiedGoal((current) => (current === identifier ? null : current));
+    }, 2000);
   };
 
   const copyToClipboard = (text: string, label: string) => {
@@ -421,6 +514,21 @@ export function ServerConversionIntegrationsView() {
               className="h-8 w-44 sm:w-56 rounded-[8px] border border-[#e5e5e5] bg-white pl-8 pr-3 text-xs text-[#111111] placeholder:text-[#888888] focus:border-[#4a38f5] focus:outline-hidden focus:ring-1 focus:ring-[#4a38f5]/20"
             />
           </div>
+
+          <button
+            type="button"
+            onClick={handleReplayConversions}
+            disabled={replayMutation.isPending || activeCount === 0}
+            className="inline-flex h-8 items-center gap-1.5 rounded-[8px] border border-[#e5e5e5] bg-white px-3 text-xs font-medium text-[#111111] shadow-2xs transition-colors hover:bg-[#fbfbfb] disabled:opacity-50 shrink-0 cursor-pointer"
+            title="Отправить конверсии по всем недавним сделкам в подключенные счетчики"
+          >
+            {replayMutation.isPending ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-[#4a38f5]" />
+            ) : (
+              <RefreshCw className="h-3.5 w-3.5 text-[#666666]" />
+            )}
+            <span>Синхронизировать сделки</span>
+          </button>
 
           <button
             type="button"
@@ -600,18 +708,25 @@ export function ServerConversionIntegrationsView() {
                   {/* Результат тестовой отправки */}
                   {testResult && (
                     <div
-                      className={`flex items-start gap-1.5 rounded-[4px] p-2 text-[11px] ${
+                      className={`flex items-start gap-2 rounded-[6px] p-2.5 text-[11px] ${
                         testResult.success
                           ? "bg-emerald-50 text-emerald-800 border border-emerald-200"
                           : "bg-rose-50 text-rose-800 border border-rose-200"
                       }`}
                     >
                       {testResult.success ? (
-                        <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 shrink-0 mt-0.5" />
+                        <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0 mt-0.5" />
                       ) : (
-                        <XCircle className="h-3.5 w-3.5 text-rose-600 shrink-0 mt-0.5" />
+                        <XCircle className="h-4 w-4 text-rose-600 shrink-0 mt-0.5" />
                       )}
-                      <span>{testResult.message}</span>
+                      <div className="flex-1 space-y-1">
+                        <div className="font-medium leading-snug">{testResult.message}</div>
+                        {!testResult.success && canonical === "yandex" && (
+                          <div className="text-[10px] text-rose-700/90 leading-relaxed border-t border-rose-200/60 pt-1 mt-1">
+                            Рекомендация: проверьте номер счётчика и наличие OAuth-токена с правами metrika:read и metrika:write в настройках.
+                          </div>
+                        )}
+                      </div>
                     </div>
                   )}
                 </div>
@@ -661,6 +776,105 @@ export function ServerConversionIntegrationsView() {
           })}
         </div>
       )}
+
+      {/* Журнал отправки серверных конверсий */}
+      <div className="rounded-[8px] border border-[#e5e5e5] bg-white shadow-2xs overflow-hidden">
+        <div className="flex items-center justify-between border-b border-[#e5e5e5] px-4 py-3 bg-[#fbfbfb]">
+          <div className="flex items-center gap-2">
+            <Radio className="h-4 w-4 text-[#4a38f5]" />
+            <h3 className="text-xs font-semibold text-[#111111]">
+              Журнал отправки серверных конверсий
+            </h3>
+            <span className="rounded-full bg-[#f0f0f0] px-2 py-0.5 text-[10px] font-medium text-[#666666]">
+              {attempts.length}
+            </span>
+          </div>
+          <div className="text-[11px] text-[#666666]">
+            Автообновление каждые 5 сек
+          </div>
+        </div>
+
+        {attempts.length === 0 ? (
+          <div className="p-8 text-center text-xs text-[#888888]">
+            Нет записей о попытках отправки конверсий. Нажмите «Синхронизировать сделки» или отправьте тестовую конверсию.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-[#e5e5e5] bg-[#fafafa] text-[11px] font-medium text-[#666666]">
+                  <th className="py-2.5 px-3">Статус</th>
+                  <th className="py-2.5 px-3">Событие</th>
+                  <th className="py-2.5 px-3">Сделка</th>
+                  <th className="py-2.5 px-3">Провайдер</th>
+                  <th className="py-2.5 px-3">HTTP / Ответ</th>
+                  <th className="py-2.5 px-3 text-right">Время</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#f0f0f0]">
+                {attempts.map((attempt) => {
+                  const isSent = attempt.status === "sent";
+                  const isFailed = attempt.status === "failed";
+                  return (
+                    <tr key={attempt.id} className="hover:bg-[#fbfbfb] transition-colors">
+                      <td className="py-2 px-3 whitespace-nowrap">
+                        <span
+                          className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                            isSent
+                              ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
+                              : isFailed
+                                ? "bg-rose-50 text-rose-700 border border-rose-200"
+                                : "bg-amber-50 text-amber-700 border border-amber-200"
+                          }`}
+                        >
+                          {isSent ? (
+                            <CheckCircle2 className="h-3 w-3 text-emerald-600" />
+                          ) : isFailed ? (
+                            <XCircle className="h-3 w-3 text-rose-600" />
+                          ) : (
+                            <Loader2 className="h-3 w-3 animate-spin text-amber-600" />
+                          )}
+                          <span>{isSent ? "Отправлено" : isFailed ? "Ошибка" : "В очереди"}</span>
+                        </span>
+                      </td>
+                      <td className="py-2 px-3 font-mono text-[11px] text-[#111111]">
+                        {attempt.eventName}
+                      </td>
+                      <td className="py-2 px-3 max-w-[200px] truncate text-[#111111]">
+                        {attempt.dealTitle || (attempt.isTest ? "Тестовое событие" : "—")}
+                      </td>
+                      <td className="py-2 px-3 uppercase text-[11px] font-medium text-[#666666]">
+                        {attempt.provider === "yandex" ? "Яндекс Метрика" : attempt.provider}
+                      </td>
+                      <td className="py-2 px-3 text-[11px] max-w-[240px] truncate">
+                        {attempt.lastStatus && (
+                          <span
+                            className={`mr-1.5 font-mono font-semibold ${
+                              attempt.lastStatus >= 200 && attempt.lastStatus < 300
+                                ? "text-emerald-600"
+                                : "text-rose-600"
+                            }`}
+                          >
+                            [{attempt.lastStatus}]
+                          </span>
+                        )}
+                        <span className="text-[#666666]" title={attempt.lastError || attempt.responseSnippet || ""}>
+                          {attempt.lastError || attempt.responseSnippet || "OK"}
+                        </span>
+                      </td>
+                      <td className="py-2 px-3 text-right text-[11px] text-[#888888] font-mono whitespace-nowrap">
+                        {attempt.deliveredAt
+                          ? new Date(attempt.deliveredAt).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit", second: "2-digit" })
+                          : new Date(attempt.createdAt).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit", second: "2-digit" })}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
 
       {/* Выдвижная шторка (Sheet) для добавления / редактирования счётчика */}
       <Sheet open={isSheetOpen} onClose={() => setIsSheetOpen(false)} width="w-[520px]">
@@ -770,6 +984,63 @@ export function ServerConversionIntegrationsView() {
                   </p>
                 </div>
 
+                {sheetProvider === "yandex" && (
+                  <div className="rounded-[8px] border border-[#e5e5e5] bg-[#fbfbfb] p-3.5 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-[#111111]">
+                        <KeyRound className="h-3.5 w-3.5 text-[#4a38f5]" />
+                        <span>Инструкция: как получить OAuth-токен Яндекс</span>
+                      </div>
+                      <a
+                        href="https://oauth.yandex.ru/"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-[#4a38f5] hover:underline"
+                      >
+                        <span>oauth.yandex.ru</span>
+                        <ExternalLink className="h-2.5 w-2.5" />
+                      </a>
+                    </div>
+                    <ol className="list-decimal list-inside space-y-1.5 text-[11px] text-[#666666] leading-relaxed">
+                      <li>
+                        Войдите в Яндекс под аккаунтом владельца счётчика и перейдите на{" "}
+                        <a
+                          href="https://oauth.yandex.ru/"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="font-medium text-[#4a38f5] hover:underline"
+                        >
+                          oauth.yandex.ru
+                        </a>
+                        . Нажмите <span className="font-medium text-[#111111]">«Создать приложение»</span>.
+                      </li>
+                      <li>
+                        В блоке <span className="font-medium text-[#111111]">«Платформы»</span> выберите{" "}
+                        <span className="font-medium text-[#111111]">«Веб-сервисы»</span> и укажите Redirect URI:{" "}
+                        <code className="rounded bg-black/[0.04] px-1 py-0.5 font-mono text-[10px] text-[#111111]">
+                          https://oauth.yandex.ru/verification_code
+                        </code>
+                      </li>
+                      <li>
+                        В разделе <span className="font-medium text-[#111111]">«Доступ к данным»</span> найдите{" "}
+                        <span className="font-medium text-[#111111]">«Яндекс Метрика»</span> и отметьте права:
+                        <div className="mt-1 flex flex-wrap gap-1">
+                          <span className="rounded-[4px] border border-[#e5e5e5] bg-white px-1.5 py-0.5 font-mono text-[10px] text-[#111111]">
+                            metrika:read (чтение)
+                          </span>
+                          <span className="rounded-[4px] border border-[#e5e5e5] bg-white px-1.5 py-0.5 font-mono text-[10px] text-[#111111]">
+                            metrika:write (запись конверсий)
+                          </span>
+                        </div>
+                      </li>
+                      <li>
+                        Сохраните приложение и получите токен авторизации (начинается на{" "}
+                        <code className="font-mono font-semibold text-[#111111]">y0_...</code>).
+                      </li>
+                    </ol>
+                  </div>
+                )}
+
                 {meta.hasTestEventCode && (
                   <div className="space-y-1.5">
                     <label className="text-xs font-medium text-[#111111]">Test Event Code (опционально)</label>
@@ -782,9 +1053,145 @@ export function ServerConversionIntegrationsView() {
                     />
                   </div>
                 )}
+
+                {sheetProvider === "google_ads" && (
+                  <div className="rounded-[8px] border border-[#e5e5e5] bg-[#fbfbfb] p-3.5 space-y-3">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-[#111111]">
+                      <Info className="h-3.5 w-3.5 text-[#4a38f5]" />
+                      <span>Способы доставки офлайн-конверсий в Google Ads</span>
+                    </div>
+
+                    <div className="rounded-[6px] border border-indigo-100 bg-indigo-50/40 p-2.5 text-[11px] text-[#444444] leading-relaxed space-y-1">
+                      <p className="font-semibold text-[#111111]">
+                        1. Через связанный поток GA4 (рекомендуется):
+                      </p>
+                      <p className="text-[10.5px] text-[#666666]">
+                        Укажите Measurement ID и API Secret потока GA4, связанного с вашим Google Ads. Все конверсии по GCLID будут передаваться в GA4 и автоматически импортироваться в Google Рекламу без получения Developer Token.
+                      </p>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                      <div className="space-y-1">
+                        <label className="text-[10px] font-medium text-[#666666]">
+                          GA4 Measurement ID (опционально)
+                        </label>
+                        <input
+                          type="text"
+                          value={sheetGa4MeasurementId}
+                          onChange={(e) => setSheetGa4MeasurementId(e.target.value)}
+                          placeholder="G-6TJPQLGLF5"
+                          className="h-7 w-full rounded-[6px] border border-[#e5e5e5] bg-white px-2 text-xs font-mono text-[#111111] placeholder:text-[#888888] focus:border-[#4a38f5] focus:outline-hidden"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[10px] font-medium text-[#666666]">
+                          GA4 API Secret (опционально)
+                        </label>
+                        <input
+                          type="password"
+                          value={sheetGa4ApiSecret}
+                          onChange={(e) => setSheetGa4ApiSecret(e.target.value)}
+                          placeholder="Секрет потока GA4"
+                          className="h-7 w-full rounded-[6px] border border-[#e5e5e5] bg-white px-2 text-xs font-mono text-[#111111] placeholder:text-[#888888] focus:border-[#4a38f5] focus:outline-hidden"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="border-t border-[#f0f0f0] pt-2 space-y-1">
+                      <label className="text-[10px] font-medium text-[#666666]">
+                        2. Или Google Ads Developer Token (для прямого API):
+                      </label>
+                      <input
+                        type="password"
+                        value={sheetDeveloperToken}
+                        onChange={(e) => setSheetDeveloperToken(e.target.value)}
+                        placeholder="Developer Token из MCC (если есть прямой доступ к Google Ads API)"
+                        className="h-7 w-full rounded-[6px] border border-[#e5e5e5] bg-white px-2 text-xs font-mono text-[#111111] placeholder:text-[#888888] focus:border-[#4a38f5] focus:outline-hidden"
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
             );
           })()}
+
+          {/* Цели в Яндекс Метрике (JavaScript-события) */}
+          {sheetProvider === "yandex" && (
+            <div className="space-y-3 rounded-[8px] border border-[#e5e5e5] bg-white p-4">
+              <div className="border-b border-[#f0f0f0] pb-2">
+                <div className="flex items-center gap-1.5">
+                  <Target className="h-4 w-4 text-[#4a38f5]" />
+                  <h4 className="text-xs font-semibold text-[#111111]">
+                    Цели в Яндекс Метрике (JavaScript-события)
+                  </h4>
+                </div>
+                <p className="mt-0.5 text-[11px] text-[#666666]">
+                  Создайте в интерфейсе Яндекс Метрики цели с типом «JavaScript-событие» и скопируйте идентификаторы ниже:
+                </p>
+              </div>
+
+              <div className="space-y-2.5">
+                {YANDEX_GOALS.map((goal) => {
+                  const isCopied = copiedGoal === goal.identifier;
+                  return (
+                    <div
+                      key={goal.id}
+                      className="rounded-[6px] border border-[#e5e5e5] bg-[#fbfbfb] p-3 space-y-1.5 transition-colors hover:border-[#cccccc]"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-semibold text-[#111111]">{goal.name}</span>
+                          <span className="rounded-[4px] bg-[#f0f0f0] px-1.5 py-0.5 text-[10px] font-medium text-[#666666]">
+                            {goal.type}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyGoal(goal.identifier)}
+                          className={`inline-flex items-center gap-1 rounded-[6px] border px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                            isCopied
+                              ? "border-emerald-300 bg-emerald-50 text-emerald-700"
+                              : "border-[#e5e5e5] bg-white text-[#111111] hover:border-[#cccccc] hover:bg-[#fafafa]"
+                          }`}
+                        >
+                          {isCopied ? (
+                            <>
+                              <Check className="h-3 w-3 text-emerald-600" />
+                              <span>Скопировано</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3 w-3 text-[#666666]" />
+                              <span>Скопировать</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <span className="text-[11px] text-[#666666]">Идентификатор цели:</span>
+                        <code className="rounded-[4px] border border-[#e5e5e5] bg-white px-2 py-0.5 font-mono text-xs font-semibold text-[#4a38f5]">
+                          {goal.identifier}
+                        </code>
+                        {goal.aliases.length > 0 && (
+                          <span className="text-[10px] text-[#888888]">
+                            (алиасы: {goal.aliases.join(", ")})
+                          </span>
+                        )}
+                      </div>
+
+                      <p className="text-[11px] text-[#666666] leading-relaxed">
+                        {goal.triggerCondition}
+                      </p>
+                      <div className="text-[10px] text-[#888888]">
+                        Данные: {goal.payloadInfo}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {/* Правила отправки конверсий (Event Rules) */}
           <div className="space-y-3 rounded-[8px] border border-[#e5e5e5] bg-[#fafafa]/30 p-4">

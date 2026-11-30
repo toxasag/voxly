@@ -5,6 +5,9 @@ import { notifyTaskAssignment, type TaskAssignmentNotificationJob } from "./modu
 import { processInvoiceReminder, type InvoiceReminderJob } from "./modules/finance/invoice-reminders.service.js";
 import { leadNotificationQueue } from "./modules/crm/leads/lead-notification.queue.js";
 import { notificationQueue } from "./modules/notifications/notification.queue.js";
+import { knowledgeBaseQueue } from "./modules/ai/knowledge-base.queue.js";
+import { conversionDispatcher } from "./modules/analytics/conversion-dispatcher.service.js";
+import { tenantProvisioningQueue } from "./modules/tenant/tenant-provisioning.queue.js";
 
 // ---------------------------------------------------------------------------
 // Background Worker (M7.2): обработчики задач очередей.
@@ -16,9 +19,23 @@ export function initBackgroundWorker(): void {
     await chargeAiUsage(job.data);
   });
 
-  // 2. Очередь timeline-sync
-  queueManager.registerHandler<{ dealId: string; action: string }>("timeline-sync", async (_job) => {
-    // Асинхронный синк таймлайна
+  // 2. Очередь timeline-sync (исторический синк переписки при подключении каналов)
+  queueManager.registerHandler<Record<string, unknown>>("timeline-sync", async (job) => {
+    if (job.name === "channel-history-sync") {
+      const { runChannelHistorySync } = await import("./modules/channels/channel-history-sync.service.js");
+      const data = job.data as {
+        tenantId?: string;
+        channelAccountId?: string;
+        channel?: "max" | "telegram" | "whatsapp";
+      };
+      if (data.tenantId && data.channelAccountId && data.channel) {
+        await runChannelHistorySync({
+          tenantId: data.tenantId,
+          channelAccountId: data.channelAccountId,
+          channel: data.channel,
+        });
+      }
+    }
   });
 
   // 3. Очередь broadcasts
@@ -61,7 +78,12 @@ export function initBackgroundWorker(): void {
 
 // Graceful shutdown
 export async function shutdownWorker(): Promise<void> {
-  await queueManager.shutdown();
-  await leadNotificationQueue.shutdown();
-  await notificationQueue.shutdown();
+  await Promise.allSettled([
+    queueManager.shutdown(),
+    leadNotificationQueue.shutdown(),
+    notificationQueue.shutdown(),
+    knowledgeBaseQueue.shutdown(),
+    conversionDispatcher.close(),
+    tenantProvisioningQueue.close(),
+  ]);
 }

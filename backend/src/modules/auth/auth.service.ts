@@ -1,7 +1,11 @@
 import type { FastifyInstance } from "fastify";
-import { createHash, randomInt, randomBytes, timingSafeEqual } from "node:crypto";
+import { randomInt, randomBytes, timingSafeEqual } from "node:crypto";
 import argon2 from "argon2";
-import { query, queryOne, transaction, type TransactionClient } from "../../db/client.js";
+import { hashToken } from "../../lib/crypto.utils.js";
+import { toDate } from "../../lib/date.utils.js";
+import { maskEmail, maskPhone } from "../../lib/mask.utils.js";
+export { maskEmail, maskPhone };
+import { query, queryOne, transaction, setRequestTenant, type TransactionClient } from "../../db/client.js";
 import { AppError, UnauthorizedError } from "../../plugins/errorHandler.js";
 import { getEnv } from "../../config/env.js";
 import { OWNER_PERMISSIONS, toPermissions } from "../../config/permissions.js";
@@ -24,6 +28,7 @@ export interface AuthTokens {
     phone: string;
     role: Role;
     platform_role: PlatformRole | null;
+    is_partner?: boolean;
     permissions: Permission[];
   };
   tenant: {
@@ -33,9 +38,23 @@ export interface AuthTokens {
     slug: string;
     plan: string;
     status: string;
+    is_partner?: boolean;
+    parent_tenant_id?: string | null;
+    owner_partner_id?: string | null;
     custom_price_rubles?: number | null;
     custom_plan_name?: string | null;
   };
+  impersonator?: {
+    id: string;
+    email: string;
+    name: string;
+    role: Role;
+    platform_role: PlatformRole | null;
+    is_partner?: boolean;
+    tenant_id: string;
+    tenant_slug: string;
+    tenant_name: string;
+  } | null;
 }
 
 export interface AuthUserRow {
@@ -47,6 +66,9 @@ export interface AuthUserRow {
   role: Role;
   platform_role: PlatformRole | null;
   permissions: string[] | null;
+  is_partner?: boolean;
+  tenant_is_partner?: boolean;
+  tenant_owner_partner_id?: string | null;
   password_hash: string;
   tenant_name: string;
   tenant_slug: string;
@@ -124,6 +146,7 @@ type RefreshOutcome =
 // ---------------------------------------------------------------------------
 
 export const USER_COLUMNS = `u.id, u.tenant_id, u.email, u.phone, u.name, u.role, u.platform_role, u.permissions,
+    u.is_partner, t.is_partner AS tenant_is_partner, t.owner_partner_id AS tenant_owner_partner_id,
     u.password_hash, t.name AS tenant_name, t.slug AS tenant_slug, t.plan AS tenant_plan,
     t.status AS tenant_status, t.custom_price_rubles AS tenant_custom_price_rubles, t.custom_plan_name AS tenant_custom_plan_name,
     t.auth_settings AS tenant_auth_settings, t.parent_tenant_id AS tenant_parent_id, t.custom_pricing AS tenant_custom_pricing`;
@@ -168,14 +191,6 @@ const SLUG_PATTERN = /^[a-z0-9]([a-z0-9-]{1,61}[a-z0-9])?$/;
  * пробный период аккаунта.
  */
 const TRIAL_DAYS = 14;
-
-function hashToken(token: string): string {
-  return createHash("sha256").update(token).digest("hex");
-}
-
-function toDate(value: Date | string): Date {
-  return value instanceof Date ? value : new Date(value);
-}
 
 /** Tenants that are suspended or past due must not receive fresh tokens. */
 function assertTenantActive(status: string): void {
@@ -325,6 +340,7 @@ export class AuthService {
         phone: user.phone,
         role: user.role,
         platform_role: user.platform_role,
+        is_partner: Boolean(user.is_partner || user.role === "partner" || user.tenant_is_partner),
         permissions: toPermissions(user.permissions),
       },
       tenant: {
@@ -333,6 +349,9 @@ export class AuthService {
         slug: user.tenant_slug,
         plan: user.tenant_plan,
         status: user.tenant_status,
+        is_partner: Boolean(user.tenant_is_partner),
+        parent_tenant_id: user.tenant_parent_id ?? null,
+        owner_partner_id: user.tenant_owner_partner_id ?? user.tenant_parent_id ?? null,
         custom_price_rubles:
           user.tenant_custom_price_rubles !== null && user.tenant_custom_price_rubles !== undefined
             ? Number(user.tenant_custom_price_rubles)
@@ -574,6 +593,7 @@ export class AuthService {
   async refreshToken(
     refreshToken: string,
     metadata?: { userAgent?: string; ip?: string },
+    impersonatorId?: string,
   ): Promise<AuthTokens> {
     const outcome = await transaction<RefreshOutcome>(async (tx) => {
       const row = await tx.queryOne<RefreshRow>(
@@ -608,7 +628,7 @@ export class AuthService {
             if (user.tenant_status === "suspended" || user.tenant_status === "past_due") {
               return { kind: "tenant_inactive", status: user.tenant_status };
             }
-            return { kind: "ok", tokens: await this.issueTokens(user, tx, successor.id, metadata) };
+            return { kind: "ok", tokens: await this.issueTokens(user, tx, successor.id, metadata, impersonatorId) };
           }
         }
 
@@ -635,12 +655,49 @@ export class AuthService {
 
       await tx.query(`UPDATE refresh_tokens SET revoked_at = now() WHERE id = $1`, [row.id]);
 
-      return { kind: "ok", tokens: await this.issueTokens(user, tx, row.id, metadata) };
+      return { kind: "ok", tokens: await this.issueTokens(user, tx, row.id, metadata, impersonatorId) };
     });
 
     switch (outcome.kind) {
-      case "ok":
-        return outcome.tokens;
+      case "ok": {
+        const tokens = outcome.tokens;
+        if (impersonatorId) {
+          const actor = await queryOne<{
+            id: string;
+            email: string;
+            name: string;
+            role: Role;
+            platform_role: PlatformRole | null;
+            is_partner: boolean;
+            tenant_id: string;
+            tenant_slug: string;
+            tenant_name: string;
+            tenant_is_partner: boolean;
+          }>(
+            `SELECT u.id, u.email, u.name, u.role, u.platform_role, u.is_partner,
+                    t.id AS tenant_id, t.slug AS tenant_slug, t.name AS tenant_name,
+                    t.is_partner AS tenant_is_partner
+             FROM users u
+             JOIN tenants t ON t.id = u.tenant_id
+             WHERE u.id = $1 AND u.deleted_at IS NULL`,
+            [impersonatorId],
+          );
+          if (actor) {
+            tokens.impersonator = {
+              id: actor.id,
+              email: actor.email,
+              name: actor.name,
+              role: actor.role,
+              platform_role: actor.platform_role,
+              is_partner: Boolean(actor.is_partner || actor.role === "partner" || actor.tenant_is_partner),
+              tenant_id: actor.tenant_id,
+              tenant_slug: actor.tenant_slug,
+              tenant_name: actor.tenant_name,
+            };
+          }
+        }
+        return tokens;
+      }
       case "unknown":
         throw new UnauthorizedError("Invalid refresh token");
       case "reused":
@@ -731,6 +788,41 @@ export class AuthService {
 
     const tokens = await this.issueTokens(user, undefined, undefined, undefined, actorUserId);
 
+    const actor = await queryOne<{
+      id: string;
+      email: string;
+      name: string;
+      role: Role;
+      platform_role: PlatformRole | null;
+      is_partner: boolean;
+      tenant_id: string;
+      tenant_slug: string;
+      tenant_name: string;
+      tenant_is_partner: boolean;
+    }>(
+      `SELECT u.id, u.email, u.name, u.role, u.platform_role, u.is_partner,
+              t.id AS tenant_id, t.slug AS tenant_slug, t.name AS tenant_name,
+              t.is_partner AS tenant_is_partner
+       FROM users u
+       JOIN tenants t ON t.id = u.tenant_id
+       WHERE u.id = $1 AND u.deleted_at IS NULL`,
+      [actorUserId],
+    );
+
+    if (actor) {
+      tokens.impersonator = {
+        id: actor.id,
+        email: actor.email,
+        name: actor.name,
+        role: actor.role,
+        platform_role: actor.platform_role,
+        is_partner: Boolean(actor.is_partner || actor.role === "partner" || actor.tenant_is_partner),
+        tenant_id: actor.tenant_id,
+        tenant_slug: actor.tenant_slug,
+        tenant_name: actor.tenant_name,
+      };
+    }
+
     await query(
       `INSERT INTO tenant_audit_log
          (tenant_id, actor_user_id, action, entity_type, entity_id, details)
@@ -751,13 +843,15 @@ export class AuthService {
   }
 
   /**
-   * Безопасный выход из режима имперсонации с полным восстановлением сессии платформенного владельца.
+   * Безопасный выход из режима имперсонации с полным восстановлением сессии
+   * владельца платформы или партнера.
    */
   async exitImpersonation(
     tokens: {
       adminRefreshToken?: string;
       adminAccessToken?: string;
       cookieRefreshToken?: string;
+      impersonatorId?: string;
     },
     meta?: { userAgent?: string; ip?: string },
   ): Promise<AuthTokens> {
@@ -767,32 +861,48 @@ export class AuthService {
     if (candidateRefresh && typeof candidateRefresh === "string" && candidateRefresh.trim().length > 0) {
       try {
         const refreshed = await this.refreshToken(candidateRefresh.trim(), meta);
-        const payload = this.app.jwt.decode<{ sub: string; tenant_id: string; role: string }>(
+        const payload = this.app.jwt.verify<{ sub: string; tenant_id: string; role: string }>(
           refreshed.access_token,
         );
         if (payload?.sub) {
-          const adminUser = await queryOne<{ id: string; platform_role: string | null }>(
-            "SELECT id, platform_role FROM users WHERE id = $1 AND deleted_at IS NULL",
+          const adminUser = await queryOne<{
+            id: string;
+            platform_role: string | null;
+            is_partner: boolean;
+            role: string;
+            tenant_is_partner: boolean;
+          }>(
+            `SELECT u.id, u.platform_role, u.is_partner, u.role, t.is_partner AS tenant_is_partner
+             FROM users u
+             JOIN tenants t ON t.id = u.tenant_id
+             WHERE u.id = $1 AND u.deleted_at IS NULL`,
             [payload.sub],
           );
-          if (adminUser?.platform_role === "platform_owner") {
+          if (
+            adminUser &&
+            (adminUser.platform_role === "platform_owner" ||
+              adminUser.is_partner === true ||
+              adminUser.role === "partner" ||
+              adminUser.tenant_is_partner === true)
+          ) {
             return refreshed;
           }
         }
       } catch {
-        // Fallback к проверке access token
+        // Fallback к проверке подписанного access token
       }
     }
 
-    // 2. Попытка восстановить через access token
+    // 2. Попытка восстановить через криптографически подписанный access token
     if (
       tokens.adminAccessToken &&
       typeof tokens.adminAccessToken === "string" &&
       tokens.adminAccessToken.trim().length > 0
     ) {
       try {
-        const payload = this.app.jwt.decode<{ sub: string; tenant_id: string; impersonator_id?: string }>(
+        const payload = this.app.jwt.verify<{ sub: string; tenant_id: string; impersonator_id?: string }>(
           tokens.adminAccessToken.trim(),
+          { ignoreExpiration: true },
         );
         const targetUserId = payload?.impersonator_id || payload?.sub;
         if (targetUserId) {
@@ -804,16 +914,43 @@ export class AuthService {
             [targetUserId],
           );
 
-          if (adminUser && adminUser.platform_role === "platform_owner") {
+          if (
+            adminUser &&
+            (adminUser.platform_role === "platform_owner" ||
+              adminUser.is_partner === true ||
+              adminUser.role === "partner" ||
+              adminUser.tenant_is_partner === true)
+          ) {
             return await this.issueTokens(adminUser, undefined, undefined, meta);
           }
         }
       } catch {
-        // Ошибка декодирования
+        // Подпись невалидна
       }
     }
 
-    throw new UnauthorizedError("Не удалось восстановить сессию администратора платформы");
+    // 3. Восстановление по impersonatorId, извлечённому из уже верифицированной сессии
+    if (tokens.impersonatorId) {
+      const adminUser = await queryOne<AuthUserRow>(
+        `SELECT ${USER_COLUMNS}
+         FROM users u
+         JOIN tenants t ON t.id = u.tenant_id
+         WHERE u.id = $1 AND u.deleted_at IS NULL`,
+        [tokens.impersonatorId],
+      );
+
+      if (
+        adminUser &&
+        (adminUser.platform_role === "platform_owner" ||
+          adminUser.is_partner === true ||
+          adminUser.role === "partner" ||
+          adminUser.tenant_is_partner === true)
+      ) {
+        return await this.issueTokens(adminUser, undefined, undefined, meta);
+      }
+    }
+
+    throw new UnauthorizedError("Не удалось восстановить сессию администратора или партнёра платформы");
   }
 
   // -- registration ---------------------------------------------------------
@@ -851,6 +988,11 @@ export class AuthService {
     };
   }
 
+  async isEmailAvailable(email: string): Promise<boolean> {
+    const existing = await this.findByEmail(email.trim().toLowerCase());
+    return existing === null;
+  }
+
   /**
    * Creates a tenant with its own subdomain plus the owner account, and signs
    * the owner in immediately.
@@ -866,7 +1008,8 @@ export class AuthService {
     slug: string;
     email: string;
     phone: string;
-    password: string;
+    password?: string;
+    passwordHash?: string;
     /** chat_id подтверждённой сессии; привязывается к владельцу. */
     telegram_chat_id?: number | null;
     /** MAX user_id подтверждённой сессии; привязывается к владельцу. */
@@ -914,10 +1057,23 @@ export class AuthService {
       });
     }
 
-    const passwordHash = await argon2.hash(input.password);
+    let passwordHash = input.passwordHash;
+    if (passwordHash === undefined) {
+      if (input.password === undefined || input.password.length === 0) {
+        throw new AppError(400, "VALIDATION_ERROR", "Password is required", {
+          password: ["Укажите пароль"],
+        });
+      }
+      passwordHash = await argon2.hash(input.password);
+    }
+
+    this.app.log.info(
+      { slug, email: maskEmail(email), phone: maskPhone(input.phone) },
+      "AuthService.register: starting registration transaction",
+    );
 
     try {
-      return await transaction(async (tx) => {
+      const tokens = await transaction(async (tx) => {
         // Гашение первым шагом внутри транзакции: `FOR UPDATE` на строке сессии
         // сериализует две одновременные регистрации по одному коду, поэтому
         // второй достанется «Код уже использован», а не второй арендатор.
@@ -926,12 +1082,24 @@ export class AuthService {
         // Пробный период аккаунта фиксируется при создании: без него страница
         // биллинга показывала бы «осталось 0 дней» новой компании.
         const tenant = await tx.queryOne<{ id: string }>(
-          `INSERT INTO tenants (name, slug, plan, status, trial_ends_at)
-           VALUES ($1, $2, 'trial', 'trial', now() + ($3::int * INTERVAL '1 day'))
+          `INSERT INTO tenants (name, slug, plan, status, trial_ends_at, ai_balance_kopecks)
+           VALUES ($1, $2, 'trial', 'trial', now() + ($3::int * INTERVAL '1 day'), 50000)
            RETURNING id`,
           [companyName, slug, TRIAL_DAYS],
         );
         if (tenant === null) throw new Error("Failed to create tenant");
+
+        // Переключаем контекст транзакции на только что созданный тенант,
+        // чтобы RLS-политики (ai_balance_topups, tenant_notification_channels) разрешали вставку.
+        await tx.query("SELECT set_config('app.tenant_id', $1, true)", [tenant.id]);
+        setRequestTenant(tenant.id);
+
+        // Стартовый баланс для AI-ботов (500 руб = 50 000 коп)
+        await tx.query(
+          `INSERT INTO ai_balance_topups (tenant_id, amount_kopecks, source, comment)
+           VALUES ($1, 50000, 'bonus', 'Стартовый баланс для AI-ботов на пробный период')`,
+          [tenant.id],
+        );
 
         // `activated_at = now()`: владелец задаёт пароль здесь же, поэтому он
         // активен сразу. Без этого он не прошёл бы выборки входа, которые
@@ -955,13 +1123,29 @@ export class AuthService {
         );
         if (user === null) throw new Error("Failed to create owner");
 
+        // Аудит-лог регистрации нового арендатора
+        await tx.query(
+          `INSERT INTO tenant_audit_log (tenant_id, actor_user_id, action, entity_type, entity_id, details)
+           VALUES ($1, $2, 'tenant.register', 'tenant', $3, $4::jsonb)`,
+          [
+            tenant.id,
+            user.id,
+            tenant.id,
+            JSON.stringify({
+              slug,
+              email: maskEmail(email),
+              has_telegram: input.telegram_chat_id !== undefined && input.telegram_chat_id !== null,
+            }),
+          ],
+        );
+
         if (input.telegram_chat_id) {
           await tx.query(
             `INSERT INTO tenant_notification_channels (
                tenant_id, channel_type, destination, extra_meta, is_active, is_verified
              )
              VALUES ($1, 'telegram', $2, $3, true, true)
-             ON CONFLICT (tenant_id, channel_type, destination) DO UPDATE
+             ON CONFLICT (tenant_id, channel_type, destination) WHERE channel_type IN ('email', 'telegram', 'whatsapp') DO UPDATE
              SET is_active = true, is_verified = true, updated_at = now()`,
             [
               tenant.id,
@@ -985,7 +1169,18 @@ export class AuthService {
 
         return this.issueTokens(created, tx);
       });
+
+      this.app.log.info(
+        { tenantId: tokens.tenant.id, slug: tokens.tenant.slug, userId: tokens.user.id },
+        "AuthService.register: successfully completed",
+      );
+
+      return tokens;
     } catch (error) {
+      this.app.log.error(
+        { slug, email: maskEmail(email), err: error },
+        "AuthService.register: failed during transaction",
+      );
       // 23505 = unique_violation. Несколько разных ограничений дают этот код, и
       // сообщения должны отличаться, иначе занятый Telegram выглядел бы как
       // занятый поддомен.
@@ -1021,15 +1216,54 @@ export class AuthService {
    * Позволяет восстанавливать сессию при открытии вкладки или перезагрузке без лишней
    * ротации и race conditions между вкладками.
    */
-  async getMe(userId: string, tenantId: string): Promise<{
+  async getMe(userId: string, tenantId: string, impersonatorId?: string): Promise<{
     user: AuthTokens["user"];
     tenant: AuthTokens["tenant"];
+    impersonator?: AuthTokens["impersonator"];
   }> {
     const user = await this.findById(userId, tenantId);
     if (user === null) {
       throw new UnauthorizedError("User not found");
     }
     assertTenantActive(user.tenant_status);
+
+    let impersonator: AuthTokens["impersonator"] = null;
+    if (impersonatorId) {
+      const imp = await queryOne<{
+        id: string;
+        email: string;
+        name: string;
+        role: Role;
+        platform_role: PlatformRole | null;
+        is_partner: boolean;
+        tenant_id: string;
+        tenant_slug: string;
+        tenant_name: string;
+        tenant_is_partner: boolean;
+      }>(
+        `SELECT u.id, u.email, u.name, u.role, u.platform_role, u.is_partner,
+                t.id AS tenant_id, t.slug AS tenant_slug, t.name AS tenant_name,
+                t.is_partner AS tenant_is_partner
+         FROM users u
+         JOIN tenants t ON t.id = u.tenant_id
+         WHERE u.id = $1 AND u.deleted_at IS NULL`,
+        [impersonatorId],
+      );
+      if (imp) {
+        impersonator = {
+          id: imp.id,
+          email: imp.email,
+          name: imp.name,
+          role: imp.role,
+          platform_role: imp.platform_role,
+          is_partner: Boolean(imp.is_partner || imp.role === "partner" || imp.tenant_is_partner),
+          tenant_id: imp.tenant_id,
+          tenant_slug: imp.tenant_slug,
+          tenant_name: imp.tenant_name,
+        };
+      }
+    }
+
     return {
       user: {
         id: user.id,
@@ -1038,6 +1272,7 @@ export class AuthService {
         phone: user.phone,
         role: user.role,
         platform_role: user.platform_role,
+        is_partner: Boolean(user.is_partner || user.role === "partner" || user.tenant_is_partner),
         permissions: toPermissions(user.permissions),
       },
       tenant: {
@@ -1046,12 +1281,16 @@ export class AuthService {
         slug: user.tenant_slug,
         plan: user.tenant_plan,
         status: user.tenant_status,
+        is_partner: Boolean(user.tenant_is_partner),
+        parent_tenant_id: user.tenant_parent_id ?? null,
+        owner_partner_id: user.tenant_owner_partner_id ?? user.tenant_parent_id ?? null,
         custom_price_rubles:
           user.tenant_custom_price_rubles !== null && user.tenant_custom_price_rubles !== undefined
             ? Number(user.tenant_custom_price_rubles)
             : null,
         custom_plan_name: user.tenant_custom_plan_name ?? null,
       },
+      ...(impersonator ? { impersonator } : {}),
     };
   }
 

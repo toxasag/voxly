@@ -15,6 +15,7 @@ import { CrmPipelineService } from "../crm/crm-pipeline.service.js";
 import { nextTypingPauseMs } from "../ai/agent-reply.js";
 import { IncomingMessageBuffer, type BufferedIncoming } from "./incoming-buffer.js";
 import { ChatMediaService } from "../crm/chat/media.service.js";
+import { messageTranslationService } from "../crm/translation/message-translation.service.js";
 import { resolveOutboundMedia, isMeaningfulCaption } from "./media-resolver.js";
 import {
   registerOutboundSender,
@@ -50,26 +51,28 @@ import { chatEventBus } from "../crm/chat/chat-events.js";
 
 /** Таймаут подключения к Telegram, как в `TelegramMtprotoService`. */
 const CONNECTION_TIMEOUT_MS = 20_000;
-const CONNECTION_RETRIES = 3;
+const CONNECTION_RETRIES = 10;
 
 /**
- * Задержка первого подъёма сессий после старта процесса.
- *
- * Не сразу: миграции в entrypoint только что завершились, и нагружать старт
- * подключением к Telegram по всем аккаунтам одновременно с прогревом приложения
- * незачем. Плюс healthcheck успевает пройти до первой сетевой операции.
+ * Короткая задержка первого подъёма сессий после старта процесса:
+ * достаточно для старта HTTP-сервера, при этом минимизирует окно рестарта.
  */
-const STARTUP_DELAY_MS = 15_000;
+const STARTUP_DELAY_MS = 3_000;
 
 /**
- * Периодическая сверка списка аккаунтов.
- *
- * Аккаунт могли подключить или отключить после старта процесса. Опрос раз в
- * минуту вместо подписки на изменения в БД: LISTEN/NOTIFY потребовал бы
- * отдельного соединения из пула, а задержка до минуты для подключения канала
- * незаметна.
+ * Периодическая сверка списка аккаунтов и проверка живости сокетов.
  */
 const RESYNC_INTERVAL_MS = 60_000;
+
+/**
+ * Периодический догоняющий проход (gap-recovery) по последним личным диалогам.
+ * Закрывает любые пропуски MTProto-апдейтов при рестарте контейнера,
+ * реконнекте сокета или сетевых провалах, т.к. StringSession не хранит pts/qts.
+ */
+const GAP_RECOVERY_INTERVAL_MS = 120_000;
+const GAP_RECOVERY_MAX_LOOKBACK_MS = 6 * 60 * 60 * 1000;
+const GAP_RECOVERY_DEFAULT_LOOKBACK_MS = 30 * 60 * 1000;
+const GAP_RECOVERY_OVERLAP_MS = 120_000;
 
 interface Logger {
   info: (obj: object, message: string) => void;
@@ -81,20 +84,27 @@ interface AccountRow {
   id: string;
   tenant_id: string;
   label: string;
+  remote_user_id?: string | null;
   credentials: { session?: string } | null;
   credentials_encrypted: boolean;
+  last_sync_at?: Date | string | null;
 }
 
 interface ActiveConnection {
   accountId: string;
   tenantId: string;
   client: TelegramClient;
+  myId?: string;
+  myUsername?: string;
   /** Снятие обработчика при отключении аккаунта. */
   detach: () => void;
+  /** Время последнего успешного прохода gap-recovery. */
+  lastGapRecoveryAt: number;
 }
 
 export class TelegramTransportService {
   private readonly connections = new Map<string, ActiveConnection>();
+  private readonly recoveringAccounts = new Set<string>();
   private readonly buffer: IncomingMessageBuffer;
   /** Профили собеседников: имя не меняется каждое сообщение. */
   private readonly profiles = new ChannelProfileCache();
@@ -159,8 +169,8 @@ export class TelegramTransportService {
     this.unregisterStory = registerStoryPublisher("telegram", (payload) =>
       this.sendStory(payload),
     );
-    this.unregisterPhoneResolver = registerTelegramPhoneResolver((tenantId, phoneDigits) =>
-      this.resolveUserByPhone(tenantId, phoneDigits),
+    this.unregisterPhoneResolver = registerTelegramPhoneResolver((tenantId, phoneDigits, options) =>
+      this.resolveUserByPhone(tenantId, phoneDigits, options),
     );
     this.unregisterHistorySyncer = registerTelegramHistorySyncer((params) =>
       this.syncDialogHistory(params),
@@ -247,7 +257,7 @@ export class TelegramTransportService {
       // `runWithTenantContext`.
       accounts = await runWithPlatformScope(() =>
         query<AccountRow>(
-          `SELECT id, tenant_id, label, credentials, credentials_encrypted
+          `SELECT id, tenant_id, label, credentials, credentials_encrypted, last_sync_at
            FROM channel_accounts
            WHERE channel = 'telegram'
              AND status = 'connected'
@@ -275,10 +285,29 @@ export class TelegramTransportService {
       this.log.info({ accountId }, "Telegram account disconnected from transport");
     }
 
-    // Подключаем новые.
+    // Подключаем новые, переподключаем отвалившиеся сокеты и запускаем периодический gap-recovery.
     for (const account of accounts) {
-      if (this.connections.has(account.id)) continue;
       if (this.stopped) return;
+
+      const existing = this.connections.get(account.id);
+      if (existing) {
+        if (!existing.client.connected) {
+          this.log.warn(
+            { accountId: account.id, label: account.label },
+            "Telegram MTProto socket disconnected — reattaching and running gap-recovery",
+          );
+          existing.detach();
+          await this.destroy(existing.client);
+          this.connections.delete(account.id);
+          await this.attach(account);
+          continue;
+        }
+
+        if (Date.now() - existing.lastGapRecoveryAt >= GAP_RECOVERY_INTERVAL_MS) {
+          void this.recoverMissedMessages(account, existing, null);
+        }
+        continue;
+      }
 
       await this.attach(account);
     }
@@ -326,6 +355,7 @@ export class TelegramTransportService {
     try {
       client = new TelegramClient(new StringSession(sessionState), apiId, apiHash, {
         connectionRetries: CONNECTION_RETRIES,
+        autoReconnect: true,
         timeout: Math.floor(CONNECTION_TIMEOUT_MS / 1000),
         deviceModel: "GETVOXLY CRM",
         systemVersion: "1.0",
@@ -348,6 +378,10 @@ export class TelegramTransportService {
         return;
       }
 
+      const me = (await client.getMe().catch(() => null)) as Api.User | null;
+      const myId = me?.id ? String(me.id) : (account.remote_user_id || undefined);
+      const myUsername = me?.username ? me.username.toLowerCase().replace(/^@/, "") : undefined;
+
       const handler = (event: NewMessageEvent): void => {
         void this.onIncoming(account, event);
       };
@@ -357,12 +391,17 @@ export class TelegramTransportService {
       const messageFilter = new NewMessage({});
       client.addEventHandler(handler, messageFilter);
 
-      this.connections.set(account.id, {
+      const previousLastSyncAt = account.last_sync_at ? new Date(account.last_sync_at) : null;
+      const connection: ActiveConnection = {
         accountId: account.id,
         tenantId: account.tenant_id,
         client,
+        myId,
+        myUsername,
         detach: () => client?.removeEventHandler(handler, messageFilter),
-      });
+        lastGapRecoveryAt: Date.now(),
+      };
+      this.connections.set(account.id, connection);
 
       // Запись — в контексте арендатора: `WITH CHECK` политики не содержит
       // `platform_scope()`, поэтому в platform-scope этот UPDATE не затронул бы
@@ -375,6 +414,11 @@ export class TelegramTransportService {
         { accountId: account.id, label: account.label },
         "Telegram account attached to transport",
       );
+
+      // Догоняющая синхронизация сразу после подключения/реконнекта:
+      // подтягивает сообщения, пришедшие во время деплоя/перезапуска/разрыва сокета,
+      // и одновременно прогревает кэш access_hash сущностей GramJS.
+      void this.recoverMissedMessages(account, connection, previousLastSyncAt);
     } catch (error) {
       this.log.error(
         { error, accountId: account.id },
@@ -382,6 +426,200 @@ export class TelegramTransportService {
       );
 
       if (client !== null) await this.destroy(client);
+    }
+  }
+
+  /**
+   * Догоняющая синхронизация пропущенных личных сообщений Telegram (gap-recovery).
+   *
+   * Запускается после старта/реконнекта и периодически раз в 2 минуты.
+   * Опирается на `external_message_id` для строгой идемпотентности без дублей.
+   */
+  private async recoverMissedMessages(
+    account: AccountRow,
+    connection: ActiveConnection,
+    previousLastSyncAt: Date | null,
+  ): Promise<void> {
+    if (this.stopped || !connection.client.connected) return;
+    if (this.recoveringAccounts.has(account.id)) return;
+    this.recoveringAccounts.add(account.id);
+
+    const nowMs = Date.now();
+    const minAllowedMs = nowMs - GAP_RECOVERY_MAX_LOOKBACK_MS;
+    const catchUpSinceMs =
+      previousLastSyncAt && Number.isFinite(previousLastSyncAt.getTime())
+        ? Math.max(minAllowedMs, previousLastSyncAt.getTime() - GAP_RECOVERY_OVERLAP_MS)
+        : Math.max(minAllowedMs, nowMs - (previousLastSyncAt === null ? 10 * 60 * 1000 : GAP_RECOVERY_DEFAULT_LOOKBACK_MS));
+
+    const systemBotId = process.env.TELEGRAM_AUTH_BOT_TOKEN?.split(":")[0]?.trim();
+    const systemBotUsername = (process.env.TELEGRAM_AUTH_BOT_USERNAME || "GetVoxlybot")
+      .trim()
+      .toLowerCase()
+      .replace(/^@/, "");
+
+    let recoveredCount = 0;
+
+    try {
+      const dialogs = await connection.client.getDialogs({ limit: 40 });
+
+      for (const dialog of dialogs) {
+        if (this.stopped || !connection.client.connected) break;
+        if (!dialog.isUser) continue;
+
+        const entity = dialog.entity;
+        if (!(entity instanceof Api.User)) continue;
+        if (entity.bot || entity.self) continue;
+
+        const peerId = entity.id?.toString();
+        if (!peerId) continue;
+        if (connection.myId && peerId === connection.myId) continue;
+
+        const uname = entity.username?.trim().toLowerCase().replace(/^@/, "");
+        if (
+          (systemBotId && peerId === systemBotId) ||
+          (systemBotUsername && uname === systemBotUsername)
+        ) {
+          continue;
+        }
+
+        const dialogDateMs = typeof dialog.date === "number" ? dialog.date * 1000 : 0;
+        if (dialogDateMs > 0 && dialogDateMs < catchUpSinceMs) {
+          continue;
+        }
+
+        const profile: ChannelProfile = {
+          firstName: entity.firstName ?? undefined,
+          lastName: entity.lastName ?? undefined,
+          username: entity.username ?? undefined,
+          phone: entity.phone ?? undefined,
+          isBot: Boolean(entity.bot),
+        };
+        this.profiles.set(account.id, peerId, profile);
+
+        if (
+          isBotSender({
+            profile,
+            channel: "telegram",
+            chatId: peerId,
+            senderTelegramUsername: profile.username,
+            senderName: profile.firstName || peerId,
+            isBot: profile.isBot,
+          })
+        ) {
+          continue;
+        }
+
+        let msgs: Api.Message[] = [];
+        try {
+          const fetched = await connection.client.getMessages(entity, { limit: 15 });
+          msgs = [...fetched].reverse();
+        } catch (fetchErr) {
+          this.log.warn(
+            { err: fetchErr, accountId: account.id, peerId },
+            "Gap-recovery: failed to fetch messages for Telegram dialog",
+          );
+          continue;
+        }
+
+        for (const msg of msgs) {
+          if (typeof msg.id !== "number" || typeof msg.date !== "number") continue;
+          const msgDateMs = msg.date * 1000;
+          if (msgDateMs < catchUpSinceMs) continue;
+
+          const externalMsgId = String(msg.id);
+          const alreadyExists = await runWithTenantContext(account.tenant_id, () =>
+            queryOne<{ id: string }>(
+              `SELECT id FROM deal_messages
+               WHERE tenant_id = $1
+                 AND channel = 'telegram'
+                 AND delivery_status <> 'failed'
+                 AND metadata->>'external_message_id' = $2
+               LIMIT 1`,
+              [account.tenant_id, externalMsgId],
+            ),
+          ).catch(() => null);
+
+          if (alreadyExists) continue;
+
+          const text = typeof msg.message === "string" ? msg.message.trim() : "";
+          let mediaAttachment: { url: string; mimeType: string; filename: string } | null = null;
+          if (msg.media) {
+            mediaAttachment = await this.extractAndStoreMedia(connection.client, msg, account.tenant_id);
+          }
+
+          if (text.length === 0 && !mediaAttachment) continue;
+
+          const contentText =
+            text || (mediaAttachment?.mimeType.startsWith("image/") ? "Фотография" : "Вложение");
+          const msgDate = new Date(msgDateMs);
+
+          if (msg.out === true || (connection.myId !== undefined && msg.senderId?.toString() === connection.myId)) {
+            await runWithTenantContext(account.tenant_id, () =>
+              this.crm.processNativeOutbound({
+                tenantId: account.tenant_id,
+                channel: "telegram",
+                channelAccountId: account.id,
+                chatId: peerId,
+                text: contentText,
+                senderName: "Менеджер",
+                pauseMinutes: 60,
+                attachment: mediaAttachment?.url ?? null,
+                attachmentType: mediaAttachment?.mimeType ?? null,
+                externalMessageId: externalMsgId,
+                messageTimestamp: msgDate,
+              }),
+            ).catch((err) => {
+              this.log.warn({ err, accountId: account.id, peerId, externalMsgId }, "Gap-recovery outbound failed");
+            });
+            continue;
+          }
+
+          const crmRes = await runWithTenantContext(account.tenant_id, () =>
+            this.crm.processIncoming({
+              tenantId: account.tenant_id,
+              channel: "telegram",
+              channelAccountId: account.id,
+              chatId: peerId,
+              text: contentText,
+              senderName: profile.firstName || peerId,
+              senderTelegramChatId: peerId,
+              senderTelegramUsername: profile.username,
+              senderPhone: profile.phone,
+              profile,
+              attachment: mediaAttachment?.url ?? null,
+              attachmentType: mediaAttachment?.mimeType ?? null,
+              externalMessageId: externalMsgId,
+              messageTimestamp: msgDate,
+            }),
+          ).catch((err) => {
+            this.log.warn({ err, accountId: account.id, peerId, externalMsgId }, "Gap-recovery inbound failed");
+            return null;
+          });
+
+          if (crmRes?.inboundMessageId) {
+            recoveredCount++;
+          }
+        }
+      }
+
+      connection.lastGapRecoveryAt = Date.now();
+      await runWithTenantContext(account.tenant_id, () =>
+        query(`UPDATE channel_accounts SET last_sync_at = now() WHERE id = $1`, [account.id]),
+      ).catch(() => {});
+
+      if (recoveredCount > 0) {
+        this.log.info(
+          { accountId: account.id, label: account.label, recoveredCount },
+          "Telegram gap-recovery imported missed incoming messages",
+        );
+      }
+    } catch (error) {
+      this.log.warn(
+        { error, accountId: account.id, label: account.label },
+        "Telegram gap-recovery failed",
+      );
+    } finally {
+      this.recoveringAccounts.delete(account.id);
     }
   }
 
@@ -510,21 +748,116 @@ export class TelegramTransportService {
 
       if (senderId === undefined || chatId === undefined) return;
 
+      const connection = this.connections.get(account.id);
+      const myId = connection?.myId || account.remote_user_id || undefined;
+
+      // Игнорируем Saved Messages («Избранное») и сообщения самому себе
+      if (myId && (chatId === myId || (senderId === myId && chatId === senderId))) {
+        return;
+      }
+
+      const systemBotId = process.env.TELEGRAM_AUTH_BOT_TOKEN?.split(":")[0]?.trim();
+      const systemBotUsername = (process.env.TELEGRAM_AUTH_BOT_USERNAME || "GetVoxlybot").trim().toLowerCase().replace(/^@/, "");
+
+      if (
+        (systemBotId && (senderId === systemBotId || chatId === systemBotId)) ||
+        (systemBotUsername && (senderId.toLowerCase() === systemBotUsername || chatId.toLowerCase() === systemBotUsername))
+      ) {
+        this.log.info(
+          { senderId, chatId, systemBotId, systemBotUsername, accountId: account.id },
+          "Skipping incoming message from system notification bot",
+        );
+        return;
+      }
+
+      // Проверка нативного флага бота в GramJS
+      const senderEntity = message.sender;
+      if (senderEntity instanceof Api.User && senderEntity.bot) {
+        this.log.info(
+          { senderId, accountId: account.id },
+          "Skipping lead/contact creation: sender is a bot",
+        );
+        return;
+      }
+
       // Быстрая проверка: если профиль отправителя уже в кэше и это бот — сразу игнорируем
       const cachedProfile = this.profiles.get(account.id, senderId);
-      if (cachedProfile && isBotSender({ profile: cachedProfile, channel: "telegram", chatId })) {
+      if (
+        (cachedProfile && isBotSender({ profile: cachedProfile, channel: "telegram", chatId })) ||
+        isBotSender({ channel: "telegram", chatId, senderName: senderId, isBot: senderEntity instanceof Api.User ? senderEntity.bot : undefined })
+      ) {
         this.log.info(
-          { senderId, username: cachedProfile.username, accountId: account.id },
-          `Skipping lead/contact creation: sender is a bot (@${(cachedProfile.username || "").replace(/^@/, "")})`,
+          { senderId, username: cachedProfile?.username, accountId: account.id },
+          `Skipping lead/contact creation: sender is a bot`,
         );
         return;
       }
 
       const text = typeof message.message === "string" ? message.message.trim() : "";
 
+      // Защита от зацикливания уведомлений CRM
+      if (
+        text.startsWith("Новая заявка:") ||
+        (text.includes("Этап: Новый лид") && text.includes("Суть обращения:")) ||
+        text.includes("Открыть сделку в CRM")
+      ) {
+        this.log.info(
+          { senderId, chatId, accountId: account.id },
+          "Skipping incoming message: internal CRM notification loopback detected",
+        );
+        return;
+      }
+
+      // Проверяем контактную карточку Telegram (Api.MessageMediaContact)
+      const contactMedia =
+        message.contact ||
+        (message.media instanceof Api.MessageMediaContact ? message.media : null);
+      let contactCardText = "";
+      let contactCardPhone: string | undefined = undefined;
+      let contactCardName: string | undefined = undefined;
+      if (contactMedia) {
+        contactCardName = [contactMedia.firstName, contactMedia.lastName]
+          .filter(Boolean)
+          .join(" ")
+          .trim();
+        contactCardPhone = contactMedia.phoneNumber?.startsWith("+")
+          ? contactMedia.phoneNumber
+          : contactMedia.phoneNumber
+          ? `+${contactMedia.phoneNumber}`
+          : undefined;
+        contactCardText = `Контакт: ${contactCardName || "Без имени"}${
+          contactCardPhone ? ` (${contactCardPhone})` : ""
+        }`;
+      }
+
+      // Извлечение метаданных пересылки (Forward)
+      let forwardMetadata: Record<string, unknown> | undefined = undefined;
+      if (message.fwdFrom) {
+        const fwd = message.fwdFrom;
+        forwardMetadata = {
+          is_forwarded: true,
+          forward_from_name: fwd.fromName || (fwd as any).postAuthor || undefined,
+          forward_date: fwd.date ? new Date(fwd.date * 1000).toISOString() : undefined,
+        };
+      }
+
+      const effectiveText = text || contactCardText;
+      const combinedMetadata: Record<string, unknown> | undefined =
+        forwardMetadata || contactMedia
+          ? {
+              ...forwardMetadata,
+              ...(contactMedia
+                ? {
+                    is_contact_card: true,
+                    contact_phone: contactCardPhone,
+                    contact_name: contactCardName,
+                  }
+                : {}),
+            }
+          : undefined;
+
       // Проверяем наличие медиавложения (фотография, документ)
       let mediaAttachment: { url: string; mimeType: string; filename: string } | null = null;
-      const connection = this.connections.get(account.id);
       if (connection && message.media) {
         mediaAttachment = await this.extractAndStoreMedia(
           connection.client,
@@ -533,11 +866,16 @@ export class TelegramTransportService {
         );
       }
 
-      // M5.3: Зеркалирование нативных исходящих от оператора (fromMe)
-      if (message.out === true) {
-        if (text.length > 0 || mediaAttachment !== null) {
+      const externalMessageId = typeof message.id === "number" ? String(message.id) : undefined;
+      const messageTimestamp =
+        typeof message.date === "number" ? new Date(message.date * 1000) : undefined;
+
+      // M5.3: Зеркалирование нативных исходящих от оператора (fromMe / out)
+      const isFromOperator = message.out === true || (myId !== undefined && senderId === myId);
+      if (isFromOperator) {
+        if (effectiveText.length > 0 || mediaAttachment !== null) {
           const contentText =
-            text || (mediaAttachment?.mimeType.startsWith("image/") ? "Фотография" : "Вложение");
+            effectiveText || (mediaAttachment?.mimeType.startsWith("image/") ? "Фотография" : "Вложение");
           await runWithTenantContext(account.tenant_id, () =>
             this.crm.processNativeOutbound({
               tenantId: account.tenant_id,
@@ -546,9 +884,11 @@ export class TelegramTransportService {
               chatId,
               text: contentText,
               senderName: "Менеджер",
-              pauseMinutes: 30,
+              pauseMinutes: 60,
               attachment: mediaAttachment?.url ?? null,
               attachmentType: mediaAttachment?.mimeType ?? null,
+              externalMessageId,
+              messageTimestamp,
             }),
           ).catch((error) => {
             this.log.error(
@@ -561,7 +901,7 @@ export class TelegramTransportService {
       }
 
       // Если ни текста, ни медиа — пропускаем
-      if (text.length === 0 && mediaAttachment === null) {
+      if (effectiveText.length === 0 && mediaAttachment === null) {
         this.log.info(
           { accountId: account.id },
           "Incoming message without text or media — ignored",
@@ -572,17 +912,20 @@ export class TelegramTransportService {
       // Если получено медиа (фотография или документ)
       if (mediaAttachment !== null) {
         const profile = connection ? await this.fetchProfile(connection, senderId) : null;
-        if (profile && isBotSender({ profile, channel: "telegram", chatId })) {
+        if (
+          (profile && isBotSender({ profile, channel: "telegram", chatId })) ||
+          isBotSender({ channel: "telegram", chatId, senderName: senderId, isBot: profile?.isBot })
+        ) {
           this.log.info(
-            { senderId, username: profile.username, accountId: account.id },
-            `Skipping lead/contact creation: sender is a bot (@${(profile.username || "").replace(/^@/, "")})`,
+            { senderId, username: profile?.username, accountId: account.id },
+            `Skipping lead/contact creation: sender is a bot`,
           );
           return;
         }
 
         const senderName = profile?.firstName || senderId;
         const contentText =
-          text || (mediaAttachment.mimeType.startsWith("image/") ? "Фотография" : "Вложение");
+          effectiveText || (mediaAttachment.mimeType.startsWith("image/") ? "Фотография" : "Вложение");
 
         const crmResult = await runWithTenantContext(account.tenant_id, () =>
           this.crm.processIncoming({
@@ -594,9 +937,13 @@ export class TelegramTransportService {
             senderName,
             senderTelegramChatId: senderId,
             senderTelegramUsername: profile?.username,
+            senderPhone: contactCardPhone || profile?.phone,
             profile: profile ?? undefined,
             attachment: mediaAttachment.url,
             attachmentType: mediaAttachment.mimeType,
+            sourceMetadata: combinedMetadata,
+            externalMessageId,
+            messageTimestamp,
           }),
         ).catch((error) => {
           this.log.error(
@@ -632,25 +979,102 @@ export class TelegramTransportService {
         }
 
         // Если с медиа была текстовая подпись, передаем её в буфер для AI-бота
-        if (text.length > 0) {
+        if (effectiveText.length > 0) {
           this.buffer.add({
             tenantId: account.tenant_id,
             channelAccountId: account.id,
             chatId,
             peerId: senderId,
-            text,
+            text: effectiveText,
+            sourceMetadata: combinedMetadata,
+            alreadyPersisted: Boolean(crmResult?.dealId),
+            dealId: crmResult?.dealId ?? null,
+            contactId: crmResult?.contactId ?? null,
           });
         }
         return;
       }
 
-      // Обычное текстовое входящее сообщение передаем в дебаунс-буфер
+      // Немедленно сохраняем текстовое входящее в CRM (с external_message_id и SSE-событием),
+      // чтобы оператор видел ответ клиента без 15-20с задержки и сообщение не терялось при рестарте.
+      // Дебаунс-буфер используется только для группировки реплик перед ответом AI-бота.
+      const profile = connection ? await this.fetchProfile(connection, senderId) : null;
+      if (
+        (profile && isBotSender({ profile, channel: "telegram", chatId })) ||
+        isBotSender({
+          channel: "telegram",
+          chatId,
+          senderTelegramUsername: profile?.username,
+          senderName: profile?.firstName || senderId,
+          isBot: profile?.isBot,
+        })
+      ) {
+        this.log.info(
+          { senderId, username: profile?.username, accountId: account.id },
+          `Skipping lead/contact creation: sender is a bot (@${(profile?.username || "").replace(/^@/, "")})`,
+        );
+        return;
+      }
+
+      const crmResult = await runWithTenantContext(account.tenant_id, () =>
+        this.crm.processIncoming({
+          tenantId: account.tenant_id,
+          channel: "telegram",
+          channelAccountId: account.id,
+          chatId,
+          text: effectiveText,
+          senderName: profile?.firstName || senderId,
+          senderTelegramChatId: senderId,
+          senderTelegramUsername: profile?.username,
+          senderPhone: contactCardPhone || profile?.phone,
+          profile: profile ?? undefined,
+          sourceMetadata: combinedMetadata,
+          externalMessageId,
+          messageTimestamp,
+        }),
+      ).catch((error) => {
+        this.log.error(
+          { error, accountId: account.id, chatId, externalMessageId },
+          "Failed to persist incoming Telegram text message",
+        );
+        return null;
+      });
+
+      if (crmResult?.isPersonal) {
+        this.log.info({ senderId }, "Personal Telegram contact message ignored by CRM");
+        return;
+      }
+
+      if (crmResult?.isBot) {
+        this.log.info({ senderId, username: profile?.username }, "Bot Telegram message ignored by CRM");
+        return;
+      }
+
+      if (crmResult?.dealId && crmResult.isNewDeal) {
+        void this.syncDialogHistory({
+          tenantId: account.tenant_id,
+          dealId: crmResult.dealId,
+          channelAccountId: account.id,
+          peerId: senderId,
+          username: profile?.username,
+          phone: profile?.phone,
+          limit: 50,
+        }).catch((err) => {
+          this.log.warn({ err, dealId: crmResult.dealId }, "Failed to sync Telegram history for new deal");
+        });
+      }
+
+      // Передаём текст в дебаунс-буфер для AI-бота (без повторной записи в deal_messages)
       this.buffer.add({
         tenantId: account.tenant_id,
         channelAccountId: account.id,
         chatId,
         peerId: senderId,
-        text,
+        text: effectiveText,
+        sourceMetadata: combinedMetadata,
+        alreadyPersisted: Boolean(crmResult?.dealId),
+        dealId: crmResult?.dealId ?? null,
+        contactId: crmResult?.contactId ?? null,
       });
     } catch (error) {
       this.log.error({ error, accountId: account.id }, "Failed to handle incoming message");
@@ -676,66 +1100,82 @@ export class TelegramTransportService {
     // заполнить имя потом будет нечем. Отказ не мешает сохранить переписку.
     const profile = await this.fetchProfile(connection, batch.peerId);
 
+    const systemBotId = process.env.TELEGRAM_AUTH_BOT_TOKEN?.split(":")[0]?.trim();
+
     // Защита от ботов: если собеседник — бот, прерываем обработку до создания контактов/сделок
-    if (profile && isBotSender({ profile, channel: "telegram", chatId: batch.chatId })) {
+    if (
+      (systemBotId && (batch.peerId === systemBotId || batch.chatId === systemBotId)) ||
+      isBotSender({
+        profile,
+        channel: "telegram",
+        chatId: batch.chatId,
+        senderTelegramUsername: profile?.username,
+        senderName: profile?.firstName || batch.peerId,
+        isBot: profile?.isBot ?? (batch.peerId === systemBotId ? true : undefined),
+      })
+    ) {
       this.log.info(
-        { peerId: batch.peerId, username: profile.username, channelAccountId: batch.channelAccountId },
-        `Skipping lead/contact creation: sender is a bot (@${(profile.username || "").replace(/^@/, "")})`,
+        { peerId: batch.peerId, username: profile?.username, channelAccountId: batch.channelAccountId },
+        `Skipping lead/contact creation: sender is a bot (@${(profile?.username || "").replace(/^@/, "")})`,
       );
       return;
     }
 
-    // 2. Сохраняем входящее сообщение в CRM и получаем/создаём контакт и сделку.
-    let dealId: string | null = null;
-    let contactId: string | null = null;
+    // 2. Сохраняем входящее сообщение в CRM, если оно ещё не было сохранено мгновенно в onIncoming.
+    let dealId: string | null = batch.dealId ?? null;
+    let contactId: string | null = batch.contactId ?? null;
 
-    try {
-      const crmResult = await runWithTenantContext(batch.tenantId, () =>
-        this.crm.processIncoming({
-          tenantId: batch.tenantId,
-          channel: "telegram",
-          channelAccountId: batch.channelAccountId,
-          chatId: batch.chatId,
-          text: batch.text,
-          senderName: batch.peerId,
-          senderTelegramChatId: batch.peerId,
-          senderTelegramUsername: profile?.username,
-          profile: profile ?? undefined,
-        }),
-      );
+    if (!batch.alreadyPersisted || !dealId) {
+      try {
+        const crmResult = await runWithTenantContext(batch.tenantId, () =>
+          this.crm.processIncoming({
+            tenantId: batch.tenantId,
+            channel: "telegram",
+            channelAccountId: batch.channelAccountId,
+            chatId: batch.chatId,
+            text: batch.text,
+            senderName: profile?.firstName || batch.peerId,
+            senderTelegramChatId: batch.peerId,
+            senderTelegramUsername: profile?.username,
+            senderPhone: profile?.phone,
+            profile: profile ?? undefined,
+            sourceMetadata: batch.sourceMetadata,
+          }),
+        );
 
-      if (crmResult.isPersonal) {
-        this.log.info({ peerId: batch.peerId }, "Personal Telegram contact message ignored by CRM");
-        return;
+        if (crmResult.isPersonal) {
+          this.log.info({ peerId: batch.peerId }, "Personal Telegram contact message ignored by CRM");
+          return;
+        }
+
+        if (crmResult.isBot) {
+          this.log.info({ peerId: batch.peerId, username: profile?.username }, "Bot Telegram message ignored by CRM");
+          return;
+        }
+
+        dealId = crmResult.dealId;
+        contactId = crmResult.contactId;
+
+        // Фоновая синхронизация предшествующей истории переписки при создании сделки
+        if (crmResult.dealId && crmResult.isNewDeal) {
+          void this.syncDialogHistory({
+            tenantId: batch.tenantId,
+            dealId: crmResult.dealId,
+            channelAccountId: batch.channelAccountId,
+            peerId: batch.peerId,
+            username: profile?.username,
+            phone: profile?.phone,
+            limit: 50,
+          }).catch((err) => {
+            this.log.warn({ err, dealId: crmResult.dealId }, "Failed to sync Telegram history for new deal");
+          });
+        }
+      } catch (error) {
+        this.log.error(
+          { error, chatId: batch.chatId, channelAccountId: batch.channelAccountId },
+          "Failed to process CRM pipeline for incoming batch",
+        );
       }
-
-      if (crmResult.isBot) {
-        this.log.info({ peerId: batch.peerId, username: profile?.username }, "Bot Telegram message ignored by CRM");
-        return;
-      }
-
-      dealId = crmResult.dealId;
-      contactId = crmResult.contactId;
-
-      // Фоновая синхронизация предшествующей истории переписки при создании сделки
-      if (crmResult.dealId && crmResult.isNewDeal) {
-        void this.syncDialogHistory({
-          tenantId: batch.tenantId,
-          dealId: crmResult.dealId,
-          channelAccountId: batch.channelAccountId,
-          peerId: batch.peerId,
-          username: profile?.username,
-          phone: profile?.phone,
-          limit: 50,
-        }).catch((err) => {
-          this.log.warn({ err, dealId: crmResult.dealId }, "Failed to sync Telegram history for new deal");
-        });
-      }
-    } catch (error) {
-      this.log.error(
-        { error, chatId: batch.chatId, channelAccountId: batch.channelAccountId },
-        "Failed to process CRM pipeline for incoming batch",
-      );
     }
 
     // 3. Проверяем AI Handoff (пауза бота при недавнем ответе оператора или выключенном AI).
@@ -928,7 +1368,7 @@ export class TelegramTransportService {
       return { ok: false, reason: "Аккаунт Telegram не подключён к транспорту" };
     }
 
-    const sendToTarget = async (target: any) => {
+    const sendToTarget = async (target: Parameters<TelegramClient["sendMessage"]>[0]) => {
       if (message.attachment) {
         const media = await resolveOutboundMedia(
           message.attachment,
@@ -965,6 +1405,48 @@ export class TelegramTransportService {
       await connection.client.sendMessage(target, { message: message.text });
     };
 
+    const rawTarget = (message.recipient || "").trim();
+    const isPhoneTarget = /^\+?\d{10,15}$/.test(rawTarget);
+    const phoneToResolve = message.phone || (isPhoneTarget ? rawTarget : undefined);
+
+    // Если получатель — номер телефона, в MTProto прямая отправка невозможна:
+    // GramJS требует entity с access_hash, поэтому сначала резолвим через ImportContacts
+    if (isPhoneTarget && phoneToResolve) {
+      try {
+        const phoneResolve = await this.resolveUserByPhone(connection.tenantId, phoneToResolve, {
+          deleteContactAfter: false,
+        });
+
+        if (phoneResolve.exists && phoneResolve.userId) {
+          const resolvedUserId = phoneResolve.userId;
+          const resolvedUsername = phoneResolve.username ?? null;
+          await sendToTarget(resolvedUserId);
+
+          // Связываем найденный Telegram ID и username с контактом в БД
+          void runWithPlatformScope(async () => {
+            const digits = phoneToResolve.replace(/\D/g, "");
+            await query(
+              `UPDATE contacts
+               SET telegram_chat_id = COALESCE(telegram_chat_id, $1::bigint),
+                   telegram_username = COALESCE(telegram_username, $2)
+               WHERE tenant_id = $3
+                 AND (regexp_replace(phone, '\\D', '', 'g') = $4 OR phone = $5)`,
+              [resolvedUserId, resolvedUsername, connection.tenantId, digits, phoneToResolve],
+            );
+          }).catch(() => {});
+
+          return { ok: true };
+        } else {
+          return {
+            ok: false,
+            reason: `Пользователь с номером ${phoneToResolve} не найден в Telegram (не зарегистрирован или скрыл номер в настройках приватности).`,
+          };
+        }
+      } catch (phoneErr) {
+        this.log.error({ phoneErr, phoneToResolve }, "Failed to resolve phone before outbound send");
+      }
+    }
+
     try {
       await sendToTarget(message.recipient);
       return { ok: true };
@@ -972,9 +1454,14 @@ export class TelegramTransportService {
       const errStr = error instanceof Error ? error.message : String(error);
 
       // Если в кэше сессии GramJS нет access_hash для этого peerId (например, после рестарта бэкенда)
-      if (errStr.includes("Could not find the input entity") || errStr.includes("Cannot cast") || errStr.includes("PeerUser")) {
+      if (
+        errStr.includes("Could not find the input entity") ||
+        errStr.includes("Cannot cast") ||
+        errStr.includes("PeerUser") ||
+        errStr.includes("Cannot find any entity")
+      ) {
         this.log.info(
-          { recipient: message.recipient, username: message.username },
+          { recipient: message.recipient, username: message.username, phone: message.phone },
           "Telegram entity not found in cache, attempting resolution",
         );
 
@@ -1002,17 +1489,27 @@ export class TelegramTransportService {
         }
 
         // 3. Попытка резолва по номеру телефона, если номер известен
-        if (message.phone) {
+        if (phoneToResolve) {
           try {
-            const digits = message.phone.replace(/\D/g, "");
-            const phoneResolve = await this.resolveUserByPhone(connection.tenantId, digits);
+            const phoneResolve = await this.resolveUserByPhone(connection.tenantId, phoneToResolve, {
+              deleteContactAfter: false,
+            });
             if (phoneResolve.exists && phoneResolve.userId) {
               await sendToTarget(phoneResolve.userId);
               return { ok: true };
+            } else {
+              return {
+                ok: false,
+                reason: `Пользователь с номером ${phoneToResolve} не найден в Telegram (не зарегистрирован или скрыл номер в настройках приватности).`,
+              };
             }
           } catch (phoneErr) {
             this.log.warn({ phoneErr }, "Failed to resolve peer by phone");
           }
+        }
+
+        if (message.username) {
+          return { ok: false, reason: `Пользователь @${message.username.replace(/^@/, "")} не найден в Telegram` };
         }
       }
 
@@ -1021,10 +1518,17 @@ export class TelegramTransportService {
         "Failed to send manager reply to Telegram",
       );
 
-      // Текст ошибки Telegram попадает в таймлайн, поэтому берётся сообщение
-      // исключения, а не общая фраза: «USER_IS_BLOCKED» и «FLOOD_WAIT» требуют
-      // разных действий оператора.
-      const reason = error instanceof Error ? error.message : "Неизвестная ошибка Telegram";
+      let reason = error instanceof Error ? error.message : "Неизвестная ошибка Telegram";
+      if (errStr.includes("USER_IS_BLOCKED")) {
+        reason = "Пользователь заблокировал сообщения от вашего аккаунта";
+      } else if (errStr.includes("FLOOD_WAIT")) {
+        reason = "Telegram временно ограничил отправку сообщений (FLOOD_WAIT). Попробуйте позже.";
+      } else if (errStr.includes("PEER_FLOOD")) {
+        reason = "Telegram ограничил отправку незнакомым пользователям (PEER_FLOOD).";
+      } else if (errStr.includes("Cannot find any entity") || errStr.includes("Could not find the input entity")) {
+        reason = "Пользователь не найден в Telegram (не зарегистрирован или скрыл аккаунт в настройках приватности)";
+      }
+
       return { ok: false, reason: `Telegram отклонил отправку: ${reason}` };
     }
   }
@@ -1060,9 +1564,12 @@ export class TelegramTransportService {
       let toUpload: CustomFile;
 
       if (payload.mediaUrl.startsWith("http://") || payload.mediaUrl.startsWith("https://")) {
-        const res = await fetch(payload.mediaUrl);
+        const res = await fetch(payload.mediaUrl, { signal: AbortSignal.timeout(30_000) });
         if (!res.ok) {
           return { ok: false, reason: `Не удалось скачать медиафайл по URL: HTTP ${res.status}` };
+        }
+        if (Number(res.headers.get("content-length") ?? 0) > 50 * 1024 * 1024) {
+          return { ok: false, reason: "Медиафайл по URL слишком большой (лимит 50 МБ)" };
         }
         const arrayBuf = await res.arrayBuffer();
         const buf = Buffer.from(arrayBuf);
@@ -1164,6 +1671,7 @@ export class TelegramTransportService {
   async resolveUserByPhone(
     tenantId: string,
     phoneRaw: string,
+    options?: { deleteContactAfter?: boolean; firstName?: string; lastName?: string },
   ): Promise<TelegramPhoneResolveResult> {
     const digits = phoneRaw.replace(/\D/g, "");
     if (digits.length < 10 || digits.length > 15) return { exists: false, error: "bad_phone" };
@@ -1184,8 +1692,8 @@ export class TelegramTransportService {
             new Api.InputPhoneContact({
               clientId: bigInt(Date.now()),
               phone,
-              firstName: "Lead",
-              lastName: "Contact",
+              firstName: options?.firstName || "",
+              lastName: options?.lastName || "",
             }),
           ],
         }),
@@ -1223,15 +1731,40 @@ export class TelegramTransportService {
         }
       }
 
+      if (options?.deleteContactAfter ?? true) {
+        try {
+          const input = await conn.client.getInputEntity(user);
+          await conn.client.invoke(new Api.contacts.DeleteContacts({ id: [input] }));
+        } catch {
+          // ignore
+        }
+      }
+
+      // После удаления временного контакта из адресной книги запрашиваем реальный публичный профиль пользователя
       try {
-        const input = await conn.client.getInputEntity(user);
-        await conn.client.invoke(new Api.contacts.DeleteContacts({ id: [input] }));
+        const fresh = await conn.client.getEntity(user.id ? user.id.toString() : user);
+        if (fresh instanceof Api.User && !fresh.bot) {
+          user = fresh;
+          if (fresh.username) {
+            username = String(fresh.username).trim().replace(/^@/, "");
+          }
+        }
       } catch {
-        // ignore
+        if (username) {
+          try {
+            const freshByUsername = await conn.client.getEntity(username);
+            if (freshByUsername instanceof Api.User && !freshByUsername.bot) {
+              user = freshByUsername;
+            }
+          } catch {
+            // ignore
+          }
+        }
       }
 
       const isLeadPlaceholder =
         (user.firstName === "Lead" && user.lastName === "Contact") ||
+        (user.firstName === "Клиент" && !user.lastName) ||
         (user.firstName === "Lead" && !user.lastName);
 
       return {
@@ -1307,6 +1840,11 @@ export class TelegramTransportService {
       let importedCount = 0;
       const list = [...messages].reverse();
 
+      if (list.length === 0) return 0;
+
+      const targetDealId = params.dealId ?? (await params.resolveDealId?.());
+      if (!targetDealId) return 0;
+
       await runWithTenantContext(params.tenantId, async () => {
         for (const msg of list) {
           if (typeof msg.id !== "number") continue;
@@ -1330,68 +1868,81 @@ export class TelegramTransportService {
 
           const source = isOutbound ? "manager" : "client";
           const direction = isOutbound ? "outbound" : "inbound";
+          const externalMsgId = String(msg.id);
 
-          // Проверяем наличие сообщения в сделке (дедупликация)
+          // Проверяем наличие сообщения в сделке (дедупликация; failed-строки не блокируют реальное сообщение)
           const existing = await queryOne<{ id: string }>(
             `SELECT id FROM deal_messages
              WHERE tenant_id = $1 AND deal_id = $2
                AND channel = 'telegram'
+               AND delivery_status <> 'failed'
                AND (
-                 (attachment IS NOT NULL AND attachment = $3)
+                 ($3::text IS NOT NULL AND metadata->>'external_message_id' = $3)
+                 OR ($4::text IS NOT NULL AND attachment IS NOT NULL AND attachment = $4)
                  OR (
-                   content = $4
+                   content = $5 AND direction = $6
                    AND (
-                     created_at BETWEEN $5::timestamptz - interval '60 seconds' AND $5::timestamptz + interval '60 seconds'
-                     OR (direction = $6 AND created_at > now() - interval '2 minutes')
+                     (created_at >= $7::timestamptz - interval '12 hours' AND created_at <= $7::timestamptz + interval '12 hours')
+                     OR created_at >= now() - interval '24 hours'
                    )
                  )
                )
              LIMIT 1`,
             [
               params.tenantId,
-              params.dealId,
+              targetDealId,
+              externalMsgId,
               mediaAttachment?.url ?? null,
               contentText,
-              date.toISOString(),
               direction,
+              date.toISOString(),
             ],
           );
 
           if (!existing) {
             const [inserted] = await query<{ id: string }>(
               `INSERT INTO deal_messages
-                 (tenant_id, deal_id, channel_account_id, source, direction, sender_name, content, channel, attachment, attachment_type, delivery_status, created_at)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, 'telegram', $8, $9, $10, $11)
+                 (tenant_id, deal_id, channel_account_id, source, direction, sender_name, content, channel, attachment, attachment_type, delivery_status, metadata, created_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, 'telegram', $8, $9, $10, $11::jsonb, $12)
                RETURNING id`,
               [
                 params.tenantId,
-                params.dealId,
+                targetDealId,
                 params.channelAccountId,
                 source,
                 direction,
-                isOutbound ? "Менеджер" : params.peerId,
+                isOutbound ? "Менеджер" : (params.senderName || params.peerId),
                 contentText,
                 mediaAttachment?.url ?? null,
                 mediaAttachment?.mimeType ?? null,
                 isOutbound ? "sent" : "neutral",
+                JSON.stringify({ external_message_id: externalMsgId }),
                 date.toISOString(),
               ],
             );
             importedCount++;
 
             if (inserted) {
+              if (!isOutbound && contentText) {
+                messageTranslationService.autoTranslateIfForeign({
+                  tenantId: params.tenantId,
+                  messageId: inserted.id,
+                  content: contentText,
+                });
+              }
+
               chatEventBus.emitChatEvent({
                 type: "message_created",
                 tenantId: params.tenantId,
-                dealId: params.dealId,
+                dealId: targetDealId,
                 data: {
                   id: inserted.id,
                   tenantId: params.tenantId,
-                  dealId: params.dealId,
+                  dealId: targetDealId,
                   channelAccountId: params.channelAccountId,
                   source: isOutbound ? "manager" : "client",
                   direction: isOutbound ? "outbound" : "inbound",
-                  senderName: isOutbound ? "Менеджер" : params.peerId,
+                  senderName: isOutbound ? "Менеджер" : (params.senderName || params.peerId),
                   content: contentText,
                   channel: "telegram",
                   deliveryStatus: isOutbound ? "sent" : "neutral",
@@ -1407,7 +1958,7 @@ export class TelegramTransportService {
       });
 
       this.log.info(
-        { dealId: params.dealId, peerId: params.peerId, count: importedCount },
+        { dealId: targetDealId, peerId: params.peerId, count: importedCount },
         "Synced Telegram dialog history to CRM",
       );
       return importedCount;

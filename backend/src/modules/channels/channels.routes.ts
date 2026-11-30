@@ -2,11 +2,14 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 
 import { authenticatePlugin } from "../../plugins/authenticate.js";
+import { query } from "../../db/client.js";
 import { ChannelsService } from "./channels.service.js";
+import { enqueueChannelHistorySync, isHistorySyncSupportedChannel } from "./channel-history-sync.service.js";
 import { WidgetAnalyticsService } from "./widget-analytics.service.js";
 import {
   channelSlugSchema,
   channelStatusSchema,
+  cloneChannelAccountSchema,
   createChannelAccountSchema,
   customizeAccountLinksSchema,
   updateChannelAccountSchema,
@@ -42,6 +45,24 @@ export default async function channelsRoutes(app: FastifyInstance): Promise<void
   // сотрудник по URL отключённого канала узнавал бы состав модулей арендатора.
   const guards = [app.requirePermission("tenant:admin"), app.requireModuleFromParam("channel")];
 
+  // Список всех активных подключенных каналов арендатора (для CRM сделок и контактов)
+  app.get("/active", { onRequest: [app.requirePermission("deals:read")] }, async (request, reply) => {
+    const rows = await query<{
+      id: string;
+      channel: string;
+      label: string;
+      external_id: string;
+      status: string;
+    }>(
+      `SELECT id, channel, label, external_id, status
+       FROM channel_accounts
+       WHERE tenant_id = $1 AND status = 'connected' AND deleted_at IS NULL
+       ORDER BY created_at ASC`,
+      [request.tenant_id],
+    );
+    return reply.send({ data: rows });
+  });
+
   app.get("/:channel/accounts", { onRequest: guards }, async (request, reply) => {
     const { channel } = channelParams.parse(request.params);
 
@@ -58,6 +79,15 @@ export default async function channelsRoutes(app: FastifyInstance): Promise<void
     const body = createChannelAccountSchema.parse(request.body);
 
     const account = await service.create(request.tenant_id, channel, body);
+
+    return reply.status(201).send({ data: account });
+  });
+
+  app.post("/:channel/accounts/:id/clone", { onRequest: guards }, async (request, reply) => {
+    const { channel, id } = accountParams.parse(request.params);
+    const body = cloneChannelAccountSchema.parse(request.body);
+
+    const account = await service.clone(request.tenant_id, channel, id, body);
 
     return reply.status(201).send({ data: account });
   });
@@ -135,6 +165,30 @@ export default async function channelsRoutes(app: FastifyInstance): Promise<void
     });
 
     return reply.send({ data: stats });
+  });
+
+  app.post("/:channel/accounts/:id/sync-history", { onRequest: guards }, async (request, reply) => {
+    const { channel, id } = accountParams.parse(request.params);
+    if (!isHistorySyncSupportedChannel(channel)) {
+      return reply.status(400).send({
+        error: "Автоматическая выгрузка истории переписки поддерживается только для MAX, Telegram и WhatsApp",
+      });
+    }
+
+    const queued = await enqueueChannelHistorySync({
+      tenantId: request.tenant_id,
+      channelAccountId: id,
+      channel,
+      force: true,
+    });
+
+    if (!queued) {
+      return reply.status(400).send({
+        error: "Аккаунт должен быть подключён (status = connected) для синхронизации истории",
+      });
+    }
+
+    return reply.status(202).send({ data: { queued: true } });
   });
 
   app.delete("/:channel/accounts/:id", { onRequest: guards }, async (request, reply) => {

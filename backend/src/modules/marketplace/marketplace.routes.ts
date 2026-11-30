@@ -1,7 +1,9 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
+import { toIsoOrNull as toIso } from "../../lib/date.utils.js";
 import { query, queryOne, withTenant } from "../../db/client.js";
 import { authenticatePlugin } from "../../plugins/authenticate.js";
+import { invalidateTenantModulesCache } from "../../plugins/auth-cache.js";
 import { NotFoundError } from "../../plugins/errorHandler.js";
 import {
   moduleSlugSchema,
@@ -44,11 +46,6 @@ interface CatalogRow {
   trial_ends_at: Date | string | null;
 }
 
-function toIso(value: Date | string | null): string | null {
-  if (value === null) return null;
-  return value instanceof Date ? value.toISOString() : value;
-}
-
 /**
  * Число пользователей арендатора — база для тарифа per_seat.
  *
@@ -57,7 +54,7 @@ function toIso(value: Date | string | null): string | null {
  */
 async function countUsers(tenantId: string): Promise<number> {
   const row = await queryOne<{ total: string }>(
-    `SELECT count(*)::text AS total FROM users WHERE tenant_id = $1`,
+    `SELECT count(*)::text AS total FROM users WHERE tenant_id = $1 AND deleted_at IS NULL`,
     [tenantId],
   );
   return Number(row?.total ?? 0);
@@ -135,6 +132,14 @@ export default async function marketplaceRoutes(app: FastifyInstance): Promise<v
         unitLabel: row.unit_label,
         isMulti: row.is_multi,
         isBaseModule: row.slug === BASE_MODULE_SLUG,
+        included_in_plan:
+          row.slug === BASE_MODULE_SLUG ||
+          row.slug === "products_services" ||
+          (Number(row.base_price) === 0 && Number(row.unit_price) === 0),
+        includedInPlan:
+          row.slug === BASE_MODULE_SLUG ||
+          row.slug === "products_services" ||
+          (Number(row.base_price) === 0 && Number(row.unit_price) === 0),
         category: row.category,
         icon: row.icon,
         trialDays: isFreeCustomPlan ? 0 : row.trial_days,
@@ -371,6 +376,8 @@ export default async function marketplaceRoutes(app: FastifyInstance): Promise<v
       };
     });
 
+    await invalidateTenantModulesCache(request.tenant_id);
+
     return reply.send({ data: result });
   });
 
@@ -432,6 +439,8 @@ export default async function marketplaceRoutes(app: FastifyInstance): Promise<v
 
       return { slug, quantity: updated.quantity };
     });
+
+    await invalidateTenantModulesCache(request.tenant_id);
 
     return reply.send({ data: result });
   });

@@ -1,5 +1,6 @@
 import nodemailer, { type Transporter } from "nodemailer";
 import { getEnv } from "../config/env.js";
+import { escapeHtml } from "../lib/html.utils.js";
 import { AppError } from "../plugins/errorHandler.js";
 
 // ---------------------------------------------------------------------------
@@ -33,14 +34,6 @@ export class EmailNotConfiguredError extends AppError {
 }
 
 /** Экранирование под HTML-шаблоны: в письма попадают поддомен и адрес. */
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
-
 // ---------------------------------------------------------------------------
 // Шаблон письма
 // ---------------------------------------------------------------------------
@@ -169,6 +162,7 @@ export class EmailService {
     subject: string;
     html: string;
     text: string;
+    attachments?: Array<{ filename: string; content: Buffer; contentType?: string }>;
   }): Promise<SendResult> {
     if (!EmailService.isConfigured) {
       return { sent: false, error: "SMTP is not configured" };
@@ -183,6 +177,7 @@ export class EmailService {
         // Текстовая версия обязательна: без неё спам-фильтры понижают рейтинг
         // письма, а часть клиентов показывает пустое тело.
         text: options.text,
+        attachments: options.attachments,
       });
 
       return { sent: true, messageId: info.messageId };
@@ -263,6 +258,101 @@ export class EmailService {
         body,
       }),
       text: `Добро пожаловать в Voxly!\n\nВаш портал: ${portal}\n\nС чего начать:\n- Добавьте контакты и компании\n- Настройте воронку продаж\n- Подключите модули в маркетплейсе\n\nКоманда Voxly · getvoxly.ru`,
+    });
+  }
+
+  /**
+   * Приветственное письмо с реквизитами доступа (онбординг партнёра / создание тенанта).
+   * Содержит логин, сгенерированный пароль и прямую ссылку на портал.
+   */
+  static async sendTenantCredentialsEmail(options: {
+    to: string;
+    subdomain: string;
+    companyName: string;
+    adminName?: string;
+    loginEmail: string;
+    password?: string;
+  }): Promise<SendResult> {
+    const portalUrl = `https://${options.subdomain}.getvoxly.ru`;
+    const loginUrl = `${portalUrl}/login`;
+    const safePortal = escapeHtml(portalUrl);
+    const safeLoginUrl = escapeHtml(loginUrl);
+    const safeCompany = escapeHtml(options.companyName);
+    const safeName = escapeHtml(options.adminName || "Администратор");
+    const safeLogin = escapeHtml(options.loginEmail);
+    const safePassword = options.password ? escapeHtml(options.password) : null;
+
+    const body = `
+      <h1 style="margin:16px 0 8px 0;font-size:20px;font-weight:700;color:#0f172a;">Добро пожаловать в Voxly</h1>
+      <p style="margin:0 0 16px 0;font-size:14px;line-height:22px;color:#475569;">
+        ${safeName}, для вашей компании «<strong>${safeCompany}</strong>» создано и настроено персональное рабочее пространство Voxly.
+      </p>
+
+      <div style="background-color:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:20px;margin:20px 0;">
+        <h2 style="margin:0 0 14px 0;font-size:13px;font-weight:700;color:#64748b;text-transform:uppercase;letter-spacing:0.5px;">
+          Реквизиты для входа в систему
+        </h2>
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="font-size:14px;line-height:22px;">
+          <tr>
+            <td style="padding:6px 0;color:#64748b;width:130px;">Адрес портала:</td>
+            <td style="padding:6px 0;font-weight:600;">
+              <a href="${safeLoginUrl}" style="color:#2563eb;text-decoration:none;font-family:'SF Mono',Menlo,Consolas,monospace;">${safePortal}</a>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:6px 0;color:#64748b;">Логин (E-mail):</td>
+            <td style="padding:6px 0;font-weight:600;color:#0f172a;font-family:'SF Mono',Menlo,Consolas,monospace;">
+              ${safeLogin}
+            </td>
+          </tr>
+          ${
+            safePassword
+              ? `<tr>
+            <td style="padding:6px 0;color:#64748b;">Пароль:</td>
+            <td style="padding:6px 0;">
+              <span style="font-weight:700;color:#0f172a;font-family:'SF Mono',Menlo,Consolas,monospace;background-color:#ffffff;display:inline-block;padding:2px 8px;border-radius:4px;border:1px solid #cbd5e1;">${safePassword}</span>
+            </td>
+          </tr>`
+              : ""
+          }
+        </table>
+      </div>
+
+      ${button(loginUrl, "Войти в личный кабинет")}
+
+      <p style="margin:20px 0 8px 0;font-size:14px;font-weight:600;color:#0f172a;">Важные рекомендации по безопасности:</p>
+      <ul style="margin:0 0 16px 0;padding-left:20px;font-size:13px;line-height:22px;color:#475569;">
+        <li>После первого входа вы можете изменить пароль в разделе «Настройки профиля» → «Безопасность».</li>
+        <li>Привяжите личный Telegram-аккаунт в профиле для мгновенного получения уведомлений и двухфакторной авторизации.</li>
+      </ul>
+      <p style="margin:0;font-size:12px;line-height:18px;color:#94a3b8;">
+        Если у вас возникнут вопросы по настройке, напишите в службу поддержки Voxly.
+      </p>`;
+
+    const textLines = [
+      `Добро пожаловать в Voxly!`,
+      ``,
+      `${options.adminName || "Администратор"}, для компании «${options.companyName}» создано рабочее пространство.`,
+      ``,
+      `--- Реквизиты для входа ---`,
+      `Адрес портала: ${portalUrl}`,
+      `Ссылка для входа: ${loginUrl}`,
+      `Логин: ${options.loginEmail}`,
+      ...(options.password ? [`Пароль: ${options.password}`] : []),
+      ``,
+      `После первого входа вы можете сменить пароль в профиле.`,
+      `Команда Voxly · getvoxly.ru`,
+    ];
+
+    return EmailService.send({
+      to: options.to,
+      subject: `Доступ к Voxly: рабочее пространство ${options.companyName} (${options.subdomain}.getvoxly.ru)`,
+      html: layout({
+        title: `Добро пожаловать в Voxly — ${options.companyName}`,
+        preheader: `Реквизиты доступа к порталу ${options.subdomain}.getvoxly.ru для ${options.loginEmail}`,
+        body,
+      }),
+      text: textLines.join("\n"),
     });
   }
 
@@ -648,6 +738,64 @@ export class EmailService {
       subject: `Voxly: просрочен счёт ${options.invoiceNumber}`,
       html: layout({ title: "Просрочен счёт Voxly", preheader: `Счёт ${options.invoiceNumber} требует внимания.`, body }),
       text: `Просрочен счёт ${options.invoiceNumber}\nКомпания: ${options.companyName}\nК оплате: ${amount}\nСрок оплаты: ${due}\n\nКоманда Voxly · getvoxly.ru`,
+    });
+  }
+
+  /** Отправка PDF-документа (КП или Счёт на оплату) клиенту на E-mail. */
+  static async sendDocumentEmail(options: {
+    to: string;
+    documentType: "invoice" | "proposal";
+    documentNumber: string;
+    issuerName: string;
+    companyName: string;
+    total: number;
+    currency: string;
+    dueDate?: string | null;
+    filename: string;
+    pdfBuffer: Buffer;
+  }): Promise<SendResult> {
+    const isProposal = options.documentType === "proposal";
+    const docLabel = isProposal ? "Коммерческое предложение" : "Счёт на оплату";
+    const formattedTotal = `${new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 }).format(options.total)} ${options.currency === "RUB" ? "₽" : options.currency}`;
+    const dueText = options.dueDate
+      ? new Intl.DateTimeFormat("ru-RU", { dateStyle: "short", timeZone: "Europe/Moscow" }).format(
+          new Date(options.dueDate),
+        )
+      : "";
+    const dueLabel = isProposal ? "Действительно до" : "Срок оплаты";
+    const subject = `${docLabel} № ${options.documentNumber} от ${options.issuerName}`;
+    const body = `
+      <h1 style="margin:16px 0 8px 0;font-size:20px;font-weight:700;color:#0f172a;">${escapeHtml(docLabel)} № ${escapeHtml(options.documentNumber)}</h1>
+      <p style="margin:0 0 12px 0;font-size:14px;line-height:22px;color:#475569;">
+        Направляем вам ${isProposal ? "коммерческое предложение" : "счёт на оплату"} во вложении (PDF).
+      </p>
+      <p style="margin:0 0 6px 0;font-size:14px;color:#0f172a;"><strong>${isProposal ? "Итого по предложению" : "Сумма к оплате"}:</strong> ${escapeHtml(formattedTotal)}</p>
+      ${dueText ? `<p style="margin:0 0 12px 0;font-size:14px;color:#475569;"><strong>${dueLabel}:</strong> ${escapeHtml(dueText)}</p>` : ""}
+      <p style="margin:16px 0 0 0;font-size:13px;color:#64748b;">Отправитель: ${escapeHtml(options.issuerName)}</p>`;
+
+    return EmailService.send({
+      to: options.to,
+      subject,
+      html: layout({
+        title: subject,
+        preheader: `${docLabel} № ${options.documentNumber} на сумму ${formattedTotal}`,
+        body,
+      }),
+      text: [
+        `${docLabel} № ${options.documentNumber}`,
+        `${isProposal ? "Итого по предложению" : "Сумма к оплате"}: ${formattedTotal}`,
+        dueText ? `${dueLabel}: ${dueText}` : "",
+        `Отправитель: ${options.issuerName}`,
+      ]
+        .filter(Boolean)
+        .join("\n"),
+      attachments: [
+        {
+          filename: options.filename,
+          content: options.pdfBuffer,
+          contentType: "application/pdf",
+        },
+      ],
     });
   }
   /** Проверка соединения и авторизации без отправки письма. */

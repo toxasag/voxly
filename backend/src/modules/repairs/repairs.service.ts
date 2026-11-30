@@ -1,7 +1,18 @@
+import { nullIfBlank } from "../../lib/string.utils.js";
+import {
+  appendExcludedIdsCondition,
+  buildSortOrderBy,
+  nullableTextExpr,
+  resolveBulkTargetIds,
+  type BulkActionPayload,
+  type SortDirection,
+} from "../../lib/table-query.js";
 import type {
   ChangeStatusPayload,
   ClientLookupDealDTO,
   ClientLookupResultDTO,
+  ClientMessengerSourceDTO,
+  ExistingContactDTO,
   CreateBatchRepairPayload,
   CreateNotePayload,
   CreatePartPayload,
@@ -9,8 +20,10 @@ import type {
   CreateRepairPayload,
   CreateRepairServiceCatalogPayload,
   CreateWorkPayload,
+  DealActDTO,
   EquipmentHistoryItemDTO,
   EquipmentSearchSerialResultDTO,
+  RepairMasterDTO,
   RepairNoteRow,
   RepairOrderDTO,
   RepairOrderDetailDTO,
@@ -19,6 +32,7 @@ import type {
   RepairPartRow,
   RepairPhotoRow,
   RepairPriority,
+  RepairPaymentStatus,
   RepairServiceCatalogItemDTO,
   RepairServiceCatalogRow,
   RepairStatus,
@@ -40,6 +54,8 @@ import {
   toRepairWorkDTO,
   toIso,
 } from "./repairs.types.js";
+import { warehouseService } from "../warehouse/warehouse.service.js";
+import { financeService } from "../finance/finance.service.js";
 import {
   query,
   queryOne,
@@ -49,18 +65,20 @@ import {
 } from "../../db/client.js";
 import { AppError, NotFoundError, ValidationError } from "../../plugins/errorHandler.js";
 import { normalizePhoneToE164 } from "../crm/contacts/dedupe.service.js";
+import { CrmEnrichmentService } from "../crm/enrichment.service.js";
 import { ensureTenantDefaults } from "../tenant/tenant-defaults.js";
+import { dealsService } from "../crm/deals/deals.service.js";
 
 const ORDER_COLUMNS = `
   id, tenant_id, ticket_number, deal_id, customer_id, customer_name, customer_phone,
   equipment_type, equipment_brand, equipment_model, equipment_serial,
   package_contents, package_contents_items, appearance, defect_description, malfunctions, defect_photos,
-  additional_contacts, status, priority, master_id, master_name, estimated_cost, final_cost,
+  additional_contacts, status, payment_status, priority, master_id, master_name, estimated_cost, final_cost,
   notes, diagnostics, received_at, completed_at, delivered_at, created_at, updated_at
 `;
 
-const WORK_COLUMNS = `id, repair_order_id, description, master_id, master_name, cost, created_at`;
-const PART_COLUMNS = `id, repair_order_id, name, article, quantity, retail_price, cost_price, created_at`;
+const WORK_COLUMNS = `id, repair_order_id, description, master_id, master_name, quantity, unit_price, cost, created_at`;
+const PART_COLUMNS = `id, repair_order_id, warehouse_item_id, status, name, article, quantity, retail_price, cost_price, consumed_at, cost_source, created_at`;
 const NOTE_COLUMNS = `id, repair_order_id, author_id, author_name, kind, content, from_status, to_status, created_at`;
 const PHOTO_COLUMNS = `id, repair_order_id, url, caption, uploaded_by, created_at`;
 
@@ -76,23 +94,124 @@ export class InvalidStatusTransitionError extends AppError {
   }
 }
 
-function nullIfBlank(value: string | null | undefined): string | null {
-  if (value === undefined || value === null || value === "") return null;
-  return value;
-}
-
 export interface ListRepairsOptions {
   dealId?: string;
-  status?: RepairStatus;
+  status?: RepairStatus | "active";
+  paymentStatus?: RepairPaymentStatus;
   priority?: RepairPriority;
   masterId?: string;
   customerId?: string;
   search?: string;
   limit: number;
   offset: number;
+  sortBy?: string;
+  sortDir?: SortDirection;
 }
 
 export class RepairsService {
+  private buildRepairsWhereClause(
+    tenantId: string,
+    options: {
+      dealId?: string;
+      status?: RepairStatus | "active";
+      paymentStatus?: RepairPaymentStatus;
+      priority?: RepairPriority;
+      masterId?: string;
+      customerId?: string;
+      search?: string;
+      excludedIds?: string[];
+    },
+  ): { where: string; params: SqlParam[] } {
+    const conditions: string[] = ["ro.tenant_id = $1", "ro.deleted_at IS NULL"];
+    const params: SqlParam[] = [tenantId];
+
+    if (options.dealId !== undefined) {
+      params.push(options.dealId);
+      conditions.push(`ro.deal_id = $${params.length}`);
+    }
+
+    if (options.status === "active") {
+      conditions.push(`ro.status <> 'issued'`);
+    } else if (options.status !== undefined) {
+      params.push(options.status);
+      conditions.push(`ro.status = $${params.length}`);
+    }
+
+    if (options.paymentStatus !== undefined) {
+      params.push(options.paymentStatus);
+      conditions.push(`ro.payment_status = $${params.length}`);
+    }
+
+    if (options.priority !== undefined) {
+      params.push(options.priority);
+      conditions.push(`ro.priority = $${params.length}`);
+    }
+
+    if (options.masterId !== undefined) {
+      params.push(options.masterId);
+      conditions.push(`ro.master_id = $${params.length}`);
+    }
+
+    if (options.customerId !== undefined) {
+      params.push(options.customerId);
+      conditions.push(`ro.customer_id = $${params.length}`);
+    }
+
+    if (options.search !== undefined && options.search.trim().length > 0) {
+      params.push(`%${options.search.trim()}%`);
+      const placeholder = `$${params.length}`;
+      conditions.push(
+        `(ro.ticket_number ILIKE ${placeholder}
+          OR ro.customer_name ILIKE ${placeholder}
+          OR ro.customer_phone ILIKE ${placeholder}
+          OR ro.equipment_brand ILIKE ${placeholder}
+          OR ro.equipment_model ILIKE ${placeholder}
+          OR ro.equipment_serial ILIKE ${placeholder})`,
+      );
+    }
+
+    appendExcludedIdsCondition(conditions, params, "ro.id", options.excludedIds);
+    return { where: conditions.join(" AND "), params };
+  }
+
+  private async resolveRepairTargetIds(
+    tenantId: string,
+    idsOrPayload: string[] | BulkActionPayload,
+  ): Promise<string[]> {
+    if (Array.isArray(idsOrPayload)) {
+      return Array.from(new Set(idsOrPayload.filter(Boolean)));
+    }
+    return resolveBulkTargetIds({
+      payload: idsOrPayload,
+      buildFilteredQuery: (excludedIds) => {
+        const filters = idsOrPayload.filters ?? {};
+        const { where, params } = this.buildRepairsWhereClause(tenantId, {
+          dealId: typeof filters.deal_id === "string" && filters.deal_id ? filters.deal_id : undefined,
+          status:
+            typeof filters.status === "string" && filters.status !== "all"
+              ? (filters.status as RepairStatus | "active")
+              : undefined,
+          paymentStatus:
+            typeof filters.payment_status === "string" && filters.payment_status !== "all"
+              ? (filters.payment_status as RepairPaymentStatus)
+              : undefined,
+          priority:
+            typeof filters.priority === "string" && filters.priority !== "all"
+              ? (filters.priority as RepairPriority)
+              : undefined,
+          masterId: typeof filters.master_id === "string" && filters.master_id ? filters.master_id : undefined,
+          customerId: typeof filters.customer_id === "string" && filters.customer_id ? filters.customer_id : undefined,
+          search: typeof filters.search === "string" ? filters.search : undefined,
+          excludedIds,
+        });
+        return {
+          sql: `SELECT ro.id FROM repair_orders ro WHERE ${where} ORDER BY ro.id DESC`,
+          params,
+        };
+      },
+    });
+  }
+
   // -------------------------------------------------------------------------
   // Ticket numbering
   // -------------------------------------------------------------------------
@@ -114,7 +233,98 @@ export class RepairsService {
       [tenantId, year],
     );
 
-    return `ЗН-${year}-${String(row.last_number).padStart(4, "0")}`;
+    return `№${String(row.last_number).padStart(4, "0")}`;
+  }
+
+  /**
+   * Safely synchronises equipment brand, model, type, accessories, and malfunctions
+   * with tenant dictionaries within an open transaction without aborting the transaction.
+   */
+  private async syncEquipmentDictionaries(
+    tx: TransactionClient,
+    tenantId: string,
+    item: {
+      equipment_type?: string | null;
+      equipment_brand?: string | null;
+      equipment_model?: string | null;
+      malfunctions?: string[] | null;
+      accessories?: string[] | null;
+    },
+  ): Promise<void> {
+    const eqType = item.equipment_type?.trim() ?? "";
+    const eqBrand = item.equipment_brand?.trim() ?? "";
+    const eqModel = item.equipment_model?.trim() ?? "";
+
+    if (eqType) {
+      await tx.query(
+        `INSERT INTO equipment_types (tenant_id, name)
+         VALUES ($1, $2)
+         ON CONFLICT (tenant_id, name) DO NOTHING`,
+        [tenantId, eqType],
+      );
+    }
+
+    let brandId: string | null = null;
+    let canonicalBrandName = eqBrand;
+    if (eqBrand) {
+      const brandRow = await tx.queryOne<{ id: string; name: string }>(
+        `INSERT INTO equipment_brands (tenant_id, name)
+         VALUES ($1, $2)
+         ON CONFLICT (tenant_id, name) DO UPDATE SET name = EXCLUDED.name
+         RETURNING id, name`,
+        [tenantId, eqBrand],
+      );
+      if (brandRow) {
+        brandId = brandRow.id;
+        canonicalBrandName = brandRow.name;
+      }
+    }
+
+    if (brandId && eqModel) {
+      await tx.query(
+        `INSERT INTO equipment_models (tenant_id, brand_id, brand_name, name)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT DO NOTHING`,
+        [tenantId, brandId, canonicalBrandName, eqModel],
+      );
+    }
+
+    if (eqType && eqBrand && eqModel) {
+      await tx.query(
+        `INSERT INTO device_models (tenant_id, equipment_type, brand, model)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (tenant_id, brand, model) DO NOTHING`,
+        [tenantId, eqType, canonicalBrandName, eqModel],
+      );
+    }
+
+    if (item.malfunctions) {
+      for (const m of item.malfunctions) {
+        const trimmed = m?.trim();
+        if (trimmed) {
+          await tx.query(
+            `INSERT INTO equipment_malfunctions (tenant_id, name)
+             VALUES ($1, $2)
+             ON CONFLICT (tenant_id, name) DO NOTHING`,
+            [tenantId, trimmed],
+          );
+        }
+      }
+    }
+
+    if (item.accessories) {
+      for (const a of item.accessories) {
+        const trimmed = a?.trim();
+        if (trimmed) {
+          await tx.query(
+            `INSERT INTO equipment_accessories (tenant_id, name)
+             VALUES ($1, $2)
+             ON CONFLICT (tenant_id, name) DO NOTHING`,
+            [tenantId, trimmed],
+          );
+        }
+      }
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -124,68 +334,122 @@ export class RepairsService {
   async list(
     tenantId: string,
     options: ListRepairsOptions,
-  ): Promise<{ items: RepairOrderDTO[]; total: number }> {
-    const conditions: string[] = ["ro.tenant_id = $1", "ro.deleted_at IS NULL"];
-    const params: SqlParam[] = [tenantId];
+  ): Promise<{
+    items: RepairOrderDTO[];
+    total: number;
+    inProgressCount: number;
+    readyCount: number;
+    paidAmount: number;
+    paidCount: number;
+    unpaidAmount: number;
+    unpaidCount: number;
+  }> {
+    const { where, params } = this.buildRepairsWhereClause(tenantId, options);
 
-    if (options.dealId !== undefined) {
-      params.push(options.dealId);
-      conditions.push(`ro.deal_id = $${params.length}`);
-    }
+    const effectiveCostExpr = `COALESCE(
+      ro.final_cost,
+      NULLIF(
+        (SELECT COALESCE(SUM(rw.cost), 0) FROM repair_works rw WHERE rw.tenant_id = ro.tenant_id AND rw.repair_order_id = ro.id) +
+        (SELECT COALESCE(SUM(rp.retail_price * rp.quantity), 0) FROM repair_parts rp WHERE rp.tenant_id = ro.tenant_id AND rp.repair_order_id = ro.id),
+        0
+      ),
+      ro.estimated_cost,
+      0
+    )`;
 
-    if (options.status !== undefined) {
-      params.push(options.status);
-      conditions.push(`ro.status = $${params.length}`);
-    }
-
-    if (options.priority !== undefined) {
-      params.push(options.priority);
-      conditions.push(`ro.priority = $${params.length}`);
-    }
-
-    if (options.masterId !== undefined) {
-      params.push(options.masterId);
-      conditions.push(`ro.master_id = $${params.length}`);
-    }
-
-    if (options.customerId !== undefined) {
-      params.push(options.customerId);
-      conditions.push(`ro.customer_id = $${params.length}`);
-    }
-
-    if (options.search !== undefined && options.search.length > 0) {
-      params.push(`%${options.search}%`);
-      const placeholder = `$${params.length}`;
-      conditions.push(
-        `(ro.ticket_number ILIKE ${placeholder}
-          OR ro.customer_name ILIKE ${placeholder}
-          OR ro.customer_phone ILIKE ${placeholder}
-          OR ro.equipment_brand ILIKE ${placeholder}
-          OR ro.equipment_model ILIKE ${placeholder}
-          OR ro.equipment_serial ILIKE ${placeholder})`,
-      );
-    }
-
-    const where = conditions.join(" AND ");
-
-    const countRow = await queryOne<{ total: string }>(
-      `SELECT COUNT(*)::text AS total FROM repair_orders ro WHERE ${where}`,
+    const countRow = await queryOne<{
+      total: string;
+      in_progress_cnt: string;
+      ready_cnt: string;
+      paid_cnt: string;
+      paid_amount: string;
+      unpaid_cnt: string;
+      unpaid_amount: string;
+    }>(
+      `SELECT
+         COUNT(*)::text AS total,
+         COUNT(*) FILTER (WHERE ro.status IN ('intake', 'waiting_parts', 'diagnostics', 'approval', 'in_progress'))::text AS in_progress_cnt,
+         COUNT(*) FILTER (WHERE ro.status = 'ready')::text AS ready_cnt,
+         COUNT(*) FILTER (WHERE ro.payment_status = 'paid')::text AS paid_cnt,
+         COALESCE(SUM(${effectiveCostExpr}) FILTER (WHERE ro.payment_status = 'paid'), 0)::text AS paid_amount,
+         COUNT(*) FILTER (WHERE ro.payment_status <> 'paid' AND ro.status <> 'rejected')::text AS unpaid_cnt,
+         COALESCE(SUM(${effectiveCostExpr}) FILTER (WHERE ro.payment_status <> 'paid' AND ro.status <> 'rejected'), 0)::text AS unpaid_amount
+       FROM repair_orders ro
+       WHERE ${where}`,
       params,
     );
 
     params.push(options.limit, options.offset);
+
+    const orderBy = buildSortOrderBy({
+      sortBy: options.sortBy,
+      sortDir: options.sortDir,
+      columns: {
+        ticket_number: nullableTextExpr("ro.ticket_number"),
+        equipment: {
+          expr: nullableTextExpr("ro.equipment_brand"),
+          secondaryExpr: nullableTextExpr("ro.equipment_model"),
+          nullable: true,
+        },
+        customer_name: nullableTextExpr("ro.customer_name"),
+        deal: { expr: nullableTextExpr("d.title"), nullable: true },
+        deal_title: { expr: nullableTextExpr("d.title"), nullable: true },
+        status: "ro.status",
+        payment_status: "ro.payment_status",
+        priority: "CASE ro.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END",
+        team: { expr: nullableTextExpr("ro.master_name"), nullable: true },
+        master_name: { expr: nullableTextExpr("ro.master_name"), nullable: true },
+        cost: effectiveCostExpr,
+        final_cost: effectiveCostExpr,
+        received_at: "ro.received_at",
+        created_at: "ro.created_at",
+      },
+      defaultOrderBy: `CASE ro.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END ASC, ro.received_at DESC`,
+      tieBreaker: "ro.id DESC",
+    });
 
     const rows = await query<RepairOrderRow>(
       `SELECT
          ro.id, ro.tenant_id, ro.ticket_number, ro.deal_id, ro.customer_id, ro.customer_name, ro.customer_phone,
          ro.equipment_type, ro.equipment_brand, ro.equipment_model, ro.equipment_serial,
          ro.package_contents, ro.package_contents_items, ro.appearance, ro.defect_description, ro.malfunctions, ro.defect_photos,
-         ro.additional_contacts, ro.status, ro.priority, ro.master_id, ro.master_name, ro.estimated_cost, ro.final_cost,
+         ro.additional_contacts, ro.status, ro.payment_status, ro.priority, ro.master_id, ro.master_name,
+         COALESCE(
+           ro.final_cost,
+           NULLIF(
+             (SELECT COALESCE(SUM(rw.cost), 0) FROM repair_works rw WHERE rw.tenant_id = ro.tenant_id AND rw.repair_order_id = ro.id) +
+             (SELECT COALESCE(SUM(rp.retail_price * rp.quantity), 0) FROM repair_parts rp WHERE rp.tenant_id = ro.tenant_id AND rp.repair_order_id = ro.id),
+             0
+           ),
+           ro.estimated_cost
+         ) AS estimated_cost,
+         ro.final_cost,
          ro.notes, ro.diagnostics, ro.received_at, ro.completed_at, ro.delivered_at, ro.created_at, ro.updated_at,
          d.title AS deal_title,
          d.budget AS deal_budget,
          st.name AS deal_stage_name,
-         COALESCE((SELECT body FROM notes WHERE deal_id = d.id AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1), NULLIF(d.description, ''), '') AS deal_notes,
+         CASE
+           WHEN d.id IS NULL THEN ro.payment_status
+           WHEN EXISTS (
+             SELECT 1 FROM transactions t
+             WHERE t.deal_id = d.id AND t.tenant_id = ro.tenant_id AND t.direction = 'income'
+           ) OR EXISTS (
+             SELECT 1 FROM invoices i
+             WHERE i.deal_id = d.id AND i.tenant_id = ro.tenant_id AND i.status = 'paid'
+           ) OR (
+             EXISTS (SELECT 1 FROM repair_orders ro2 WHERE ro2.deal_id = d.id AND ro2.tenant_id = ro.tenant_id AND ro2.deleted_at IS NULL AND ro2.payment_status = 'paid')
+             AND NOT EXISTS (SELECT 1 FROM repair_orders ro3 WHERE ro3.deal_id = d.id AND ro3.tenant_id = ro.tenant_id AND ro3.deleted_at IS NULL AND ro3.payment_status != 'paid')
+           ) THEN 'paid'
+           WHEN EXISTS (
+             SELECT 1 FROM invoices i
+             WHERE i.deal_id = d.id AND i.tenant_id = ro.tenant_id AND i.status IN ('sent', 'draft', 'overdue')
+           ) OR EXISTS (
+             SELECT 1 FROM repair_orders ro2
+             WHERE ro2.deal_id = d.id AND ro2.tenant_id = ro.tenant_id AND ro2.deleted_at IS NULL AND ro2.payment_status = 'invoiced'
+           ) THEN 'invoiced'
+           ELSE 'unpaid'
+         END AS deal_payment_status,
+         COALESCE((SELECT body FROM notes WHERE deal_id = d.id AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1), '') AS deal_notes,
          c.id AS company_id,
          c.name AS company_name,
          c.inn AS company_inn,
@@ -196,14 +460,21 @@ export class RepairsService {
        LEFT JOIN contacts ct ON ct.id = ro.customer_id AND ct.tenant_id = ro.tenant_id
        LEFT JOIN companies c ON c.id = COALESCE(d.company_id, ct.company_id) AND c.tenant_id = ro.tenant_id
        WHERE ${where}
-       ORDER BY
-         CASE ro.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END ASC,
-         ro.received_at DESC
+       ORDER BY ${orderBy}
        LIMIT $${params.length - 1} OFFSET $${params.length}`,
       params,
     );
 
-    return { items: rows.map(toRepairOrderDTO), total: Number(countRow?.total ?? 0) };
+    return {
+      items: rows.map(toRepairOrderDTO),
+      total: Number(countRow?.total ?? 0),
+      inProgressCount: Number(countRow?.in_progress_cnt ?? 0),
+      readyCount: Number(countRow?.ready_cnt ?? 0),
+      paidAmount: Math.round(Number(countRow?.paid_amount ?? 0) * 100) / 100,
+      paidCount: Number(countRow?.paid_cnt ?? 0),
+      unpaidAmount: Math.round(Number(countRow?.unpaid_amount ?? 0) * 100) / 100,
+      unpaidCount: Number(countRow?.unpaid_cnt ?? 0),
+    };
   }
 
   async syncDealBudgetFromRepairs(tenantId: string, dealId: string | null | undefined): Promise<void> {
@@ -221,14 +492,19 @@ export class RepairsService {
              FROM repair_orders ro
              WHERE ro.tenant_id = $1 AND ro.deal_id = $2 AND ro.deleted_at IS NULL
            )
-           SELECT COALESCE(SUM(
-             CASE
-               WHEN final_cost IS NOT NULL AND final_cost > 0 THEN final_cost
-               WHEN calc_total > 0 THEN calc_total
-               ELSE COALESCE(estimated_cost, 0)
-             END
-           ), 0)::text AS total
-           FROM order_totals`,
+           SELECT (
+             COALESCE((SELECT SUM(total_amount) FROM deal_items WHERE tenant_id = $1 AND deal_id = $2), 0) +
+             COALESCE((
+               SELECT SUM(
+                 CASE
+                   WHEN final_cost IS NOT NULL AND final_cost > 0 THEN final_cost
+                   WHEN calc_total > 0 THEN calc_total
+                   ELSE COALESCE(estimated_cost, 0)
+                 END
+               )
+               FROM order_totals
+             ), 0)
+           )::text AS total`,
           [tenantId, dealId],
         );
 
@@ -246,6 +522,24 @@ export class RepairsService {
     }
   }
 
+  async recalculateOrderCost(tenantId: string, orderId: string): Promise<number> {
+    const row = await queryOne<{ total: string }>(
+      `SELECT (
+         COALESCE((SELECT SUM(cost) FROM repair_works WHERE tenant_id = $1 AND repair_order_id = $2), 0) +
+         COALESCE((SELECT SUM(retail_price * quantity) FROM repair_parts WHERE tenant_id = $1 AND repair_order_id = $2), 0)
+       )::text AS total`,
+      [tenantId, orderId],
+    );
+    const total = parseFloat(row?.total ?? "0") || 0;
+    await query(
+      `UPDATE repair_orders
+       SET estimated_cost = $3, updated_at = now()
+       WHERE tenant_id = $1 AND id = $2 AND (final_cost IS NULL OR final_cost = 0)`,
+      [tenantId, orderId, total],
+    );
+    return total;
+  }
+
   private async getOrderDealId(tenantId: string, orderId: string): Promise<string | null> {
     const row = await queryOne<{ deal_id: string | null }>(
       `SELECT deal_id FROM repair_orders WHERE tenant_id = $1 AND id = $2`,
@@ -260,12 +554,43 @@ export class RepairsService {
          ro.id, ro.tenant_id, ro.ticket_number, ro.deal_id, ro.customer_id, ro.customer_name, ro.customer_phone,
          ro.equipment_type, ro.equipment_brand, ro.equipment_model, ro.equipment_serial,
          ro.package_contents, ro.package_contents_items, ro.appearance, ro.defect_description, ro.malfunctions, ro.defect_photos,
-         ro.additional_contacts, ro.status, ro.priority, ro.master_id, ro.master_name, ro.estimated_cost, ro.final_cost,
+         ro.additional_contacts, ro.status, ro.payment_status, ro.priority, ro.master_id, ro.master_name,
+         COALESCE(
+           ro.final_cost,
+           NULLIF(
+             (SELECT COALESCE(SUM(rw.cost), 0) FROM repair_works rw WHERE rw.tenant_id = ro.tenant_id AND rw.repair_order_id = ro.id) +
+             (SELECT COALESCE(SUM(rp.retail_price * rp.quantity), 0) FROM repair_parts rp WHERE rp.tenant_id = ro.tenant_id AND rp.repair_order_id = ro.id),
+             0
+           ),
+           ro.estimated_cost
+         ) AS estimated_cost,
+         ro.final_cost,
          ro.notes, ro.diagnostics, ro.received_at, ro.completed_at, ro.delivered_at, ro.created_at, ro.updated_at,
          d.title AS deal_title,
          d.budget AS deal_budget,
          st.name AS deal_stage_name,
-         COALESCE((SELECT body FROM notes WHERE deal_id = d.id AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1), NULLIF(d.description, ''), '') AS deal_notes,
+         CASE
+           WHEN d.id IS NULL THEN ro.payment_status
+           WHEN EXISTS (
+             SELECT 1 FROM transactions t
+             WHERE t.deal_id = d.id AND t.tenant_id = ro.tenant_id AND t.direction = 'income'
+           ) OR EXISTS (
+             SELECT 1 FROM invoices i
+             WHERE i.deal_id = d.id AND i.tenant_id = ro.tenant_id AND i.status = 'paid'
+           ) OR (
+             EXISTS (SELECT 1 FROM repair_orders ro2 WHERE ro2.deal_id = d.id AND ro2.tenant_id = ro.tenant_id AND ro2.deleted_at IS NULL AND ro2.payment_status = 'paid')
+             AND NOT EXISTS (SELECT 1 FROM repair_orders ro3 WHERE ro3.deal_id = d.id AND ro3.tenant_id = ro.tenant_id AND ro3.deleted_at IS NULL AND ro3.payment_status != 'paid')
+           ) THEN 'paid'
+           WHEN EXISTS (
+             SELECT 1 FROM invoices i
+             WHERE i.deal_id = d.id AND i.tenant_id = ro.tenant_id AND i.status IN ('sent', 'draft', 'overdue')
+           ) OR EXISTS (
+             SELECT 1 FROM repair_orders ro2
+             WHERE ro2.deal_id = d.id AND ro2.tenant_id = ro.tenant_id AND ro2.deleted_at IS NULL AND ro2.payment_status = 'invoiced'
+           ) THEN 'invoiced'
+           ELSE 'unpaid'
+         END AS deal_payment_status,
+         COALESCE((SELECT body FROM notes WHERE deal_id = d.id AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1), '') AS deal_notes,
          c.id AS company_id,
          c.name AS company_name,
          c.inn AS company_inn,
@@ -317,23 +642,70 @@ export class RepairsService {
   }
 
   async listParts(tenantId: string, orderId: string): Promise<RepairPartDTO[]> {
-    const rows = await query<RepairPartRow>(
-      `SELECT ${PART_COLUMNS}
-       FROM repair_parts
-       WHERE tenant_id = $1 AND repair_order_id = $2
-       ORDER BY created_at ASC`,
-      [tenantId, orderId],
-    );
+    return withTenant(tenantId, async (tx) => {
+      const rows = await tx.query<RepairPartRow>(
+        `SELECT ${PART_COLUMNS}
+         FROM repair_parts
+         WHERE tenant_id = $1 AND repair_order_id = $2
+         ORDER BY created_at ASC`,
+        [tenantId, orderId],
+      );
 
-    return rows.map(toRepairPartDTO);
+      if (rows.length === 0) return [];
+
+      const allocRows = await tx.query<{
+        repair_part_id: string;
+        batch_id: string | null;
+        batch_number: string | null;
+        supplier_name: string | null;
+        quantity: string | number;
+        unit_cost: string | number;
+        total_cost: string | number;
+      }>(
+        `SELECT a.repair_part_id, a.batch_id, b.batch_number, b.supplier_name,
+                a.quantity, a.unit_cost, a.total_cost
+         FROM repair_part_batch_allocations a
+         LEFT JOIN warehouse_batches b ON b.id = a.batch_id AND b.tenant_id = a.tenant_id
+         WHERE a.tenant_id = $1 AND a.repair_order_id = $2
+         ORDER BY a.created_at ASC`,
+        [tenantId, orderId],
+      );
+
+      const allocMap = new Map<string, Array<{
+        batchId: string | null;
+        batchNumber: string;
+        supplierName: string;
+        quantity: number;
+        unitCost: number;
+        totalCost: number;
+      }>>();
+
+      for (const a of allocRows) {
+        const list = allocMap.get(a.repair_part_id) ?? [];
+        list.push({
+          batchId: a.batch_id,
+          batchNumber: a.batch_number ?? "",
+          supplierName: a.supplier_name ?? "",
+          quantity: Number(a.quantity),
+          unitCost: Number(a.unit_cost),
+          totalCost: Number(a.total_cost),
+        });
+        allocMap.set(a.repair_part_id, list);
+      }
+
+      return rows.map((r) => toRepairPartDTO(r, allocMap.get(r.id) ?? []));
+    });
   }
 
   async listNotes(tenantId: string, orderId: string) {
-    const rows = await query<RepairNoteRow>(
-      `SELECT ${NOTE_COLUMNS}
-       FROM repair_notes
-       WHERE tenant_id = $1 AND repair_order_id = $2
-       ORDER BY created_at ASC`,
+    const rows = await query<RepairNoteRow & { deal_id: string | null }>(
+      `SELECT n.id, n.repair_order_id, n.author_id, n.author_name, n.kind, n.content,
+              n.from_status, n.to_status, n.created_at,
+              ro.deal_id
+       FROM repair_notes n
+       JOIN repair_orders ro ON ro.id = n.repair_order_id AND ro.tenant_id = n.tenant_id
+       WHERE n.tenant_id = $1 AND n.repair_order_id = $2
+       ORDER BY n.created_at DESC`,
       [tenantId, orderId],
     );
 
@@ -382,6 +754,18 @@ export class RepairsService {
       let customerId = payload.customer_id ? payload.customer_id.trim() : "";
       let dealId = payload.deal_id ? payload.deal_id.trim() : "";
       let companyId: string | null = payload.company_id ? payload.company_id.trim() : null;
+
+      const isCompanyRequested = Boolean(
+        payload.is_company ||
+        (payload.company_inn && payload.company_inn.trim()) ||
+        (payload.company_ogrn && payload.company_ogrn.trim()) ||
+        (payload.company_bik && payload.company_bik.trim()) ||
+        (payload.company_account_number && payload.company_account_number.trim()) ||
+        (payload.company_legal_address && payload.company_legal_address.trim())
+      );
+      if (isCompanyRequested && (!payload.company_name || !payload.company_name.trim())) {
+        throw new ValidationError("Укажите название компании", { company_name: ["Укажите название компании"] });
+      }
 
       // 0. Обработка реквизитов компании (дедупликация по ИНН или названию)
       if (!companyId && payload.company_inn && payload.company_inn.trim()) {
@@ -442,23 +826,20 @@ export class RepairsService {
       if (!customerId) {
         // Проверяем дедупликацию по номеру телефона
         const canonicalPhone = normalizePhoneToE164(payload.customer_phone);
-        if (canonicalPhone) {
-          const last10 = canonicalPhone.slice(-10);
+        const rawDigits = payload.customer_phone.replace(/\D/g, "");
+        const searchSuffix = rawDigits.length >= 10 ? rawDigits.slice(-10) : rawDigits;
+
+        if (searchSuffix.length >= 6) {
           const existingContact = await tx.queryOne<{ id: string; company_id: string | null }>(
             `SELECT id, company_id FROM contacts
              WHERE tenant_id = $1 AND deleted_at IS NULL
                AND (
-                 phone = $2
-                 OR phone LIKE '%' || $3
-                 OR whatsapp = $2
-                 OR whatsapp LIKE '%' || $3
-                 OR EXISTS (
-                   SELECT 1 FROM jsonb_array_elements(additional_phones) AS p
-                   WHERE (p->>'number') LIKE '%' || $3
-                 )
+                 regexp_replace(phone, '[^0-9]', '', 'g') LIKE '%' || $2
+                 OR regexp_replace(COALESCE(whatsapp, ''), '[^0-9]', '', 'g') LIKE '%' || $2
+                 OR additional_phones::text LIKE '%' || $2 || '%'
                )
              ORDER BY created_at ASC LIMIT 1`,
-            [tenantId, canonicalPhone, last10],
+            [tenantId, searchSuffix],
           );
           if (existingContact) {
             customerId = existingContact.id;
@@ -503,6 +884,42 @@ export class RepairsService {
         }
       }
 
+      // Обновляем email контакта, если он был пустым, но передан в форме приёмки
+      if (customerId && payload.customer_email && payload.customer_email.trim()) {
+        await tx.query(
+          `UPDATE contacts
+           SET email = $1, updated_at = now()
+           WHERE tenant_id = $2 AND id = $3 AND (email IS NULL OR email = '')`,
+          [payload.customer_email.trim(), tenantId, customerId],
+        );
+      }
+
+      // 2.1. Если у контакта еще нет компании, или пользователь ввел новую/другую компанию, привязываем контакт к компании
+      if (customerId && companyId) {
+        await tx.query(
+          `UPDATE contacts
+           SET company_id = $1,
+               company_name = COALESCE(NULLIF($2, ''), company_name),
+               updated_at = now()
+           WHERE tenant_id = $3 AND id = $4
+             AND (company_id IS NULL OR company_id <> $1 OR company_name IS NULL OR company_name = '')`,
+          [companyId, payload.company_name?.trim() ?? "", tenantId, customerId],
+        );
+      }
+
+      // 2.2. Если была выбрана существующая сделка, дополняем её привязками к компании и контакту
+      if (dealId && (companyId || customerId)) {
+        await tx.query(
+          `UPDATE deals
+           SET company_id = COALESCE(company_id, $1::uuid),
+               contact_id = COALESCE(contact_id, $2::uuid),
+               updated_at = now()
+           WHERE tenant_id = $3 AND id = $4
+             AND ((company_id IS NULL AND $1::uuid IS NOT NULL) OR (contact_id IS NULL AND $2::uuid IS NOT NULL))`,
+          [companyId || null, customerId || null, tenantId, dealId],
+        );
+      }
+
       // 3. Если сделки всё ещё нет — создаём её автоматически в CRM на стартовом этапе воронки
       if (!dealId) {
         let pipelineRow = await tx.queryOne<{ id: string }>(
@@ -517,12 +934,30 @@ export class RepairsService {
           );
         }
 
-        const stageRow = await tx.queryOneOrThrow<{ id: string }>(
+        let stageRow = await tx.queryOne<{ id: string }>(
           `SELECT id FROM stages
            WHERE pipeline_id = $1 AND is_won = false AND is_lost = false
+             AND (lower(name) = 'новый лид' OR name ILIKE '%новый лид%')
            ORDER BY sort_order ASC LIMIT 1`,
           [pipelineRow.id],
         );
+        if (!stageRow) {
+          stageRow = await tx.queryOne<{ id: string }>(
+            `SELECT id FROM stages
+             WHERE pipeline_id = $1 AND is_won = false AND is_lost = false
+               AND lower(name) <> 'первый контакт'
+             ORDER BY sort_order ASC LIMIT 1`,
+            [pipelineRow.id],
+          );
+        }
+        if (!stageRow) {
+          stageRow = await tx.queryOneOrThrow<{ id: string }>(
+            `SELECT id FROM stages
+             WHERE pipeline_id = $1 AND is_won = false AND is_lost = false
+             ORDER BY sort_order ASC LIMIT 1`,
+            [pipelineRow.id],
+          );
+        }
 
         const defectDesc =
           (payload.defect_description && payload.defect_description.trim()) ||
@@ -568,14 +1003,17 @@ export class RepairsService {
       const packageContentsItems = payload.package_contents_items ?? [];
       const malfunctionsItems = payload.malfunctions ?? [];
 
+      const masterId = payload.master_id && payload.master_id.trim() ? payload.master_id.trim() : author.id;
+      const masterName = payload.master_name && payload.master_name.trim() ? payload.master_name.trim() : author.name;
+
       const row = await tx.queryOneOrThrow<RepairOrderRow>(
         `INSERT INTO repair_orders
            (tenant_id, ticket_number, deal_id, customer_id, customer_name, customer_phone,
             equipment_type, equipment_brand, equipment_model, equipment_serial,
             package_contents, package_contents_items, appearance, defect_description, malfunctions, defect_photos,
-            additional_contacts, status, priority, master_id, master_name, estimated_cost, notes)
+            additional_contacts, status, payment_status, priority, master_id, master_name, estimated_cost, notes)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
-                 $17, 'intake', $18, $19, $20, $21, $22)
+                 $17, 'intake', $18, $19, $20, $21, $22, $23)
          RETURNING ${ORDER_COLUMNS}`,
         [
           tenantId,
@@ -595,9 +1033,10 @@ export class RepairsService {
           malfunctionsItems,
           photos,
           additionalContactsJson,
+          payload.payment_status ?? "unpaid",
           payload.priority,
-          payload.master_id,
-          payload.master_name,
+          masterId,
+          masterName,
           payload.estimated_cost,
           payload.notes ?? "",
         ],
@@ -618,53 +1057,31 @@ export class RepairsService {
         [tenantId, row.id, author.id, author.name, `Order ${ticketNumber} registered at intake`],
       );
 
-      // Keep the catalogue of serviced devices current for autocomplete.
-      await tx.query(
-        `INSERT INTO device_models (tenant_id, equipment_type, brand, model)
-         VALUES ($1, $2, $3, $4)
-         ON CONFLICT (tenant_id, brand, model) DO NOTHING`,
-        [tenantId, payload.equipment_type, payload.equipment_brand, payload.equipment_model],
-      ).catch(() => {});
+      await this.syncEquipmentDictionaries(tx, tenantId, {
+        equipment_type: payload.equipment_type,
+        equipment_brand: payload.equipment_brand,
+        equipment_model: payload.equipment_model,
+        malfunctions: malfunctionsItems,
+        accessories: packageContentsItems,
+      });
 
-      // Автопополнение справочников тенанта
-      if (payload.equipment_type) {
-        await tx.query(
-          `INSERT INTO equipment_types (tenant_id, name) VALUES ($1, $2) ON CONFLICT (tenant_id, name) DO NOTHING`,
-          [tenantId, payload.equipment_type.trim()],
-        ).catch(() => {});
-      }
-      if (payload.equipment_brand) {
-        await tx.query(
-          `INSERT INTO equipment_brands (tenant_id, name) VALUES ($1, $2) ON CONFLICT (tenant_id, name) DO NOTHING`,
-          [tenantId, payload.equipment_brand.trim()],
-        ).catch(() => {});
-      }
-      if (payload.equipment_model) {
-        await tx.query(
-          `INSERT INTO equipment_models (tenant_id, brand_name, name) VALUES ($1, $2, $3) ON CONFLICT (tenant_id, brand_name, name) DO NOTHING`,
-          [tenantId, payload.equipment_brand.trim(), payload.equipment_model.trim()],
-        ).catch(() => {});
-      }
-      for (const m of malfunctionsItems) {
-        if (m.trim()) {
-          await tx.query(
-            `INSERT INTO equipment_malfunctions (tenant_id, name) VALUES ($1, $2) ON CONFLICT (tenant_id, name) DO NOTHING`,
-            [tenantId, m.trim()],
-          ).catch(() => {});
-        }
-      }
-      for (const a of packageContentsItems) {
-        if (a.trim()) {
-          await tx.query(
-            `INSERT INTO equipment_accessories (tenant_id, name) VALUES ($1, $2) ON CONFLICT (tenant_id, name) DO NOTHING`,
-            [tenantId, a.trim()],
-          ).catch(() => {});
-        }
+      if (dealId) {
+        await dealsService.advanceDealToInProgressInTx(tx, tenantId, dealId, author.id);
       }
 
       const dto = toRepairOrderDTO(row);
-      if (dto.dealId) void this.syncDealBudgetFromRepairs(tenantId, dto.dealId);
-      return dto;
+      return { dto, customerId, dealId: dto.dealId };
+    }).then((res) => {
+      if (res.dealId) void this.syncDealBudgetFromRepairs(tenantId, res.dealId);
+      if (res.customerId) {
+        void new CrmEnrichmentService()
+          .enrichContact(tenantId, res.customerId, {
+            dealId: res.dealId ?? undefined,
+            skipIfAlreadyChecked: true,
+          })
+          .catch(() => {});
+      }
+      return res.dto;
     });
   }
 
@@ -682,6 +1099,18 @@ export class RepairsService {
       let customerId = payload.customer_id ? payload.customer_id.trim() : "";
       let dealId = payload.deal_id ? payload.deal_id.trim() : "";
       let companyId: string | null = payload.company_id ? payload.company_id.trim() : null;
+
+      const isCompanyRequested = Boolean(
+        payload.is_company ||
+        (payload.company_inn && payload.company_inn.trim()) ||
+        (payload.company_ogrn && payload.company_ogrn.trim()) ||
+        (payload.company_bik && payload.company_bik.trim()) ||
+        (payload.company_account_number && payload.company_account_number.trim()) ||
+        (payload.company_legal_address && payload.company_legal_address.trim())
+      );
+      if (isCompanyRequested && (!payload.company_name || !payload.company_name.trim())) {
+        throw new ValidationError("Укажите название компании", { company_name: ["Укажите название компании"] });
+      }
 
       // 0. Обработка компании
       if (!companyId && payload.company_inn && payload.company_inn.trim()) {
@@ -725,23 +1154,20 @@ export class RepairsService {
       // 1. Клиент
       if (!customerId) {
         const canonicalPhone = normalizePhoneToE164(payload.customer_phone);
-        if (canonicalPhone) {
-          const last10 = canonicalPhone.slice(-10);
+        const rawDigits = payload.customer_phone.replace(/\D/g, "");
+        const searchSuffix = rawDigits.length >= 10 ? rawDigits.slice(-10) : rawDigits;
+
+        if (searchSuffix.length >= 6) {
           const existingContact = await tx.queryOne<{ id: string; company_id: string | null }>(
             `SELECT id, company_id FROM contacts
              WHERE tenant_id = $1 AND deleted_at IS NULL
                AND (
-                 phone = $2
-                 OR phone LIKE '%' || $3
-                 OR whatsapp = $2
-                 OR whatsapp LIKE '%' || $3
-                 OR EXISTS (
-                   SELECT 1 FROM jsonb_array_elements(additional_phones) AS p
-                   WHERE (p->>'number') LIKE '%' || $3
-                 )
+                 regexp_replace(phone, '[^0-9]', '', 'g') LIKE '%' || $2
+                 OR regexp_replace(COALESCE(whatsapp, ''), '[^0-9]', '', 'g') LIKE '%' || $2
+                 OR additional_phones::text LIKE '%' || $2 || '%'
                )
              ORDER BY created_at ASC LIMIT 1`,
-            [tenantId, canonicalPhone, last10],
+            [tenantId, searchSuffix],
           );
           if (existingContact) {
             customerId = existingContact.id;
@@ -782,6 +1208,29 @@ export class RepairsService {
         }
       }
 
+      // Обновляем email контакта, если он был пустым, но передан в форме пакетной приёмки
+      if (customerId && payload.customer_email && payload.customer_email.trim()) {
+        await tx.query(
+          `UPDATE contacts
+           SET email = $1, updated_at = now()
+           WHERE tenant_id = $2 AND id = $3 AND (email IS NULL OR email = '')`,
+          [payload.customer_email.trim(), tenantId, customerId],
+        );
+      }
+
+      // 1.1. Привязываем контакт к компании при наличии обоих идентификаторов
+      if (customerId && companyId) {
+        await tx.query(
+          `UPDATE contacts
+           SET company_id = $1,
+               company_name = COALESCE(NULLIF($2, ''), company_name),
+               updated_at = now()
+           WHERE tenant_id = $3 AND id = $4
+             AND (company_id IS NULL OR company_id <> $1 OR company_name IS NULL OR company_name = '')`,
+          [companyId, payload.company_name?.trim() ?? "", tenantId, customerId],
+        );
+      }
+
       // 2. Сделка
       if (dealId) {
         const deal = await tx.queryOne<{ id: string; contact_id: string | null; company_id: string | null }>(
@@ -789,6 +1238,19 @@ export class RepairsService {
           [tenantId, dealId],
         );
         if (!deal) throw new NotFoundError("Выбранная сделка не найдена");
+        if (!companyId && deal.company_id) companyId = deal.company_id;
+        if (!customerId && deal.contact_id) customerId = deal.contact_id;
+        if (companyId || customerId) {
+          await tx.query(
+            `UPDATE deals
+             SET company_id = COALESCE(company_id, $1::uuid),
+                 contact_id = COALESCE(contact_id, $2::uuid),
+                 updated_at = now()
+             WHERE tenant_id = $3 AND id = $4
+               AND ((company_id IS NULL AND $1::uuid IS NOT NULL) OR (contact_id IS NULL AND $2::uuid IS NOT NULL))`,
+            [companyId || null, customerId || null, tenantId, dealId],
+          );
+        }
       } else {
         let pipelineRow = await tx.queryOne<{ id: string }>(
           `SELECT id FROM pipelines WHERE tenant_id = $1 ORDER BY sort_order ASC, created_at ASC LIMIT 1`,
@@ -802,12 +1264,30 @@ export class RepairsService {
           );
         }
 
-        const stageRow = await tx.queryOneOrThrow<{ id: string }>(
+        let stageRow = await tx.queryOne<{ id: string }>(
           `SELECT id FROM stages
            WHERE pipeline_id = $1 AND is_won = false AND is_lost = false
+             AND (lower(name) = 'новый лид' OR name ILIKE '%новый лид%')
            ORDER BY sort_order ASC LIMIT 1`,
           [pipelineRow.id],
         );
+        if (!stageRow) {
+          stageRow = await tx.queryOne<{ id: string }>(
+            `SELECT id FROM stages
+             WHERE pipeline_id = $1 AND is_won = false AND is_lost = false
+               AND lower(name) <> 'первый контакт'
+             ORDER BY sort_order ASC LIMIT 1`,
+            [pipelineRow.id],
+          );
+        }
+        if (!stageRow) {
+          stageRow = await tx.queryOneOrThrow<{ id: string }>(
+            `SELECT id FROM stages
+             WHERE pipeline_id = $1 AND is_won = false AND is_lost = false
+             ORDER BY sort_order ASC LIMIT 1`,
+            [pipelineRow.id],
+          );
+        }
 
         const totalCost = payload.equipments.reduce((sum, e) => sum + (e.estimated_cost || 0), 0) || (payload.estimated_cost ?? 0);
         const firstEq = payload.equipments[0];
@@ -835,18 +1315,12 @@ export class RepairsService {
           ],
         );
         dealId = newDeal.id;
-
-        if (payload.notes && payload.notes.trim()) {
-          await tx.query(
-            `INSERT INTO notes (tenant_id, deal_id, title, body, created_by)
-             VALUES ($1, $2, 'Заметка к приёмке', $3, $4)`,
-            [tenantId, dealId, payload.notes.trim(), author.id],
-          );
-        }
       }
 
       // 3. Создаем наряд-заказ на каждую единицу оборудования
       const createdOrders: RepairOrderDTO[] = [];
+      const defaultMasterId = payload.master_id && payload.master_id.trim() ? payload.master_id.trim() : author.id;
+      const defaultMasterName = payload.master_name && payload.master_name.trim() ? payload.master_name.trim() : author.name;
 
       for (const eq of payload.equipments) {
         const ticketNumber = await this.allocateTicketNumber(tx, tenantId);
@@ -857,19 +1331,21 @@ export class RepairsService {
         const defectPhotos = eq.defect_photos ?? payload.defect_photos ?? [];
 
         const additionalContactsJson = JSON.stringify(payload.additional_contacts ?? []);
+        const itemMasterId = (eq.master_id && eq.master_id.trim()) || defaultMasterId;
+        const itemMasterName = (eq.master_name && eq.master_name.trim()) || defaultMasterName;
 
         const row = await tx.queryOneOrThrow<RepairOrderRow>(
           `INSERT INTO repair_orders (
              tenant_id, ticket_number, deal_id, customer_id, customer_name, customer_phone,
              equipment_type, equipment_brand, equipment_model, equipment_serial,
              package_contents, package_contents_items, appearance, defect_description, malfunctions,
-             defect_photos, status, priority, master_id, master_name, estimated_cost, notes, additional_contacts, received_at
+             defect_photos, status, payment_status, priority, master_id, master_name, estimated_cost, notes, additional_contacts, received_at
            )
            VALUES (
              $1, $2, $3, $4, $5, $6,
              $7, $8, $9, $10,
              $11, $12, $13, $14, $15,
-             $16, 'intake', $17, $18, $19, $20, $21, $22, now()
+             $16, 'intake', $17, $18, $19, $20, $21, $22, $23, now()
            )
            RETURNING ${ORDER_COLUMNS}`,
           [
@@ -889,9 +1365,10 @@ export class RepairsService {
             defectDescription,
             malfunctions,
             defectPhotos,
+            payload.payment_status ?? "unpaid",
             payload.priority ?? "normal",
-            payload.master_id,
-            payload.master_name ?? "",
+            itemMasterId,
+            itemMasterName,
             eq.estimated_cost ?? 0,
             payload.notes ?? "",
             additionalContactsJson,
@@ -905,45 +1382,33 @@ export class RepairsService {
           [tenantId, row.id, author.id, author.name],
         );
 
-        if (eq.equipment_type.trim()) {
-          await tx.query(
-            `INSERT INTO equipment_types (tenant_id, name) VALUES ($1, $2) ON CONFLICT (tenant_id, name) DO NOTHING`,
-            [tenantId, eq.equipment_type.trim()],
-          ).catch(() => {});
-        }
-        if (eq.equipment_brand.trim()) {
-          await tx.query(
-            `INSERT INTO equipment_brands (tenant_id, name) VALUES ($1, $2) ON CONFLICT (tenant_id, name) DO NOTHING`,
-            [tenantId, eq.equipment_brand.trim()],
-          ).catch(() => {});
-        }
-        if (eq.equipment_model.trim()) {
-          await tx.query(
-            `INSERT INTO equipment_models (tenant_id, brand_name, name) VALUES ($1, $2, $3) ON CONFLICT (tenant_id, brand_name, name) DO NOTHING`,
-            [tenantId, eq.equipment_brand.trim(), eq.equipment_model.trim()],
-          ).catch(() => {});
-        }
-        for (const m of malfunctions) {
-          if (m.trim()) {
-            await tx.query(
-              `INSERT INTO equipment_malfunctions (tenant_id, name) VALUES ($1, $2) ON CONFLICT (tenant_id, name) DO NOTHING`,
-              [tenantId, m.trim()],
-            ).catch(() => {});
-          }
-        }
-        for (const a of packageContentsItems) {
-          if (a.trim()) {
-            await tx.query(
-              `INSERT INTO equipment_accessories (tenant_id, name) VALUES ($1, $2) ON CONFLICT (tenant_id, name) DO NOTHING`,
-              [tenantId, a.trim()],
-            ).catch(() => {});
-          }
-        }
+        await this.syncEquipmentDictionaries(tx, tenantId, {
+          equipment_type: eq.equipment_type,
+          equipment_brand: eq.equipment_brand,
+          equipment_model: eq.equipment_model,
+          malfunctions,
+          accessories: packageContentsItems,
+        });
 
         createdOrders.push(toRepairOrderDTO(row));
       }
 
-      return createdOrders;
+      if (dealId) {
+        await dealsService.advanceDealToInProgressInTx(tx, tenantId, dealId, author.id);
+      }
+
+      return { createdOrders, customerId, dealId };
+    }).then((res) => {
+      if (res.dealId) void this.syncDealBudgetFromRepairs(tenantId, res.dealId);
+      if (res.customerId) {
+        void new CrmEnrichmentService()
+          .enrichContact(tenantId, res.customerId, {
+            dealId: res.dealId || undefined,
+            skipIfAlreadyChecked: true,
+          })
+          .catch(() => {});
+      }
+      return res.createdOrders;
     });
   }
 
@@ -952,6 +1417,25 @@ export class RepairsService {
     id: string,
     payload: UpdateRepairPayload,
   ): Promise<RepairOrderDTO | null> {
+    const existing = await queryOne<{
+      equipment_type: string;
+      equipment_brand: string;
+      equipment_model: string;
+      package_contents: string;
+      package_contents_items: string[] | null;
+      defect_description: string;
+      malfunctions: string[] | null;
+    }>(
+      `SELECT equipment_type, equipment_brand, equipment_model,
+              package_contents, package_contents_items,
+              defect_description, malfunctions
+       FROM repair_orders
+       WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL`,
+      [tenantId, id],
+    );
+
+    if (!existing) return null;
+
     const assignments: string[] = [];
     const params: SqlParam[] = [tenantId, id];
 
@@ -967,35 +1451,115 @@ export class RepairsService {
     }
     if (payload.customer_id !== undefined) {
       const custId = nullIfBlank(payload.customer_id);
-      if (custId !== null) push("customer_id", custId);
+      if (custId !== null) {
+        push("customer_id", custId);
+        const contact = await queryOne<{ first_name: string; last_name: string; phone: string }>(
+          `SELECT first_name, last_name, phone FROM contacts WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL`,
+          [tenantId, custId],
+        );
+        if (contact) {
+          const fullName = `${contact.first_name || ""} ${contact.last_name || ""}`.trim();
+          if (fullName && payload.customer_name === undefined) {
+            push("customer_name", fullName);
+          }
+          if (contact.phone && payload.customer_phone === undefined) {
+            push("customer_phone", contact.phone);
+          }
+        }
+      }
     }
-    if (payload.equipment_type !== undefined) push("equipment_type", payload.equipment_type);
-    if (payload.equipment_brand !== undefined) push("equipment_brand", payload.equipment_brand);
-    if (payload.equipment_model !== undefined) push("equipment_model", payload.equipment_model);
-    if (payload.equipment_serial !== undefined) push("equipment_serial", payload.equipment_serial);
-    if (payload.package_contents !== undefined) push("package_contents", payload.package_contents);
+
+    let syncedPackageItems: string[] | undefined;
+    let syncedMalfunctions: string[] | undefined;
+
+    if (payload.equipment_type !== undefined) push("equipment_type", payload.equipment_type.trim());
+    if (payload.equipment_brand !== undefined) push("equipment_brand", payload.equipment_brand.trim());
+    if (payload.equipment_model !== undefined) push("equipment_model", payload.equipment_model.trim());
+    if (payload.equipment_serial !== undefined) push("equipment_serial", payload.equipment_serial.trim());
+
+    // Двусторонняя синхронизация комплектации (package_contents TEXT <-> package_contents_items TEXT[])
     if (payload.package_contents_items !== undefined) {
-      params.push(payload.package_contents_items);
+      const normalizedItems = Array.from(
+        new Set(payload.package_contents_items.map((item) => item.trim()).filter(Boolean)),
+      );
+      syncedPackageItems = normalizedItems;
+      params.push(normalizedItems);
+      assignments.push(`package_contents_items = $${params.length}`);
+      const derivedString =
+        payload.package_contents !== undefined && payload.package_contents.trim().length > 0
+          ? payload.package_contents.trim()
+          : normalizedItems.join(", ");
+      push("package_contents", derivedString);
+    } else if (payload.package_contents !== undefined) {
+      const trimmedPkg = payload.package_contents.trim();
+      const derivedItems = trimmedPkg
+        ? Array.from(new Set(trimmedPkg.split(/,\s*/).map((item) => item.trim()).filter(Boolean)))
+        : [];
+      syncedPackageItems = derivedItems;
+      push("package_contents", trimmedPkg);
+      params.push(derivedItems);
       assignments.push(`package_contents_items = $${params.length}`);
     }
-    if (payload.appearance !== undefined) push("appearance", payload.appearance);
-    if (payload.defect_description !== undefined) {
-      push("defect_description", payload.defect_description);
-    }
+
+    if (payload.appearance !== undefined) push("appearance", payload.appearance.trim());
+
+    // Согласованная синхронизация неисправностей (malfunctions TEXT[] <-> defect_description TEXT)
+    const existingMalfunctions = Array.isArray(existing.malfunctions) ? existing.malfunctions : [];
     if (payload.malfunctions !== undefined) {
-      params.push(payload.malfunctions);
+      const normalizedMalfunctions = Array.from(
+        new Set(payload.malfunctions.map((item) => item.trim()).filter(Boolean)),
+      );
+      syncedMalfunctions = normalizedMalfunctions;
+      params.push(normalizedMalfunctions);
       assignments.push(`malfunctions = $${params.length}`);
+
+      if (payload.defect_description !== undefined) {
+        const trimmedDesc = payload.defect_description.trim();
+        const finalDesc =
+          trimmedDesc.length > 0
+            ? trimmedDesc
+            : normalizedMalfunctions.length > 0
+              ? normalizedMalfunctions.join(", ")
+              : "";
+        push("defect_description", finalDesc);
+      } else {
+        const existingDesc = (existing.defect_description ?? "").trim();
+        const existingJoined = existingMalfunctions.join(", ").trim();
+        if (!existingDesc || existingDesc === existingJoined) {
+          push("defect_description", normalizedMalfunctions.join(", "));
+        }
+      }
+    } else if (payload.defect_description !== undefined) {
+      const trimmedDesc = payload.defect_description.trim();
+      push("defect_description", trimmedDesc);
+      if (existingMalfunctions.length > 0 && trimmedDesc !== (existing.defect_description ?? "").trim()) {
+        syncedMalfunctions = [];
+        params.push([]);
+        assignments.push(`malfunctions = $${params.length}`);
+      }
     }
+
     if (payload.priority !== undefined) push("priority", payload.priority);
     if (payload.master_id !== undefined) {
       const masterId = nullIfBlank(payload.master_id);
-      if (masterId !== null) push("master_id", masterId);
-    }
-    if (payload.master_name !== undefined && payload.master_name !== "") {
+      if (masterId !== null) {
+        push("master_id", masterId);
+        if (payload.master_name !== undefined && payload.master_name !== "") {
+          push("master_name", payload.master_name);
+        } else {
+          const u = await queryOne<{ name: string }>(
+            `SELECT name FROM users WHERE tenant_id = $1 AND id = $2`,
+            [tenantId, masterId],
+          );
+          if (u?.name) push("master_name", u.name);
+        }
+      }
+    } else if (payload.master_name !== undefined && payload.master_name !== "") {
       push("master_name", payload.master_name);
     }
     if (payload.estimated_cost !== undefined) push("estimated_cost", payload.estimated_cost);
     if (payload.final_cost !== undefined) push("final_cost", payload.final_cost);
+    if (payload.payment_status !== undefined) push("payment_status", payload.payment_status);
     if (payload.notes !== undefined) push("notes", payload.notes);
 
     if (assignments.length > 0) {
@@ -1004,6 +1568,25 @@ export class RepairsService {
          WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL`,
         params,
       );
+    }
+
+    const equipmentChanged =
+      payload.equipment_type !== undefined ||
+      payload.equipment_brand !== undefined ||
+      payload.equipment_model !== undefined ||
+      syncedPackageItems !== undefined ||
+      syncedMalfunctions !== undefined;
+
+    if (equipmentChanged) {
+      await withTenant(tenantId, async (tx) => {
+        await this.syncEquipmentDictionaries(tx, tenantId, {
+          equipment_type: payload.equipment_type !== undefined ? payload.equipment_type.trim() : existing.equipment_type,
+          equipment_brand: payload.equipment_brand !== undefined ? payload.equipment_brand.trim() : existing.equipment_brand,
+          equipment_model: payload.equipment_model !== undefined ? payload.equipment_model.trim() : existing.equipment_model,
+          malfunctions: syncedMalfunctions,
+          accessories: syncedPackageItems,
+        });
+      });
     }
 
     const current = await this.get(tenantId, id);
@@ -1037,7 +1620,42 @@ export class RepairsService {
     }
 
     // Синхронизация данных компании
-    if (payload.company_name !== undefined || payload.company_inn !== undefined) {
+    if (payload.company_id !== undefined) {
+      const compId = nullIfBlank(payload.company_id);
+      if (compId !== null) {
+        const comp = await queryOne<{ id: string; name: string; inn: string }>(
+          `SELECT id, name, inn FROM companies WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL`,
+          [tenantId, compId],
+        );
+        if (comp) {
+          if (current.customerId) {
+            await query(
+              `UPDATE contacts SET company_id = $1, company_name = $2, updated_at = now() WHERE tenant_id = $3 AND id = $4`,
+              [comp.id, comp.name, tenantId, current.customerId],
+            );
+          }
+          if (current.dealId) {
+            await query(
+              `UPDATE deals SET company_id = $1, updated_at = now() WHERE tenant_id = $2 AND id = $3`,
+              [comp.id, tenantId, current.dealId],
+            );
+          }
+        }
+      } else {
+        if (current.customerId) {
+          await query(
+            `UPDATE contacts SET company_id = NULL, company_name = '', updated_at = now() WHERE tenant_id = $1 AND id = $2`,
+            [tenantId, current.customerId],
+          );
+        }
+        if (current.dealId) {
+          await query(
+            `UPDATE deals SET company_id = NULL, updated_at = now() WHERE tenant_id = $1 AND id = $2`,
+            [tenantId, current.dealId],
+          );
+        }
+      }
+    } else if (payload.company_name !== undefined || payload.company_inn !== undefined) {
       if (current.companyId) {
         const compAssignments: string[] = [];
         const compParams: SqlParam[] = [tenantId, current.companyId];
@@ -1077,16 +1695,31 @@ export class RepairsService {
       ).catch(() => {});
     }
 
-    if (current.dealId && payload.deal_note && payload.deal_note.trim()) {
-      await query(
-        `INSERT INTO notes (tenant_id, deal_id, title, body)
-         VALUES ($1, $2, 'Заметка к заказу', $3)`,
-        [tenantId, current.dealId, payload.deal_note.trim()],
-      ).catch(() => {});
+    if (current.dealId && payload.deal_note !== undefined) {
+      const trimmedNote = (payload.deal_note ?? "").trim();
+      if (trimmedNote) {
+        await query(
+          `INSERT INTO notes (tenant_id, deal_id, title, body)
+           VALUES ($1, $2, 'Заметка к заказу', $3)`,
+          [tenantId, current.dealId, trimmedNote],
+        ).catch(() => {});
+      } else {
+        await query(
+          `UPDATE notes SET deleted_at = now()
+           WHERE tenant_id = $1 AND deal_id = $2 AND deleted_at IS NULL`,
+          [tenantId, current.dealId],
+        ).catch(() => {});
+      }
     }
 
     const updated = await this.get(tenantId, id);
-    if (updated?.dealId) void this.syncDealBudgetFromRepairs(tenantId, updated.dealId);
+    if (updated?.dealId) {
+      void this.syncDealBudgetFromRepairs(tenantId, updated.dealId);
+      if (updated.status !== "rejected") {
+        void dealsService.syncDealProgressFromRepairs(tenantId, updated.dealId);
+      }
+      void dealsService.syncDealCompletionFromRepairs(tenantId, updated.dealId);
+    }
     return updated;
   }
 
@@ -1127,14 +1760,6 @@ export class RepairsService {
         throw new InvalidStatusTransitionError(from, to);
       }
 
-      // Diagnostics must exist before the quote can go to the customer.
-      const hasStoredDiagnostics = current.diagnostics !== null;
-      if (to === "approval" && payload.diagnostics === undefined && !hasStoredDiagnostics) {
-        throw new ValidationError("Diagnostics are required before requesting approval", {
-          diagnostics: ["Provide findings and recommended_action"],
-        });
-      }
-
       const assignments: string[] = ["status = $3"];
       const params: SqlParam[] = [tenantId, id, to];
 
@@ -1156,10 +1781,18 @@ export class RepairsService {
 
       if (to === "issued") {
         assignments.push("delivered_at = COALESCE(delivered_at, now())");
+        // Атомарное списание запчастей со склада FIFO до расчёта итогов и фиксации себестоимости
+        await warehouseService.consumePartsForOrderInTx(tx, tenantId, id, author.id);
         // Freeze the amount actually charged from the works + parts totals.
         const totals = await this.totalsInTx(tx, tenantId, id);
         params.push(totals.grandTotal);
         assignments.push(`final_cost = $${params.length}`);
+      }
+
+      if (to === "rejected") {
+        void warehouseService.releaseReservationsForOrder(tenantId, id).catch((err) => {
+          console.error("Failed to release warehouse reservations on order rejection", { err, orderId: id });
+        });
       }
 
       const row = await tx.queryOneOrThrow<RepairOrderRow>(
@@ -1179,7 +1812,13 @@ export class RepairsService {
       );
 
       const dto = toRepairOrderDTO(row);
-      if (dto.dealId) void this.syncDealBudgetFromRepairs(tenantId, dto.dealId);
+      if (dto.dealId) {
+        void this.syncDealBudgetFromRepairs(tenantId, dto.dealId);
+        if (to !== "rejected") {
+          void dealsService.syncDealProgressFromRepairs(tenantId, dto.dealId, author.id);
+        }
+        void dealsService.syncDealCompletionFromRepairs(tenantId, dto.dealId, author.id);
+      }
       return dto;
     });
   }
@@ -1195,7 +1834,7 @@ export class RepairsService {
       [tenantId, orderId],
     );
 
-    return calculateTotals(workRows.map(toRepairWorkDTO), partRows.map(toRepairPartDTO));
+    return calculateTotals(workRows.map(toRepairWorkDTO), partRows.map((p) => toRepairPartDTO(p)));
   }
 
   /** Rejects that the order exists and is still editable. */
@@ -1223,6 +1862,71 @@ export class RepairsService {
   // Works
   // -------------------------------------------------------------------------
 
+  private async upsertWorkInTx(
+    tx: TransactionClient,
+    tenantId: string,
+    orderId: string,
+    payload: CreateWorkPayload,
+  ): Promise<{ work: RepairWorkDTO; merged: boolean }> {
+    const quantity = payload.quantity ?? 1;
+    const unitPrice =
+      payload.unit_price ?? (payload.cost != null ? payload.cost / quantity : 0);
+    const cost = payload.cost ?? Math.round(quantity * unitPrice * 100) / 100;
+    const normalizedDescription = payload.description.trim();
+
+    // Дедупликация: если в наряде уже есть услуга с таким же названием (без учёта
+    // регистра/пробелов) и ценой за единицу (независимо от мастера) — увеличиваем количество.
+    const existing = await tx.queryOne<RepairWorkRow>(
+      `SELECT ${WORK_COLUMNS}
+       FROM repair_works
+       WHERE tenant_id = $1
+         AND repair_order_id = $2
+         AND lower(btrim(description)) = lower(btrim($3))
+         AND ABS(COALESCE(unit_price, cost) - $4) < 0.01
+       ORDER BY created_at ASC
+       LIMIT 1
+       FOR UPDATE`,
+      [tenantId, orderId, normalizedDescription, unitPrice],
+    );
+
+    let row: RepairWorkRow;
+    let merged = false;
+    if (existing) {
+      merged = true;
+      const prevQty = Number(existing.quantity ?? 1);
+      const newQty = Math.round((prevQty + quantity) * 1000) / 1000;
+      const resolvedUnitPrice = Number(existing.unit_price ?? unitPrice);
+      const newCost = Math.round(newQty * resolvedUnitPrice * 100) / 100;
+
+      row = await tx.queryOneOrThrow<RepairWorkRow>(
+        `UPDATE repair_works
+         SET quantity = $3, unit_price = $4, cost = $5
+         WHERE tenant_id = $1 AND id = $2
+         RETURNING ${WORK_COLUMNS}`,
+        [tenantId, existing.id, newQty, resolvedUnitPrice, newCost],
+      );
+    } else {
+      row = await tx.queryOneOrThrow<RepairWorkRow>(
+        `INSERT INTO repair_works
+           (tenant_id, repair_order_id, description, master_id, master_name, quantity, unit_price, cost)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         RETURNING ${WORK_COLUMNS}`,
+        [
+          tenantId,
+          orderId,
+          normalizedDescription,
+          payload.master_id,
+          payload.master_name,
+          quantity,
+          unitPrice,
+          cost,
+        ],
+      );
+    }
+
+    return { work: toRepairWorkDTO(row), merged };
+  }
+
   async addWork(
     tenantId: string,
     orderId: string,
@@ -1230,28 +1934,54 @@ export class RepairsService {
   ): Promise<RepairWorkDTO> {
     await this.assertEditable(tenantId, orderId);
 
-    return withTenant(tenantId, async (tx) => {
-      const row = await tx.queryOneOrThrow<RepairWorkRow>(
-        `INSERT INTO repair_works
-           (tenant_id, repair_order_id, description, master_id, master_name, cost)
-         VALUES ($1, $2, $3, $4, $5, $6)
-         RETURNING ${WORK_COLUMNS}`,
-        [
-          tenantId,
-          orderId,
-          payload.description,
-          payload.master_id,
-          payload.master_name,
-          payload.cost,
-        ],
-      );
+    const { work } = await withTenant(tenantId, async (tx) =>
+      this.upsertWorkInTx(tx, tenantId, orderId, payload),
+    );
 
-      const result = toRepairWorkDTO(row);
+    void this.recalculateOrderCost(tenantId, orderId).then(() => {
       void this.getOrderDealId(tenantId, orderId).then((dealId) => {
         if (dealId) void this.syncDealBudgetFromRepairs(tenantId, dealId);
       });
-      return result;
     });
+
+    return work;
+  }
+
+  async addWorksBatch(
+    tenantId: string,
+    orderId: string,
+    items: CreateWorkPayload[],
+  ): Promise<{ items: RepairWorkDTO[]; addedCount: number; mergedCount: number }> {
+    await this.assertEditable(tenantId, orderId);
+
+    const batchResult = await withTenant(tenantId, async (tx) => {
+      const resultById = new Map<string, RepairWorkDTO>();
+      let addedCount = 0;
+      let mergedCount = 0;
+
+      for (const payload of items) {
+        const { work, merged } = await this.upsertWorkInTx(tx, tenantId, orderId, payload);
+        resultById.set(work.id, work);
+        if (merged) {
+          mergedCount += 1;
+        } else {
+          addedCount += 1;
+        }
+      }
+
+      return {
+        items: Array.from(resultById.values()),
+        addedCount,
+        mergedCount,
+      };
+    });
+
+    await this.recalculateOrderCost(tenantId, orderId);
+    void this.getOrderDealId(tenantId, orderId).then((dealId) => {
+      if (dealId) void this.syncDealBudgetFromRepairs(tenantId, dealId);
+    });
+
+    return batchResult;
   }
 
   async updateWork(
@@ -1271,7 +2001,23 @@ export class RepairsService {
     if (payload.description !== undefined) push("description", payload.description);
     if (payload.master_id !== undefined) push("master_id", payload.master_id);
     if (payload.master_name !== undefined) push("master_name", payload.master_name);
-    if (payload.cost !== undefined) push("cost", payload.cost);
+    if (payload.quantity !== undefined) push("quantity", payload.quantity);
+    if (payload.unit_price !== undefined) push("unit_price", payload.unit_price);
+    if (payload.cost !== undefined) {
+      push("cost", payload.cost);
+    } else if (payload.quantity !== undefined || payload.unit_price !== undefined) {
+      // Авто-пересчет cost = quantity * unit_price
+      const current = await queryOne<RepairWorkRow>(
+        `SELECT quantity, unit_price, cost FROM repair_works
+         WHERE tenant_id = $1 AND repair_order_id = $2 AND id = $3`,
+        [tenantId, orderId, workId],
+      );
+      if (current) {
+        const q = payload.quantity ?? Number(current.quantity ?? 1);
+        const p = payload.unit_price ?? Number(current.unit_price ?? 0);
+        push("cost", Math.round(q * p * 100) / 100);
+      }
+    }
 
     if (assignments.length === 0) {
       const existing = await queryOne<RepairWorkRow>(
@@ -1290,8 +2036,10 @@ export class RepairsService {
     );
 
     if (row !== null) {
-      void this.getOrderDealId(tenantId, orderId).then((dealId) => {
-        if (dealId) void this.syncDealBudgetFromRepairs(tenantId, dealId);
+      void this.recalculateOrderCost(tenantId, orderId).then(() => {
+        void this.getOrderDealId(tenantId, orderId).then((dealId) => {
+          if (dealId) void this.syncDealBudgetFromRepairs(tenantId, dealId);
+        });
       });
     }
 
@@ -1307,8 +2055,10 @@ export class RepairsService {
     );
 
     if (row !== null) {
-      void this.getOrderDealId(tenantId, orderId).then((dealId) => {
-        if (dealId) void this.syncDealBudgetFromRepairs(tenantId, dealId);
+      void this.recalculateOrderCost(tenantId, orderId).then(() => {
+        void this.getOrderDealId(tenantId, orderId).then((dealId) => {
+          if (dealId) void this.syncDealBudgetFromRepairs(tenantId, dealId);
+        });
       });
     }
 
@@ -1319,6 +2069,24 @@ export class RepairsService {
   // Parts
   // -------------------------------------------------------------------------
 
+  private async syncWarehouseRetailPriceInTx(
+    tx: TransactionClient,
+    tenantId: string,
+    warehouseItemId: string,
+    retailPrice: number,
+  ): Promise<void> {
+    if (!(retailPrice > 0)) return;
+    await tx.query(
+      `UPDATE warehouse_items
+       SET retail_price = $1, updated_at = now()
+       WHERE tenant_id = $2
+         AND id = $3
+         AND deleted_at IS NULL
+         AND retail_price IS DISTINCT FROM $1`,
+      [retailPrice, tenantId, warehouseItemId],
+    );
+  }
+
   async addPart(
     tenantId: string,
     orderId: string,
@@ -1326,29 +2094,202 @@ export class RepairsService {
   ): Promise<RepairPartDTO> {
     await this.assertEditable(tenantId, orderId);
 
-    return withTenant(tenantId, async (tx) => {
+    const { part, shouldRecalculate } = await withTenant(tenantId, async (tx) => {
+      // 0. Idempotency / Duplicate check:
+      // If a part with identical name, article, quantity, retail_price was created within last 15 seconds, return it
+      const recentDuplicate = await tx.queryOne<RepairPartRow>(
+        `SELECT ${PART_COLUMNS}
+         FROM repair_parts
+         WHERE tenant_id = $1 AND repair_order_id = $2
+           AND lower(trim(name)) = lower(trim($3))
+           AND lower(trim(article)) = lower(trim($4))
+           AND quantity = $5
+           AND retail_price = $6
+           AND created_at > now() - interval '15 seconds'
+         ORDER BY created_at DESC
+         LIMIT 1`,
+        [tenantId, orderId, payload.name, payload.article ?? "", payload.quantity, payload.retail_price],
+      );
+      if (recentDuplicate) {
+        return { part: toRepairPartDTO(recentDuplicate), shouldRecalculate: false };
+      }
+
+      let resolvedWarehouseItemId = payload.warehouse_item_id ?? null;
+
+      // 1. If not explicitly linked to warehouse, match existing item by SKU or exact name
+      const articleClean = (payload.article ?? "").trim();
+      if (!resolvedWarehouseItemId && articleClean && articleClean !== "Б/А") {
+        const existingItem = await tx.queryOne<{ id: string }>(
+          `SELECT id FROM warehouse_items
+           WHERE tenant_id = $1 AND lower(trim(sku)) = lower($2) AND deleted_at IS NULL
+           LIMIT 1`,
+          [tenantId, articleClean],
+        );
+        if (existingItem) {
+          resolvedWarehouseItemId = existingItem.id;
+        }
+      }
+
+      if (!resolvedWarehouseItemId && payload.name.trim()) {
+        const existingByName = await tx.queryOne<{ id: string }>(
+          `SELECT id FROM warehouse_items
+           WHERE tenant_id = $1 AND lower(btrim(name)) = lower(btrim($2)) AND deleted_at IS NULL
+           ORDER BY updated_at DESC
+           LIMIT 1`,
+          [tenantId, payload.name.trim()],
+        );
+        if (existingByName) {
+          resolvedWarehouseItemId = existingByName.id;
+        }
+      }
+
+      // 2. If save_to_catalog is requested and still not in warehouse, create catalog item
+      let createdWarehouseItem = false;
+      if (payload.save_to_catalog && !resolvedWarehouseItemId) {
+        const newWarehouseRow = await tx.queryOne<{ id: string }>(
+          `INSERT INTO warehouse_items
+             (tenant_id, sku, name, unit, retail_price, cost_price)
+           VALUES ($1, $2, $3, 'шт', $4, $5)
+           RETURNING id`,
+          [
+            tenantId,
+            articleClean === "Б/А" ? "" : articleClean,
+            payload.name.trim(),
+            payload.retail_price,
+            payload.cost_price,
+          ],
+        );
+        if (newWarehouseRow) {
+          resolvedWarehouseItemId = newWarehouseRow.id;
+          createdWarehouseItem = true;
+        }
+      }
+
+      // 2.5. Сохраняем установленную в наряде розничную цену в карточке товара на складе
+      if (resolvedWarehouseItemId && !createdWarehouseItem && payload.retail_price > 0) {
+        await this.syncWarehouseRetailPriceInTx(
+          tx,
+          tenantId,
+          resolvedWarehouseItemId,
+          payload.retail_price,
+        );
+      }
+
+      // 3. Проверка остатка на складе, если отключена продажа в минус
+      if (resolvedWarehouseItemId) {
+        const settings = await warehouseService.getSettings(tenantId);
+        if (!settings.allowNegativeStock) {
+          const stockRow = await tx.queryOne<{ available: string | number }>(
+            `SELECT (
+               COALESCE((SELECT SUM(remaining_quantity) FROM warehouse_batches WHERE tenant_id = $1 AND item_id = $2), 0)
+               - COALESCE((SELECT SUM(quantity) FROM warehouse_reservations WHERE tenant_id = $1 AND item_id = $2 AND status = 'reserved'), 0)
+             ) AS available`,
+            [tenantId, resolvedWarehouseItemId],
+          );
+          const available = Number(stockRow?.available ?? 0);
+          if (available < payload.quantity) {
+            throw new ValidationError("Недостаточно товара на складе. Продажа в минус отключена.", {});
+          }
+        }
+      }
+
+      const partStatus =
+        payload.status ??
+        (payload.add_to_purchase_request
+          ? "needs_purchase"
+          : resolvedWarehouseItemId
+            ? "reserved"
+            : "used");
+
+      let resolvedCostPrice = payload.cost_price;
+      let costSource = "manual";
+
+      if (resolvedWarehouseItemId) {
+        const fifoEstimate = await warehouseService.estimateFifoUnitCost(
+          tx,
+          tenantId,
+          resolvedWarehouseItemId,
+          payload.quantity,
+        );
+        if (
+          fifoEstimate.hasBatches &&
+          (payload.cost_price === 0 || Math.abs(payload.cost_price - fifoEstimate.itemCostPrice) < 0.01)
+        ) {
+          resolvedCostPrice = fifoEstimate.unitCost;
+          costSource = "estimated_fifo";
+        }
+      }
+
       const row = await tx.queryOneOrThrow<RepairPartRow>(
         `INSERT INTO repair_parts
-           (tenant_id, repair_order_id, name, article, quantity, retail_price, cost_price)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
+           (tenant_id, repair_order_id, warehouse_item_id, status, name, article, quantity, retail_price, cost_price, cost_source)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
          RETURNING ${PART_COLUMNS}`,
         [
           tenantId,
           orderId,
+          resolvedWarehouseItemId,
+          partStatus,
           payload.name,
           payload.article ?? "",
           payload.quantity,
           payload.retail_price,
-          payload.cost_price,
+          resolvedCostPrice,
+          costSource,
         ],
       );
 
-      const result = toRepairPartDTO(row);
-      void this.getOrderDealId(tenantId, orderId).then((dealId) => {
-        if (dealId) void this.syncDealBudgetFromRepairs(tenantId, dealId);
-      });
-      return result;
+      // Если деталь привязана к складу, фиксируем резервирование
+      if (resolvedWarehouseItemId) {
+        await tx.query(
+          `INSERT INTO warehouse_reservations
+             (tenant_id, repair_order_id, item_id, quantity, status)
+           VALUES ($1, $2, $3, $4, 'reserved')`,
+          [tenantId, orderId, resolvedWarehouseItemId, payload.quantity],
+        );
+
+        await tx.query(
+          `INSERT INTO warehouse_movements
+             (tenant_id, item_id, repair_order_id, repair_part_id, type, quantity, cost_price, description)
+           VALUES ($1, $2, $3, $4, 'reserve', $5, $6, $7)`,
+          [
+            tenantId,
+            resolvedWarehouseItemId,
+            orderId,
+            row.id,
+            payload.quantity,
+            resolvedCostPrice,
+            `Резерв под наряд №${orderId.slice(0, 8)} (${payload.name})`,
+          ],
+        );
+      }
+
+      // Если установлен флаг «Добавить в заявку на закупку»
+      if (payload.add_to_purchase_request) {
+        await warehouseService.createPurchaseRequest(tenantId, null, {
+          repair_order_id: orderId,
+          item_id: resolvedWarehouseItemId ?? undefined,
+          item_name: payload.name,
+          sku: payload.article ?? "",
+          quantity: payload.quantity,
+          unit: "шт",
+          estimated_price: payload.cost_price ?? 0,
+          comment: `Автоматически из наряда №${orderId.slice(0, 8)}`,
+        });
+      }
+
+      return { part: toRepairPartDTO(row), shouldRecalculate: true };
     });
+
+    if (shouldRecalculate) {
+      void this.recalculateOrderCost(tenantId, orderId).then(() => {
+        void this.getOrderDealId(tenantId, orderId).then((dealId) => {
+          if (dealId) void this.syncDealBudgetFromRepairs(tenantId, dealId);
+        });
+      });
+    }
+
+    return part;
   }
 
   async updatePart(
@@ -1357,6 +2298,8 @@ export class RepairsService {
     partId: string,
     payload: UpdatePartPayload,
   ): Promise<RepairPartDTO | null> {
+    await this.assertEditable(tenantId, orderId);
+
     const assignments: string[] = [];
     const params: SqlParam[] = [tenantId, orderId, partId];
 
@@ -1371,46 +2314,91 @@ export class RepairsService {
     if (payload.retail_price !== undefined) push("retail_price", payload.retail_price);
     if (payload.cost_price !== undefined) push("cost_price", payload.cost_price);
 
-    if (assignments.length === 0) {
-      const existing = await queryOne<RepairPartRow>(
-        `SELECT ${PART_COLUMNS} FROM repair_parts
-         WHERE tenant_id = $1 AND repair_order_id = $2 AND id = $3`,
-        [tenantId, orderId, partId],
+    const updated = await withTenant(tenantId, async (tx) => {
+      if (assignments.length === 0) {
+        const existing = await tx.queryOne<RepairPartRow>(
+          `SELECT ${PART_COLUMNS} FROM repair_parts
+           WHERE tenant_id = $1 AND repair_order_id = $2 AND id = $3`,
+          [tenantId, orderId, partId],
+        );
+        return existing === null ? null : toRepairPartDTO(existing);
+      }
+
+      const row = await tx.queryOne<RepairPartRow>(
+        `UPDATE repair_parts SET ${assignments.join(", ")}
+         WHERE tenant_id = $1 AND repair_order_id = $2 AND id = $3
+         RETURNING ${PART_COLUMNS}`,
+        params,
       );
-      return existing === null ? null : toRepairPartDTO(existing);
-    }
 
-    const row = await queryOne<RepairPartRow>(
-      `UPDATE repair_parts SET ${assignments.join(", ")}
-       WHERE tenant_id = $1 AND repair_order_id = $2 AND id = $3
-       RETURNING ${PART_COLUMNS}`,
-      params,
-    );
+      if (
+        row !== null &&
+        row.warehouse_item_id &&
+        payload.retail_price !== undefined &&
+        payload.retail_price > 0
+      ) {
+        await this.syncWarehouseRetailPriceInTx(
+          tx,
+          tenantId,
+          row.warehouse_item_id,
+          payload.retail_price,
+        );
+      }
 
-    if (row !== null) {
-      void this.getOrderDealId(tenantId, orderId).then((dealId) => {
-        if (dealId) void this.syncDealBudgetFromRepairs(tenantId, dealId);
+      return row === null ? null : toRepairPartDTO(row);
+    });
+
+    if (updated !== null && assignments.length > 0) {
+      void this.recalculateOrderCost(tenantId, orderId).then(() => {
+        void this.getOrderDealId(tenantId, orderId).then((dealId) => {
+          if (dealId) void this.syncDealBudgetFromRepairs(tenantId, dealId);
+        });
       });
     }
 
-    return row === null ? null : toRepairPartDTO(row);
+    return updated;
   }
 
   async deletePart(tenantId: string, orderId: string, partId: string): Promise<boolean> {
-    const row = await queryOne<{ id: string }>(
-      `DELETE FROM repair_parts
-       WHERE tenant_id = $1 AND repair_order_id = $2 AND id = $3
-       RETURNING id`,
-      [tenantId, orderId, partId],
-    );
+    const deleted = await withTenant(tenantId, async (tx) => {
+      const row = await tx.queryOne<{
+        id: string;
+        warehouse_item_id: string | null;
+        quantity: number;
+        consumed_at: Date | string | null;
+      }>(
+        `DELETE FROM repair_parts
+         WHERE tenant_id = $1 AND repair_order_id = $2 AND id = $3
+         RETURNING id, warehouse_item_id, quantity, consumed_at`,
+        [tenantId, orderId, partId],
+      );
 
-    if (row !== null) {
-      void this.getOrderDealId(tenantId, orderId).then((dealId) => {
-        if (dealId) void this.syncDealBudgetFromRepairs(tenantId, dealId);
+      if (row && row.warehouse_item_id && row.consumed_at === null) {
+        await tx.query(
+          `UPDATE warehouse_reservations
+           SET status = 'released', updated_at = now()
+           WHERE id = (
+             SELECT id FROM warehouse_reservations
+             WHERE tenant_id = $1 AND repair_order_id = $2 AND item_id = $3 AND status = 'reserved'
+             ORDER BY created_at DESC
+             LIMIT 1
+           )`,
+          [tenantId, orderId, row.warehouse_item_id],
+        );
+      }
+
+      return row !== null;
+    });
+
+    if (deleted) {
+      void this.recalculateOrderCost(tenantId, orderId).then(() => {
+        void this.getOrderDealId(tenantId, orderId).then((dealId) => {
+          if (dealId) void this.syncDealBudgetFromRepairs(tenantId, dealId);
+        });
       });
     }
 
-    return row !== null;
+    return deleted;
   }
 
   // -------------------------------------------------------------------------
@@ -1424,8 +2412,8 @@ export class RepairsService {
     payload: CreateNotePayload,
   ) {
     return withTenant(tenantId, async (tx) => {
-      const order = await tx.queryOne<{ id: string }>(
-        `SELECT id FROM repair_orders
+      const order = await tx.queryOne<{ id: string; deal_id: string | null; ticket_number: string }>(
+        `SELECT id, deal_id, ticket_number FROM repair_orders
          WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL`,
         [tenantId, orderId],
       );
@@ -1442,7 +2430,62 @@ export class RepairsService {
         [tenantId, orderId, author.id, author.name, payload.content],
       );
 
-      return toRepairNoteDTO(row);
+      // Сквозная синхронизация со сделкой (Dual-Entity Activity Sync)
+      if (order.deal_id) {
+        const userExists = await tx.queryOne<{ id: string }>(
+          `SELECT id FROM users WHERE tenant_id = $1 AND id = $2`,
+          [tenantId, author.id],
+        );
+        const createdByUserId = userExists ? author.id : null;
+
+        const noteTitle = `Наряд №${order.ticket_number}`;
+        const dealNoteRow = await tx.queryOne<{ id: string }>(
+          `INSERT INTO notes (tenant_id, title, body, deal_id, repair_order_id, created_by)
+           VALUES ($1, $2, $3, $4, $5, $6)
+           RETURNING id`,
+          [tenantId, noteTitle, payload.content, order.deal_id, order.id, createdByUserId],
+        );
+
+        if (dealNoteRow) {
+          await tx.query(
+            `INSERT INTO note_targets (tenant_id, note_id, target_type, target_id)
+             VALUES ($1, $2, 'deal', $3)
+             ON CONFLICT (note_id, target_type, target_id) DO NOTHING`,
+            [tenantId, dealNoteRow.id, order.deal_id],
+          );
+        }
+      }
+
+      return toRepairNoteDTO({ ...row, deal_id: order.deal_id });
+    });
+  }
+
+  async deleteNote(tenantId: string, orderId: string, noteId: string): Promise<boolean> {
+    return withTenant(tenantId, async (tx) => {
+      const existing = await tx.queryOne<{ id: string; content: string; kind: string }>(
+        `SELECT id, content, kind FROM repair_notes
+         WHERE tenant_id = $1 AND repair_order_id = $2 AND id = $3`,
+        [tenantId, orderId, noteId],
+      );
+
+      if (existing === null) return false;
+
+      await tx.query(
+        `DELETE FROM repair_notes
+         WHERE tenant_id = $1 AND repair_order_id = $2 AND id = $3`,
+        [tenantId, orderId, noteId],
+      );
+
+      // Clean up synced note in CRM notes table if exists
+      await tx.query(
+        `UPDATE notes SET deleted_at = now()
+         WHERE tenant_id = $1
+           AND (repair_order_id = $2 OR (body = $3 AND deal_id = (SELECT deal_id FROM repair_orders WHERE id = $2)))
+           AND deleted_at IS NULL`,
+        [tenantId, orderId, existing.content],
+      );
+
+      return true;
     });
   }
 
@@ -1483,33 +2526,268 @@ export class RepairsService {
   }
 
   async softDelete(tenantId: string, id: string): Promise<boolean> {
-    const row = await queryOne<{ id: string }>(
+    const row = await queryOne<{ id: string; deal_id: string | null }>(
       `UPDATE repair_orders SET deleted_at = now()
        WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
-       RETURNING id`,
+       RETURNING id, deal_id`,
       [tenantId, id],
     );
+
+    if (row?.deal_id) {
+      void this.syncDealBudgetFromRepairs(tenantId, row.deal_id);
+      void dealsService.syncDealCompletionFromRepairs(tenantId, row.deal_id);
+    }
 
     return row !== null;
   }
 
   /**
+   * Пакетное удаление наряд-заказов (soft-delete).
+   */
+  async batchDelete(
+    tenantId: string,
+    idsOrPayload: string[] | BulkActionPayload,
+  ): Promise<{ count: number; ids: string[] }> {
+    const ids = await this.resolveRepairTargetIds(tenantId, idsOrPayload);
+    if (ids.length === 0) return { count: 0, ids: [] };
+    const rows = await query<{ id: string; deal_id: string | null }>(
+      `UPDATE repair_orders SET deleted_at = now()
+       WHERE tenant_id = $1 AND id = ANY($2::uuid[]) AND deleted_at IS NULL
+       RETURNING id, deal_id`,
+      [tenantId, ids],
+    );
+    const dealIds = Array.from(new Set(rows.map((r) => r.deal_id).filter((d): d is string => Boolean(d))));
+    for (const dealId of dealIds) {
+      void this.syncDealBudgetFromRepairs(tenantId, dealId);
+      void dealsService.syncDealCompletionFromRepairs(tenantId, dealId);
+    }
+    return { count: rows.length, ids: rows.map((r) => r.id) };
+  }
+
+  /**
+   * Пакетная смена статуса наряд-заказов.
+   */
+  async batchUpdateStatus(
+    tenantId: string,
+    idsOrPayload: string[] | BulkActionPayload,
+    status: RepairStatus,
+    author: { id: string; name: string },
+    comment?: string,
+  ): Promise<{ updated: number; ids: string[]; errors: { id: string; error: string }[] }> {
+    const ids = await this.resolveRepairTargetIds(tenantId, idsOrPayload);
+    const updatedIds: string[] = [];
+    const errors: { id: string; error: string }[] = [];
+
+    for (const id of ids) {
+      try {
+        await this.changeStatus(tenantId, id, author, {
+          status,
+          comment: comment || `Пакетное изменение статуса на «${status}»`,
+        });
+        updatedIds.push(id);
+      } catch {
+        // Если штатный FSM-переход требует промежуточных этапов,
+        // администратор/менеджер в пакете переводит принудительно с сохранением аудита
+        try {
+          await withTenant(tenantId, async (tx) => {
+            const current = await tx.queryOne<RepairOrderRow>(
+              `SELECT ${ORDER_COLUMNS} FROM repair_orders WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL`,
+              [tenantId, id],
+            );
+            if (!current) return;
+
+            const from = current.status;
+            if (from === status) {
+              updatedIds.push(id);
+              return;
+            }
+
+            const row = await tx.queryOne<RepairOrderRow>(
+              `UPDATE repair_orders
+               SET status = $3,
+                   completed_at = CASE WHEN $3 = 'ready' THEN COALESCE(completed_at, now()) ELSE completed_at END,
+                   delivered_at = CASE WHEN $3 = 'issued' THEN COALESCE(delivered_at, now()) ELSE delivered_at END
+               WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
+               RETURNING ${ORDER_COLUMNS}`,
+              [tenantId, id, status],
+            );
+
+            if (row) {
+              await tx.query(
+                `INSERT INTO repair_notes
+                   (tenant_id, repair_order_id, author_id, author_name, kind, content, from_status, to_status)
+                 VALUES ($1, $2, $3, $4, 'status', $5, $6, $7)`,
+                [
+                  tenantId,
+                  id,
+                  author.id,
+                  author.name,
+                  comment || `Пакетное обновление статуса: ${from} → ${status}`,
+                  from,
+                  status,
+                ],
+              );
+              updatedIds.push(id);
+            }
+          });
+        } catch (fallbackErr: unknown) {
+          const msg = fallbackErr instanceof Error ? fallbackErr.message : "Не удалось обновить статус";
+          errors.push({ id, error: msg });
+        }
+      }
+    }
+
+    if (updatedIds.length > 0) {
+      void (async () => {
+        try {
+          const dealRows = await query<{ deal_id: string }>(
+            `SELECT DISTINCT deal_id FROM repair_orders WHERE tenant_id = $1 AND id = ANY($2::uuid[]) AND deal_id IS NOT NULL AND deleted_at IS NULL`,
+            [tenantId, updatedIds],
+          );
+          for (const { deal_id } of dealRows) {
+            void this.syncDealBudgetFromRepairs(tenantId, deal_id);
+            if (status !== "rejected") {
+              void dealsService.syncDealProgressFromRepairs(tenantId, deal_id, author.id);
+            }
+            void dealsService.syncDealCompletionFromRepairs(tenantId, deal_id, author.id);
+          }
+        } catch (e) {
+          console.error("Failed to sync deals after batch status update", e);
+        }
+      })();
+    }
+
+    return { updated: updatedIds.length, ids: updatedIds, errors };
+  }
+
+  /**
+   * Смена статуса оплаты наряда (unpaid, invoiced, paid).
+   */
+  async updatePaymentStatus(
+    tenantId: string,
+    id: string,
+    paymentStatus: RepairPaymentStatus,
+  ): Promise<RepairOrderDTO> {
+    const current = await this.get(tenantId, id);
+    if (!current) {
+      throw new NotFoundError("Repair order not found");
+    }
+
+    await query(
+      `UPDATE repair_orders
+       SET payment_status = $1, updated_at = now()
+       WHERE tenant_id = $2 AND id = $3 AND deleted_at IS NULL`,
+      [paymentStatus, tenantId, id],
+    );
+
+    // Автоматическая фиксация ДДС сплита при оплате
+    if (paymentStatus === "paid" && current.paymentStatus !== "paid") {
+      void (async () => {
+        try {
+          const totals = await this.totals(tenantId, id);
+          await financeService.recordRepairOrderPayment(
+            tenantId,
+            id,
+            current.ticketNumber,
+            current.customerName,
+            totals.worksTotal,
+            totals.partsRetailTotal,
+          );
+        } catch (err) {
+          console.error("Failed to record ДДС payment in finance", { err, orderId: id });
+        }
+      })();
+    }
+
+    const updated = await this.get(tenantId, id);
+    if (!updated) {
+      throw new NotFoundError("Repair order not found after update");
+    }
+    if (updated.dealId) {
+      void dealsService.syncDealCompletionFromRepairs(tenantId, updated.dealId);
+    }
+    return updated;
+  }
+
+  /**
+   * Пакетная смена статуса оплаты наряд-заказов.
+   */
+  async batchUpdatePaymentStatus(
+    tenantId: string,
+    idsOrPayload: string[] | BulkActionPayload,
+    paymentStatus: RepairPaymentStatus,
+  ): Promise<{ updated: number; ids: string[] }> {
+    const ids = await this.resolveRepairTargetIds(tenantId, idsOrPayload);
+    if (ids.length === 0) {
+      return { updated: 0, ids: [] };
+    }
+    await query(
+      `UPDATE repair_orders
+       SET payment_status = $1, updated_at = now()
+       WHERE tenant_id = $2 AND id = ANY($3::uuid[]) AND deleted_at IS NULL`,
+      [paymentStatus, tenantId, ids],
+    );
+
+    if (ids.length > 0) {
+      void (async () => {
+        try {
+          const dealRows = await query<{ deal_id: string }>(
+            `SELECT DISTINCT deal_id FROM repair_orders WHERE tenant_id = $1 AND id = ANY($2::uuid[]) AND deal_id IS NOT NULL AND deleted_at IS NULL`,
+            [tenantId, ids],
+          );
+          for (const { deal_id } of dealRows) {
+            void dealsService.syncDealCompletionFromRepairs(tenantId, deal_id);
+          }
+        } catch (e) {
+          console.error("Failed to sync deals after batch payment status update", e);
+        }
+      })();
+    }
+
+    return { updated: ids.length, ids };
+  }
+
+  /**
    * Reactive lookup for customer identification during repair intake.
    * Searches contacts by phone (normalized digits match) or query (name/company).
+   * Also asynchronously researches messenger profiles (Telegram, WhatsApp, MAX)
+   * with ranking of name confidence and circuit-breaker timeout <= 2.5s.
    * If customer found, also loads their company requisites and active CRM deals.
    */
   async clientLookup(
     tenantId: string,
     params: { phone?: string; query?: string },
   ): Promise<ClientLookupResultDTO> {
-    return withTenant(tenantId, async (tx) => {
-      const rawPhone = params.phone?.trim() ?? "";
-      const rawQuery = params.query?.trim() ?? "";
+    const rawPhone = params.phone?.trim() ?? "";
+    const rawQuery = params.query?.trim() ?? "";
 
-      if (!rawPhone && !rawQuery) {
-        return { found: false, client: null, company: null, activeDeals: [] };
-      }
+    if (!rawPhone && !rawQuery) {
+      return {
+        found: false,
+        client: null,
+        company: null,
+        activeDeals: [],
+        suggestedName: null,
+        suggestedSource: null,
+        sources: [],
+        channelsChecked: [],
+        messengerLookupStatus: "idle",
+        repairsCount: 0,
+        existsInCrm: false,
+        existingContact: null,
+      };
+    }
 
+    const phoneDigits = rawPhone.replace(/\D/g, "");
+    const shouldResearchMessengers = phoneDigits.length >= 10 && phoneDigits.length <= 15;
+
+    // Параллельный запуск поиска по мессенджерам вне длительной блокировки DB-соединения
+    const enrichmentService = new CrmEnrichmentService();
+    const messengerPromise = shouldResearchMessengers
+      ? enrichmentService.lookupClientByPhone(tenantId, rawPhone, { timeoutMs: 2300 }).catch(() => null)
+      : Promise.resolve(null);
+
+    const dbResult = await withTenant(tenantId, async (tx) => {
       let contact: {
         id: string;
         first_name: string;
@@ -1520,9 +2798,9 @@ export class RepairsService {
         company_id: string | null;
         company_name: string | null;
       } | null = null;
+      let matchedBy: "phone" | "name" | null = null;
 
       // 1. Try search by phone digits if phone is provided
-      const phoneDigits = rawPhone.replace(/\D/g, "");
       if (phoneDigits.length >= 6) {
         const searchSuffix = phoneDigits.length >= 10 ? phoneDigits.slice(-10) : phoneDigits;
         contact = await tx.queryOne<{
@@ -1546,10 +2824,14 @@ export class RepairsService {
            LIMIT 1`,
           [tenantId, searchSuffix],
         );
+        if (contact) {
+          matchedBy = "phone";
+        }
       }
 
-      // 2. If not found by phone and query is provided (or search by name)
-      if (!contact && rawQuery.length >= 2) {
+      // 2. Search by name ONLY if phone is not provided (phoneDigits.length < 6).
+      // If a valid phone was entered, never fallback to loose name search (prevents false matches like "Рязанский Дмитрий").
+      if (!contact && phoneDigits.length < 6 && rawQuery.length >= 2) {
         contact = await tx.queryOne<{
           id: string;
           first_name: string;
@@ -1573,15 +2855,65 @@ export class RepairsService {
            LIMIT 1`,
           [tenantId, rawQuery],
         );
+        if (contact) {
+          matchedBy = "name";
+        }
       }
 
-      if (!contact) {
-        return { found: false, client: null, company: null, activeDeals: [] };
+      // 3. If not found in contacts, check previous repair_orders by phone
+      if (!contact && phoneDigits.length >= 6) {
+        const searchSuffix = phoneDigits.length >= 10 ? phoneDigits.slice(-10) : phoneDigits;
+        const ro = await tx.queryOne<{
+          customer_id: string | null;
+          customer_name: string;
+          customer_phone: string;
+        }>(
+          `SELECT customer_id, customer_name, customer_phone
+           FROM repair_orders
+           WHERE tenant_id = $1
+             AND regexp_replace(customer_phone, '[^0-9]', '', 'g') LIKE '%' || $2
+           ORDER BY created_at DESC
+           LIMIT 1`,
+          [tenantId, searchSuffix],
+        );
+        if (ro) {
+          matchedBy = "phone";
+          if (ro.customer_id) {
+            contact = await tx.queryOne<{
+              id: string;
+              first_name: string;
+              last_name: string | null;
+              middle_name: string | null;
+              phone: string | null;
+              email: string | null;
+              company_id: string | null;
+              company_name: string | null;
+            }>(
+              `SELECT id, first_name, last_name, middle_name, phone, email, company_id, company_name
+               FROM contacts
+               WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL`,
+              [tenantId, ro.customer_id],
+            );
+          }
+          if (!contact && ro.customer_name) {
+            const parts = ro.customer_name.trim().split(/\s+/);
+            contact = {
+              id: ro.customer_id ?? "",
+              first_name: parts[0] || ro.customer_name,
+              last_name: parts.slice(1).join(" ") || null,
+              middle_name: null,
+              phone: ro.customer_phone,
+              email: null,
+              company_id: null,
+              company_name: null,
+            };
+          }
+        }
       }
 
-      // 3. Find company requisites if company_id is present
+      // 4. Find company requisites if company_id is present
       let company: ClientLookupResultDTO["company"] = null;
-      if (contact.company_id) {
+      if (contact && contact.company_id) {
         const compRow = await tx.queryOne<{
           id: string;
           name: string;
@@ -1609,83 +2941,173 @@ export class RepairsService {
         }
       }
 
-      // 4. Find active deals associated with this contact or company
-      // Active deals: is_won = false AND is_lost = false AND deleted_at IS NULL
-      const dealRows = await tx.query<{
-        id: string;
-        title: string;
-        description: string | null;
-        budget: string | number | null;
-        currency: string | null;
-        stage_id: string;
-        stage_name: string;
-        stage_color: string | null;
-        pipeline_id: string;
-        pipeline_name: string;
-        created_at: Date | string;
-        owner_name: string | null;
-      }>(
-        `SELECT
-           d.id,
-           d.title,
-           d.description,
-           d.budget,
-           d.currency,
-           d.stage_id,
-           s.name AS stage_name,
-           s.color AS stage_color,
-           d.pipeline_id,
-           p.name AS pipeline_name,
-           d.created_at,
-           u.name AS owner_name
-         FROM deals d
-         JOIN stages s ON s.id = d.stage_id
-         JOIN pipelines p ON p.id = d.pipeline_id
-         LEFT JOIN users u ON u.id = d.owner_id
-         WHERE d.tenant_id = $1
-           AND d.deleted_at IS NULL
-           AND s.is_won = false
-           AND s.is_lost = false
-           AND (
-             d.contact_id = $2
-             ${contact.company_id ? "OR d.company_id = $3" : ""}
-           )
-         ORDER BY d.created_at DESC
-         LIMIT 20`,
-        contact.company_id ? [tenantId, contact.id, contact.company_id] : [tenantId, contact.id],
-      );
+      // 5. Find active deals associated with this contact or company
+      let activeDeals: ClientLookupDealDTO[] = [];
+      if (contact && contact.id) {
+        const dealRows = await tx.query<{
+          id: string;
+          title: string;
+          description: string | null;
+          budget: string | number | null;
+          currency: string | null;
+          stage_id: string;
+          stage_name: string;
+          stage_color: string | null;
+          pipeline_id: string;
+          pipeline_name: string;
+          created_at: Date | string;
+          owner_name: string | null;
+        }>(
+          `SELECT
+             d.id,
+             d.title,
+             d.description,
+             d.budget,
+             d.currency,
+             d.stage_id,
+             s.name AS stage_name,
+             s.color AS stage_color,
+             d.pipeline_id,
+             p.name AS pipeline_name,
+             d.created_at,
+             u.name AS owner_name
+           FROM deals d
+           JOIN stages s ON s.id = d.stage_id
+           JOIN pipelines p ON p.id = d.pipeline_id
+           LEFT JOIN users u ON u.id = d.owner_id
+           WHERE d.tenant_id = $1
+             AND d.deleted_at IS NULL
+             AND s.is_won = false
+             AND s.is_lost = false
+             AND (
+               d.contact_id = $2
+               ${contact.company_id ? "OR d.company_id = $3" : ""}
+             )
+           ORDER BY d.created_at DESC
+           LIMIT 20`,
+          contact.company_id ? [tenantId, contact.id, contact.company_id] : [tenantId, contact.id],
+        );
 
-      const activeDeals: ClientLookupDealDTO[] = dealRows.map((d) => ({
-        id: d.id,
-        title: d.title,
-        description: d.description ?? "",
-        budget: typeof d.budget === "number" ? d.budget : (parseFloat(String(d.budget || 0)) || 0),
-        currency: d.currency || "RUB",
-        stageId: d.stage_id,
-        stageName: d.stage_name,
-        stageColor: d.stage_color || "#4a38f5",
-        pipelineId: d.pipeline_id,
-        pipelineName: d.pipeline_name,
-        createdAt: d.created_at instanceof Date ? d.created_at.toISOString() : String(d.created_at),
-        ownerName: d.owner_name ?? null,
-      }));
+        activeDeals = dealRows.map((d) => ({
+          id: d.id,
+          title: d.title,
+          description: d.description ?? "",
+          budget: typeof d.budget === "number" ? d.budget : (parseFloat(String(d.budget || 0)) || 0),
+          currency: d.currency || "RUB",
+          stageId: d.stage_id,
+          stageName: d.stage_name,
+          stageColor: d.stage_color || "#4a38f5",
+          pipelineId: d.pipeline_id,
+          pipelineName: d.pipeline_name,
+          createdAt: d.created_at instanceof Date ? d.created_at.toISOString() : String(d.created_at),
+          ownerName: d.owner_name ?? null,
+        }));
+      }
 
-      return {
-        found: true,
-        client: {
-          id: contact.id,
-          firstName: contact.first_name,
-          lastName: contact.last_name ?? "",
-          middleName: contact.middle_name ?? "",
-          phone: contact.phone ?? "",
-          email: contact.email ?? null,
-          companyId: contact.company_id ?? null,
-          companyName: contact.company_name ?? null,
-        },
-        company,
-        activeDeals,
-      };
+      // 6. Calculate total number of repairs for this client/phone
+      let repairsCount = 0;
+      const searchSuffix = phoneDigits.length >= 10 ? phoneDigits.slice(-10) : phoneDigits;
+      if (contact || phoneDigits.length >= 6) {
+        const countRow = await tx.queryOne<{ count: string | number }>(
+          `SELECT count(*)::int AS count
+           FROM repair_orders
+           WHERE tenant_id = $1
+             AND (
+               ($2::uuid IS NOT NULL AND customer_id = $2::uuid)
+               OR (
+                 $3::text <> '' AND (
+                   regexp_replace(customer_phone, '[^0-9]', '', 'g') LIKE '%' || $3
+                   OR regexp_replace(customer_phone, '[^0-9]', '', 'g') = $4
+                 )
+               )
+             )`,
+          [tenantId, (contact && contact.id) ? contact.id : null, searchSuffix, phoneDigits],
+        );
+        repairsCount = typeof countRow?.count === "number" ? countRow.count : (parseInt(String(countRow?.count || 0), 10) || 0);
+      }
+
+      if (!contact && repairsCount === 0) {
+        return { contact: null, company: null, activeDeals: [], repairsCount: 0, matchedBy: null };
+      }
+
+      return { contact, company, activeDeals, repairsCount, matchedBy };
     });
+
+    const messengerRes = await messengerPromise;
+
+    let contact = dbResult.contact;
+    const company = dbResult.company;
+    const activeDeals = dbResult.activeDeals;
+    const repairsCount = dbResult.repairsCount;
+    let matchedBy = dbResult.matchedBy;
+
+    // Если контакт не найден по прямому запросу, но найден через глубокий поиск мессенджеров
+    if (!contact && messengerRes?.existingClient) {
+      const ec = messengerRes.existingClient;
+      matchedBy = "phone";
+      contact = {
+        id: ec.id,
+        first_name: ec.firstName,
+        last_name: ec.lastName,
+        middle_name: ec.middleName,
+        phone: ec.phone,
+        email: ec.email,
+        company_id: ec.companyId,
+        company_name: ec.companyName,
+      };
+    }
+
+    const fullName = contact
+      ? [contact.last_name, contact.first_name, contact.middle_name].filter(Boolean).join(" ").trim() || contact.first_name
+      : "";
+
+    const existingContact: ExistingContactDTO | null = (contact || repairsCount > 0)
+      ? {
+          contactId: (contact && contact.id) ? contact.id : null,
+          fullName: fullName || "Клиент",
+          phone: contact?.phone ?? (rawPhone || null),
+          email: contact?.email ?? null,
+          companyId: contact?.company_id ?? null,
+          companyName: contact?.company_name ?? (company?.name ?? null),
+          repairsCount,
+          activeDealsCount: activeDeals.length,
+          matchedBy,
+        }
+      : null;
+
+    const sources: ClientMessengerSourceDTO[] = messengerRes?.sources ?? [];
+    const suggestedName: string | null = messengerRes?.suggestedName ?? null;
+    const suggestedSource = messengerRes?.suggestedSource ?? (contact ? "crm" : null);
+    const channelsChecked: string[] = messengerRes?.channelsChecked ?? (contact ? ["crm"] : []);
+    const messengerLookupStatus = shouldResearchMessengers
+      ? (sources.length > 0 ? "found" : "not_found")
+      : "idle";
+
+    return {
+      found: Boolean(contact || (messengerRes && messengerRes.found) || repairsCount > 0),
+      client: contact
+        ? {
+            id: contact.id,
+            firstName: contact.first_name,
+            lastName: contact.last_name ?? "",
+            middleName: contact.middle_name ?? "",
+            phone: contact.phone ?? "",
+            email: contact.email ?? null,
+            companyId: contact.company_id ?? null,
+            companyName: contact.company_name ?? null,
+          }
+        : null,
+      company,
+      activeDeals,
+      suggestedName,
+      suggestedSource,
+      sources,
+      channelsChecked,
+      messengerLookupStatus,
+      repairsCount,
+      existsInCrm: Boolean((contact && contact.id) || repairsCount > 0),
+      existingContact,
+    };
   }
 
   /**
@@ -1708,6 +3130,9 @@ export class RepairsService {
       case "malfunction":
       case "malfunctions":
         return "equipment_malfunctions";
+      case "category":
+      case "categories":
+        return "warehouse_categories";
       default:
         throw new ValidationError(`Unknown dictionary category: ${category}`, {});
     }
@@ -1743,12 +3168,44 @@ export class RepairsService {
         [tenantId],
       );
 
+      // Загружаем категории из warehouse_categories
+      let categoryRows = await tx.query<{ id: string; name: string }>(
+        `SELECT id, name FROM warehouse_categories WHERE tenant_id = $1 ORDER BY name ASC`,
+        [tenantId],
+      );
+
+      if (categoryRows.length === 0) {
+        const defaultCategoryNames = [
+          "Запчасти",
+          "Расходники",
+          "Дисплеи",
+          "Аккумуляторы",
+          "Корпуса",
+          "Шлейфы",
+          "Инструменты",
+          "Оборудование",
+          "Аксессуары",
+          "Химия и пайка",
+        ];
+        for (const defName of defaultCategoryNames) {
+          await tx.query(
+            `INSERT INTO warehouse_categories (tenant_id, name) VALUES ($1, $2) ON CONFLICT (tenant_id, name) DO NOTHING`,
+            [tenantId, defName],
+          );
+        }
+        categoryRows = await tx.query<{ id: string; name: string }>(
+          `SELECT id, name FROM warehouse_categories WHERE tenant_id = $1 ORDER BY name ASC`,
+          [tenantId],
+        );
+      }
+
       return {
         types: types.map((r) => ({ id: r.id, name: r.name })),
         brands: brands.map((r) => ({ id: r.id, name: r.name })),
         models: models.map((r) => ({ id: r.id, name: r.name, brandId: r.brand_id, brandName: r.brand_name })),
         accessories: accessories.map((r) => ({ id: r.id, name: r.name })),
         malfunctions: malfunctions.map((r) => ({ id: r.id, name: r.name })),
+        categories: categoryRows.map((r) => ({ id: r.id, name: r.name })),
       };
     });
   }
@@ -1929,7 +3386,9 @@ export class RepairsService {
   }
 
   /**
-   * Renames an existing dictionary item.
+   * Renames an existing dictionary item and cascades the update to linked records
+   * (warehouse_items, equipment_models, repair_orders, device_models) so stale
+   * values never reappear alongside the renamed entry.
    */
   async renameDictionaryItem(
     tenantId: string,
@@ -1940,20 +3399,226 @@ export class RepairsService {
     const trimmed = newName.trim();
     if (!trimmed) throw new ValidationError("Name cannot be empty", {});
 
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
+
     return withTenant(tenantId, async (tx) => {
       const table = this.getDictionaryTable(category);
 
+      if (table === "warehouse_categories") {
+        const existingCat = await tx.queryOne<{ id: string; name: string }>(
+          isUuid
+            ? `SELECT id, name FROM warehouse_categories WHERE tenant_id = $1 AND id = $2`
+            : `SELECT id, name FROM warehouse_categories WHERE tenant_id = $1 AND lower(name) = lower($2)`,
+          [tenantId, id],
+        );
+
+        const existingEqType = !existingCat
+          ? await tx.queryOne<{ id: string; name: string }>(
+              isUuid
+                ? `SELECT id, name FROM equipment_types WHERE tenant_id = $1 AND id = $2`
+                : `SELECT id, name FROM equipment_types WHERE tenant_id = $1 AND lower(name) = lower($2)`,
+              [tenantId, id],
+            )
+          : await tx.queryOne<{ id: string; name: string }>(
+              `SELECT id, name FROM equipment_types WHERE tenant_id = $1 AND lower(name) = lower($2)`,
+              [tenantId, existingCat.name],
+            );
+
+        if (isUuid && !existingCat && !existingEqType) {
+          throw new NotFoundError("Категория не найдена");
+        }
+
+        const oldName = existingCat?.name ?? existingEqType?.name ?? id;
+        let resultRow: { id: string; name: string } | null = null;
+
+        // Обновляем или сливаем запись в warehouse_categories
+        if (existingCat) {
+          const conflictCat = await tx.queryOne<{ id: string; name: string }>(
+            `SELECT id, name FROM warehouse_categories WHERE tenant_id = $1 AND lower(name) = lower($2) AND id <> $3`,
+            [tenantId, trimmed, existingCat.id],
+          );
+          if (conflictCat) {
+            await tx.query(
+              `DELETE FROM warehouse_categories WHERE tenant_id = $1 AND id = $2`,
+              [tenantId, existingCat.id],
+            );
+            resultRow = conflictCat;
+          } else {
+            resultRow = await tx.queryOne<{ id: string; name: string }>(
+              `UPDATE warehouse_categories SET name = $1, updated_at = now() WHERE tenant_id = $2 AND id = $3 RETURNING id, name`,
+              [trimmed, tenantId, existingCat.id],
+            );
+          }
+        } else if (!existingEqType) {
+          // Строковая категория из warehouse_items без записи в справочнике
+          resultRow = await tx.queryOne<{ id: string; name: string }>(
+            `INSERT INTO warehouse_categories (tenant_id, name) VALUES ($1, $2)
+             ON CONFLICT (tenant_id, name) DO UPDATE SET updated_at = now()
+             RETURNING id, name`,
+            [tenantId, trimmed],
+          );
+        }
+
+        // Если категория также/только существует в equipment_types — синхронно переименовываем её
+        if (existingEqType) {
+          const conflictType = await tx.queryOne<{ id: string; name: string }>(
+            `SELECT id, name FROM equipment_types WHERE tenant_id = $1 AND lower(name) = lower($2) AND id <> $3`,
+            [tenantId, trimmed, existingEqType.id],
+          );
+          if (conflictType) {
+            await tx.query(
+              `DELETE FROM equipment_types WHERE tenant_id = $1 AND id = $2`,
+              [tenantId, existingEqType.id],
+            );
+            if (!resultRow) resultRow = conflictType;
+          } else {
+            const updatedType = await tx.queryOne<{ id: string; name: string }>(
+              `UPDATE equipment_types SET name = $1 WHERE tenant_id = $2 AND id = $3 RETURNING id, name`,
+              [trimmed, tenantId, existingEqType.id],
+            );
+            if (!resultRow && updatedType) resultRow = updatedType;
+          }
+
+          await tx.query(
+            `UPDATE repair_orders SET equipment_type = $1, updated_at = now()
+             WHERE tenant_id = $2 AND equipment_type = $3 AND deleted_at IS NULL`,
+            [trimmed, tenantId, oldName],
+          );
+          await tx.query(
+            `UPDATE device_models SET equipment_type = $1
+             WHERE tenant_id = $2 AND equipment_type = $3`,
+            [trimmed, tenantId, oldName],
+          );
+        }
+
+        // Синхронизируем переименование категории в товарах на складе
+        await tx.query(
+          `UPDATE warehouse_items SET category = $1, updated_at = now()
+           WHERE tenant_id = $2 AND category = $3 AND deleted_at IS NULL`,
+          [trimmed, tenantId, oldName],
+        );
+
+        return resultRow ?? { id, name: trimmed };
+      }
+
       if (table === "equipment_brands") {
+        const existingBrand = await tx.queryOne<{ id: string; name: string }>(
+          isUuid
+            ? `SELECT id, name FROM equipment_brands WHERE tenant_id = $1 AND id = $2`
+            : `SELECT id, name FROM equipment_brands WHERE tenant_id = $1 AND lower(name) = lower($2)`,
+          [tenantId, id],
+        );
+
+        if (isUuid && !existingBrand) {
+          throw new NotFoundError("Элемент справочника не найден");
+        }
+
+        const oldName = existingBrand?.name ?? id;
+        let resultRow: { id: string; name: string } | null = null;
+
+        if (existingBrand) {
+          const conflictBrand = await tx.queryOne<{ id: string; name: string }>(
+            `SELECT id, name FROM equipment_brands WHERE tenant_id = $1 AND lower(name) = lower($2) AND id <> $3`,
+            [tenantId, trimmed, existingBrand.id],
+          );
+          if (conflictBrand) {
+            // Переносим модели без дублей на целевой бренд и удаляем старый
+            await tx.query(
+              `DELETE FROM equipment_models em
+               WHERE em.tenant_id = $1 AND em.brand_id = $2
+                 AND EXISTS (
+                   SELECT 1 FROM equipment_models em2
+                   WHERE em2.tenant_id = $1 AND em2.brand_id = $3 AND lower(em2.name) = lower(em.name)
+                 )`,
+              [tenantId, existingBrand.id, conflictBrand.id],
+            );
+            await tx.query(
+              `UPDATE equipment_models SET brand_id = $1, brand_name = $2
+               WHERE tenant_id = $3 AND brand_id = $4`,
+              [conflictBrand.id, conflictBrand.name, tenantId, existingBrand.id],
+            );
+            await tx.query(
+              `DELETE FROM equipment_brands WHERE tenant_id = $1 AND id = $2`,
+              [tenantId, existingBrand.id],
+            );
+            resultRow = conflictBrand;
+          } else {
+            resultRow = await tx.queryOne<{ id: string; name: string }>(
+              `UPDATE equipment_brands SET name = $1 WHERE tenant_id = $2 AND id = $3 RETURNING id, name`,
+              [trimmed, tenantId, existingBrand.id],
+            );
+            await tx.query(
+              `UPDATE equipment_models SET brand_name = $1 WHERE tenant_id = $2 AND brand_id = $3`,
+              [trimmed, tenantId, existingBrand.id],
+            );
+          }
+        } else {
+          // Строковый бренд из warehouse_items без записи в equipment_brands
+          resultRow = await tx.queryOne<{ id: string; name: string }>(
+            `INSERT INTO equipment_brands (tenant_id, name) VALUES ($1, $2)
+             ON CONFLICT (tenant_id, name) DO UPDATE SET name = EXCLUDED.name
+             RETURNING id, name`,
+            [tenantId, trimmed],
+          );
+        }
+
+        // Каскадно обновляем бренд на складе, в нарядах и device_models
+        await tx.query(
+          `UPDATE warehouse_items SET brand = $1, updated_at = now()
+           WHERE tenant_id = $2 AND brand = $3 AND deleted_at IS NULL`,
+          [trimmed, tenantId, oldName],
+        );
+        await tx.query(
+          `UPDATE repair_orders SET equipment_brand = $1, updated_at = now()
+           WHERE tenant_id = $2 AND equipment_brand = $3 AND deleted_at IS NULL`,
+          [trimmed, tenantId, oldName],
+        );
+        await tx.query(
+          `DELETE FROM device_models dm
+           WHERE dm.tenant_id = $1 AND dm.brand = $2
+             AND EXISTS (
+               SELECT 1 FROM device_models dm2
+               WHERE dm2.tenant_id = $1 AND dm2.brand = $3 AND dm2.model = dm.model
+             )`,
+          [tenantId, oldName, trimmed],
+        );
+        await tx.query(
+          `UPDATE device_models SET brand = $1 WHERE tenant_id = $2 AND brand = $3`,
+          [trimmed, tenantId, oldName],
+        );
+
+        return resultRow ?? { id, name: trimmed };
+      }
+
+      if (table === "equipment_types") {
+        const existingType = await tx.queryOne<{ id: string; name: string }>(
+          `SELECT id, name FROM equipment_types WHERE tenant_id = $1 AND id = $2`,
+          [tenantId, id],
+        );
+        if (!existingType) {
+          throw new NotFoundError("Элемент справочника не найден");
+        }
         const row = await tx.queryOne<{ id: string; name: string }>(
-          `UPDATE equipment_brands SET name = $1 WHERE tenant_id = $2 AND id = $3 RETURNING id, name`,
+          `UPDATE equipment_types SET name = $1 WHERE tenant_id = $2 AND id = $3 RETURNING id, name`,
           [trimmed, tenantId, id],
         );
         if (!row) {
           throw new NotFoundError("Элемент справочника не найден");
         }
         await tx.query(
-          `UPDATE equipment_models SET brand_name = $1 WHERE tenant_id = $2 AND brand_id = $3`,
-          [trimmed, tenantId, id],
+          `UPDATE repair_orders SET equipment_type = $1, updated_at = now()
+           WHERE tenant_id = $2 AND equipment_type = $3 AND deleted_at IS NULL`,
+          [trimmed, tenantId, existingType.name],
+        );
+        await tx.query(
+          `UPDATE device_models SET equipment_type = $1
+           WHERE tenant_id = $2 AND equipment_type = $3`,
+          [trimmed, tenantId, existingType.name],
+        );
+        await tx.query(
+          `UPDATE warehouse_items SET category = $1, updated_at = now()
+           WHERE tenant_id = $2 AND category = $3 AND deleted_at IS NULL`,
+          [trimmed, tenantId, existingType.name],
         );
         return row;
       }
@@ -1978,8 +3643,105 @@ export class RepairsService {
     category: string,
     id: string,
   ): Promise<{ success: boolean; id: string }> {
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
+
     return withTenant(tenantId, async (tx) => {
       const table = this.getDictionaryTable(category);
+
+      if (table === "warehouse_categories") {
+        const existing = await tx.queryOne<{ id: string; name: string }>(
+          isUuid
+            ? `SELECT id, name FROM warehouse_categories WHERE tenant_id = $1 AND id = $2`
+            : `SELECT id, name FROM warehouse_categories WHERE tenant_id = $1 AND lower(name) = lower($2)`,
+          [tenantId, id],
+        );
+
+        const existingEqType = !existing
+          ? await tx.queryOne<{ id: string; name: string }>(
+              isUuid
+                ? `SELECT id, name FROM equipment_types WHERE tenant_id = $1 AND id = $2`
+                : `SELECT id, name FROM equipment_types WHERE tenant_id = $1 AND lower(name) = lower($2)`,
+              [tenantId, id],
+            )
+          : null;
+
+        if (existingEqType) {
+          const usedRes = await tx.queryOne<{ count: string }>(
+            `SELECT count(*)::text AS count FROM repair_orders WHERE tenant_id = $1 AND equipment_type = $2 AND deleted_at IS NULL`,
+            [tenantId, existingEqType.name],
+          );
+          const usedCount = Number(usedRes?.count ?? 0);
+          if (usedCount > 0) {
+            throw new AppError(
+              409,
+              "DICTIONARY_ITEM_IN_USE",
+              `Нельзя удалить «${existingEqType.name}»: используется в ${usedCount} нарядах на ремонт`,
+            );
+          }
+          await tx.query(
+            `DELETE FROM equipment_types WHERE tenant_id = $1 AND id = $2`,
+            [tenantId, existingEqType.id],
+          );
+          await tx.query(
+            `UPDATE warehouse_items SET category = '', updated_at = now()
+             WHERE tenant_id = $1 AND category = $2 AND deleted_at IS NULL`,
+            [tenantId, existingEqType.name],
+          );
+          return { success: true, id: existingEqType.id };
+        }
+
+        const targetId = existing ? existing.id : id;
+        const categoryName = existing ? existing.name : id;
+
+        await tx.query(
+          isUuid
+            ? `DELETE FROM warehouse_categories WHERE tenant_id = $1 AND (id = $2 OR lower(name) = lower($3))`
+            : `DELETE FROM warehouse_categories WHERE tenant_id = $1 AND lower(name) = lower($2)`,
+          isUuid ? [tenantId, targetId, categoryName] : [tenantId, categoryName],
+        );
+
+        // Безопасное отвязывание: у связанных товаров категория сбрасывается в пустую
+        await tx.query(
+          `UPDATE warehouse_items SET category = '', updated_at = now()
+           WHERE tenant_id = $1 AND category = $2 AND deleted_at IS NULL`,
+          [tenantId, categoryName],
+        );
+
+        return { success: true, id: targetId };
+      }
+
+      if (table === "equipment_brands" && !isUuid) {
+        const existingByName = await tx.queryOne<{ id: string; name: string }>(
+          `SELECT id, name FROM equipment_brands WHERE tenant_id = $1 AND lower(name) = lower($2)`,
+          [tenantId, id],
+        );
+        const brandName = existingByName?.name ?? id;
+        const usedRes = await tx.queryOne<{ count: string }>(
+          `SELECT count(*)::text AS count FROM repair_orders WHERE tenant_id = $1 AND equipment_brand = $2 AND deleted_at IS NULL`,
+          [tenantId, brandName],
+        );
+        const usedCount = Number(usedRes?.count ?? 0);
+        if (usedCount > 0) {
+          throw new AppError(
+            409,
+            "DICTIONARY_ITEM_IN_USE",
+            `Нельзя удалить «${brandName}»: используется в ${usedCount} нарядах на ремонт`,
+          );
+        }
+        if (existingByName) {
+          await tx.query(
+            `DELETE FROM equipment_brands WHERE tenant_id = $1 AND id = $2`,
+            [tenantId, existingByName.id],
+          );
+        }
+        await tx.query(
+          `UPDATE warehouse_items SET brand = '', updated_at = now()
+           WHERE tenant_id = $1 AND brand = $2 AND deleted_at IS NULL`,
+          [tenantId, brandName],
+        );
+        return { success: true, id: existingByName?.id ?? id };
+      }
+
       const existing = await tx.queryOne<{ id: string; name: string }>(
         `SELECT id, name FROM ${table} WHERE tenant_id = $1 AND id = $2`,
         [tenantId, id],
@@ -2021,6 +3783,13 @@ export class RepairsService {
         const res = await tx.queryOne<{ count: string }>(
           `SELECT count(*)::text AS count FROM repair_orders
            WHERE tenant_id = $1 AND ($2 = ANY(malfunctions) OR defect_description ILIKE '%' || $2 || '%') AND deleted_at IS NULL`,
+          [tenantId, itemName],
+        );
+        count = Number(res?.count ?? 0);
+      } else if (normCategory === "category" || normCategory === "categories") {
+        const res = await tx.queryOne<{ count: string }>(
+          `SELECT count(*)::text AS count FROM warehouse_items
+           WHERE tenant_id = $1 AND category = $2 AND deleted_at IS NULL`,
           [tenantId, itemName],
         );
         count = Number(res?.count ?? 0);
@@ -2154,7 +3923,7 @@ export class RepairsService {
   async listServicesCatalog(tenantId: string): Promise<RepairServiceCatalogItemDTO[]> {
     return withTenant(tenantId, async (tx) => {
       const rows = await tx.query<RepairServiceCatalogRow>(
-        `SELECT id, tenant_id, name, default_price, created_at
+        `SELECT id, tenant_id, name, description, default_price, unit, duration_minutes, created_at
          FROM repair_services_catalog
          WHERE tenant_id = $1
          ORDER BY name ASC`,
@@ -2164,7 +3933,10 @@ export class RepairsService {
       return rows.map((r) => ({
         id: r.id,
         name: r.name,
+        description: r.description ?? "",
         defaultPrice: Number(r.default_price),
+        unit: r.unit ?? "усл",
+        durationMinutes: r.duration_minutes !== null && r.duration_minutes !== undefined ? Number(r.duration_minutes) : null,
         createdAt: toIso(r.created_at),
       }));
     });
@@ -2179,18 +3951,32 @@ export class RepairsService {
 
     return withTenant(tenantId, async (tx) => {
       const row = await tx.queryOneOrThrow<RepairServiceCatalogRow>(
-        `INSERT INTO repair_services_catalog (tenant_id, name, default_price)
-         VALUES ($1, $2, $3)
+        `INSERT INTO repair_services_catalog (tenant_id, name, description, default_price, unit, duration_minutes)
+         VALUES ($1, $2, $3, $4, $5, $6)
          ON CONFLICT (tenant_id, name)
-         DO UPDATE SET default_price = EXCLUDED.default_price
-         RETURNING id, tenant_id, name, default_price, created_at`,
-        [tenantId, trimmed, payload.default_price ?? 0],
+         DO UPDATE SET default_price = EXCLUDED.default_price,
+                       description = COALESCE(EXCLUDED.description, repair_services_catalog.description),
+                       unit = COALESCE(EXCLUDED.unit, repair_services_catalog.unit),
+                       duration_minutes = COALESCE(EXCLUDED.duration_minutes, repair_services_catalog.duration_minutes),
+                       updated_at = now()
+         RETURNING id, tenant_id, name, description, default_price, unit, duration_minutes, created_at`,
+        [
+          tenantId,
+          trimmed,
+          payload.description?.trim() ?? "",
+          payload.default_price ?? 0,
+          payload.unit?.trim() ?? "усл",
+          payload.duration_minutes ?? null,
+        ],
       );
 
       return {
         id: row.id,
         name: row.name,
+        description: row.description ?? "",
         defaultPrice: Number(row.default_price),
+        unit: row.unit ?? "усл",
+        durationMinutes: row.duration_minutes !== null && row.duration_minutes !== undefined ? Number(row.duration_minutes) : null,
         createdAt: toIso(row.created_at),
       };
     });
@@ -2206,6 +3992,152 @@ export class RepairsService {
         [tenantId, id],
       );
       return { success: true, id };
+    });
+  }
+
+  async getDealActs(tenantId: string, repairOrderId: string): Promise<DealActDTO[]> {
+    const currentOrder = await queryOne<{
+      id: string;
+      deal_id: string | null;
+    }>(
+      `SELECT id, deal_id FROM repair_orders WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL`,
+      [tenantId, repairOrderId],
+    );
+
+    if (!currentOrder) {
+      throw new NotFoundError("Repair order not found");
+    }
+
+    let rows: {
+      id: string;
+      ticket_number: string;
+      deal_id: string | null;
+      customer_id: string;
+      customer_name: string;
+      customer_phone: string;
+      equipment_type: string;
+      equipment_brand: string;
+      equipment_model: string;
+      equipment_serial: string;
+      status: string;
+      payment_status: string;
+      estimated_cost: number | string;
+      final_cost: number | string | null;
+      created_at: Date | string;
+    }[];
+
+    if (currentOrder.deal_id) {
+      rows = await query(
+        `SELECT id, ticket_number, deal_id, customer_id, customer_name, customer_phone,
+                equipment_type, equipment_brand, equipment_model, equipment_serial,
+                status, payment_status, estimated_cost, final_cost, created_at
+         FROM repair_orders
+         WHERE tenant_id = $1 AND deal_id = $2 AND deleted_at IS NULL
+         ORDER BY created_at ASC`,
+        [tenantId, currentOrder.deal_id],
+      );
+    } else {
+      rows = await query(
+        `SELECT id, ticket_number, deal_id, customer_id, customer_name, customer_phone,
+                equipment_type, equipment_brand, equipment_model, equipment_serial,
+                status, payment_status, estimated_cost, final_cost, created_at
+         FROM repair_orders
+         WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL`,
+        [tenantId, repairOrderId],
+      );
+    }
+
+    const orderIds = rows.map((r) => r.id);
+    const worksTotals = await query<{ repair_order_id: string; total: string }>(
+      `SELECT repair_order_id, COALESCE(SUM(cost), 0)::text AS total
+       FROM repair_works
+       WHERE tenant_id = $1 AND repair_order_id = ANY($2)
+       GROUP BY repair_order_id`,
+      [tenantId, orderIds],
+    );
+    const partsTotals = await query<{ repair_order_id: string; total: string }>(
+      `SELECT repair_order_id, COALESCE(SUM(retail_price * quantity), 0)::text AS total
+       FROM repair_parts
+       WHERE tenant_id = $1 AND repair_order_id = ANY($2)
+       GROUP BY repair_order_id`,
+      [tenantId, orderIds],
+    );
+
+    const worksMap = new Map<string, number>();
+    for (const w of worksTotals) {
+      worksMap.set(w.repair_order_id, Number(w.total));
+    }
+    const partsMap = new Map<string, number>();
+    for (const p of partsTotals) {
+      partsMap.set(p.repair_order_id, Number(p.total));
+    }
+
+    return rows.map((r) => {
+      const worksTotal = worksMap.get(r.id) ?? 0;
+      const partsTotal = partsMap.get(r.id) ?? 0;
+      let totalAmount = worksTotal + partsTotal;
+      if (totalAmount === 0) {
+        totalAmount = Number(r.final_cost ?? r.estimated_cost ?? 0);
+      }
+      return {
+        id: r.id,
+        ticketNumber: r.ticket_number,
+        dealId: r.deal_id,
+        equipmentType: r.equipment_type,
+        equipmentBrand: r.equipment_brand,
+        equipmentModel: r.equipment_model,
+        equipmentSerial: r.equipment_serial,
+        customerName: r.customer_name,
+        customerPhone: r.customer_phone,
+        status: r.status,
+        paymentStatus: r.payment_status || "unpaid",
+        worksTotal,
+        partsTotal,
+        totalAmount,
+        isCurrent: r.id === repairOrderId,
+        createdAt: toIso(r.created_at),
+      };
+    });
+  }
+
+  /**
+   * Retrieves active masters (employees) of the tenant for assignment in repair orders.
+   * Only includes active users (activated_at IS NOT NULL, deleted_at IS NULL)
+   * with eligible roles ('owner', 'admin', 'technician', 'manager').
+   */
+  async listMasters(tenantId: string): Promise<RepairMasterDTO[]> {
+    return withTenant(tenantId, async (tx) => {
+      const rows = await tx.query<{
+        id: string;
+        name: string;
+        email: string | null;
+        phone: string | null;
+        role: string;
+      }>(
+        `SELECT id, name, email, phone, role
+         FROM users
+         WHERE tenant_id = $1
+           AND deleted_at IS NULL
+           AND activated_at IS NOT NULL
+           AND role IN ('owner', 'admin', 'technician', 'manager')
+         ORDER BY
+           CASE role
+             WHEN 'technician' THEN 0
+             WHEN 'admin' THEN 1
+             WHEN 'owner' THEN 2
+             ELSE 3
+           END,
+           name ASC`,
+        [tenantId],
+      );
+
+      return rows.map((r) => ({
+        id: r.id,
+        fullName: r.name,
+        email: r.email,
+        phone: r.phone,
+        role: r.role,
+      }));
     });
   }
 }

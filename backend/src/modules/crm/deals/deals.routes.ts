@@ -2,12 +2,17 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { DealsService } from "./deals.service.js";
 import { DealMessagingService } from "./deal-messaging.service.js";
+import { pushNotificationService } from "../../notifications/push-notification.service.js";
 import { mediaEnrichmentService } from "../media/media-enrichment.service.js";
+import { messageTranslationService } from "../translation/message-translation.service.js";
+import { ContactsIOService } from "../contacts/contacts-io.service.js";
 import {
+  createDealItemSchema,
   createDealMessageSchema,
   createDealSchema,
   createStageSchema,
   moveDealStageSchema,
+  updateDealItemSchema,
   updateDealSchema,
   updateStageSchema,
 } from "./deals.types.js";
@@ -16,17 +21,24 @@ import { ensureTenantDefaults } from "../../tenant/tenant-defaults.js";
 import { queryOne } from "../../../db/client.js";
 import { AiService } from "../../ai/ai.service.js";
 import { createDialogueFeedbackSchema } from "../../ai/ai.types.js";
+import { bulkActionSchema } from "../shared/bulk-action.types.js";
+import { sortDirSchema } from "../../../lib/table-query.js";
 
 const listQuerySchema = z.object({
   pipeline_id: z.string().uuid().optional(),
   stage_id: z.string().uuid().optional(),
   status: z.enum(["active", "won", "lost", "all"]).optional(),
+  preset: z.enum(["all", "active", "high_value", "won"]).optional(),
   search: z.string().max(200).optional(),
   /** Фильтры для секций «Сделки» на карточках контакта и компании. */
   contact_id: z.string().uuid().optional(),
   company_id: z.string().uuid().optional(),
   limit: z.coerce.number().int().positive().max(100).default(25),
   offset: z.coerce.number().int().nonnegative().default(0),
+  sort: z.string().max(64).optional(),
+  order: sortDirSchema.optional(),
+  sort_by: z.string().max(64).optional(),
+  sort_dir: sortDirSchema.optional(),
 });
 
 const kanbanQuerySchema = z.object({
@@ -54,18 +66,34 @@ export async function dealsRoutes(app: FastifyInstance): Promise<void> {
 
   // GET /deals — paginated list
   app.get("", { onRequest: canRead }, async (request, reply) => {
-    const { pipeline_id, stage_id, status, search, contact_id, company_id, limit, offset } =
-      listQuerySchema.parse(request.query);
+    const {
+      pipeline_id,
+      stage_id,
+      status,
+      preset,
+      search,
+      contact_id,
+      company_id,
+      limit,
+      offset,
+      sort,
+      order,
+      sort_by,
+      sort_dir,
+    } = listQuerySchema.parse(request.query);
 
     const { items, total } = await service.list(request.tenant_id, {
       pipelineId: pipeline_id,
       stageId: stage_id,
       status,
+      preset,
       search,
       contactId: contact_id,
       companyId: company_id,
       limit,
       offset,
+      sortBy: sort_by ?? sort,
+      sortDir: sort_dir ?? order,
     });
 
     return reply.send({ data: items, meta: { limit, offset, total } });
@@ -99,6 +127,41 @@ export async function dealsRoutes(app: FastifyInstance): Promise<void> {
         dealCount: columns.reduce((sum, column) => sum + column.dealCount, 0),
       },
     });
+  });
+
+  // Экспорт сделок в CSV / XLSX
+  const exportDealsQuerySchema = z.object({
+    format: z.enum(["csv", "xlsx"]).default("csv"),
+    pipeline_id: z.string().uuid().optional(),
+    search: z.string().max(200).optional(),
+  });
+
+  app.get("/export", { onRequest: canRead }, async (request, reply) => {
+    const { format, pipeline_id, search } = exportDealsQuerySchema.parse(request.query);
+    const contactsIo = new ContactsIOService();
+    const { buffer, filename, contentType } = await contactsIo.exportDeals(request.tenant_id, {
+      format,
+      pipelineId: pipeline_id,
+      search,
+    });
+    return reply
+      .header("Content-Type", contentType)
+      .header("Content-Disposition", `attachment; filename="${encodeURIComponent(filename)}"`)
+      .send(buffer);
+  });
+
+  app.post("/export", { onRequest: canRead }, async (request, reply) => {
+    const { format, pipeline_id, search } = exportDealsQuerySchema.parse(request.body ?? {});
+    const contactsIo = new ContactsIOService();
+    const { buffer, filename, contentType } = await contactsIo.exportDeals(request.tenant_id, {
+      format,
+      pipelineId: pipeline_id,
+      search,
+    });
+    return reply
+      .header("Content-Type", contentType)
+      .header("Content-Disposition", `attachment; filename="${encodeURIComponent(filename)}"`)
+      .send(buffer);
   });
 
   // ---------------------------------------------------------------------------
@@ -155,7 +218,7 @@ export async function dealsRoutes(app: FastifyInstance): Promise<void> {
   app.patch("/:id", { onRequest: canWrite }, async (request, reply) => {
     const { id } = idParamsSchema.parse(request.params);
     const body = updateDealSchema.parse(request.body);
-    const deal = await service.update(request.tenant_id, id, body);
+    const deal = await service.update(request.tenant_id, id, body, request.authUser.id);
 
     if (deal === null) throw new NotFoundError("Deal not found");
 
@@ -178,6 +241,18 @@ export async function dealsRoutes(app: FastifyInstance): Promise<void> {
     if (deal === null) throw new NotFoundError("Deal not found");
 
     return reply.send({ data: deal });
+  });
+
+  app.post("/bulk-delete", { onRequest: canWrite }, async (request, reply) => {
+    const payload = bulkActionSchema.parse(request.body);
+    const result = await service.bulkDelete(request.tenant_id, payload);
+    return reply.send({ data: result });
+  });
+
+  app.post("/bulk-move", { onRequest: canWrite }, async (request, reply) => {
+    const payload = bulkActionSchema.extend({ stage_id: z.string().uuid() }).parse(request.body);
+    const result = await service.bulkMove(request.tenant_id, payload);
+    return reply.send({ data: result });
   });
 
   app.delete("/:id", { onRequest: canWrite }, async (request, reply) => {
@@ -242,6 +317,27 @@ export async function dealsRoutes(app: FastifyInstance): Promise<void> {
     return reply.send({ data: transcript });
   });
 
+  // Перевод конкретного сообщения в сделке
+  app.post("/:id/messages/:messageId/translate", { onRequest: canWrite }, async (request, reply) => {
+    const { messageId } = request.params as { messageId: string };
+    const body = (request.body as { targetLang?: string; force?: boolean }) || {};
+    const result = await messageTranslationService.translateMessage(
+      request.tenant_id,
+      messageId,
+      body.targetLang || "ru",
+      Boolean(body.force),
+    );
+    return reply.send({ data: result });
+  });
+
+  // Пакетный перевод всех непереведенных сообщений в сделке
+  app.post("/:id/translate-messages", { onRequest: canWrite }, async (request, reply) => {
+    const { id } = idParamsSchema.parse(request.params);
+    const count = await messageTranslationService.batchTranslateDealMessages(request.tenant_id, id);
+    const messages = await service.listMessages(request.tenant_id, id);
+    return reply.send({ data: { translatedCount: count, messages } });
+  });
+
   // GET /deals/:id/contact-history — сквозная история контакта и LTV для карточки сделки
   app.get("/:id/contact-history", { onRequest: canRead }, async (request, reply) => {
     const { id } = idParamsSchema.parse(request.params);
@@ -267,6 +363,16 @@ export async function dealsRoutes(app: FastifyInstance): Promise<void> {
       senderName: request.authUser.name,
       payload: body,
     });
+
+    // Ответ менеджера означает прочтение входящих сообщений и уведомлений по сделке
+    void service.markMessagesRead(request.tenant_id, { dealId: id }).catch(() => {});
+    void pushNotificationService
+      .markEntityNotificationsRead(request.tenant_id, request.authUser.id, {
+        entityTypes: ["deal", "chat", "lead"],
+        entityIds: [id],
+        categories: ["message", "lead"],
+      })
+      .catch(() => {});
 
     return reply.status(201).send({ data: message });
   });
@@ -353,5 +459,53 @@ export async function dealsRoutes(app: FastifyInstance): Promise<void> {
     });
 
     return reply.status(201).send({ data: feedback });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Deal Items (Услуги/Товары в сделке)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Список прикрепленных товаров и услуг к сделке + расчет итоговой суммы.
+   */
+  app.get("/:id/items", { onRequest: canRead }, async (request, reply) => {
+    const { id } = idParamsSchema.parse(request.params);
+    const result = await service.listDealItems(request.tenant_id, id);
+    return reply.send({ data: result.items, totalBudget: result.totalBudget });
+  });
+
+  /**
+   * Добавление позиции (товара или услуги) в сделку с автопересчетом бюджета сделки.
+   */
+  app.post("/:id/items", { onRequest: canWrite }, async (request, reply) => {
+    const { id } = idParamsSchema.parse(request.params);
+    const body = createDealItemSchema.parse(request.body);
+    const result = await service.addDealItem(request.tenant_id, id, body, request.authUser.id);
+    return reply.status(201).send({ data: result.item, totalBudget: result.totalBudget });
+  });
+
+  /**
+   * Обновление количества, цены или скидки позиции в сделке.
+   */
+  app.patch("/:id/items/:itemId", { onRequest: canWrite }, async (request, reply) => {
+    const { id } = idParamsSchema.parse(request.params);
+    const { itemId } = z.object({ itemId: z.string().min(1) }).parse(request.params);
+    const body = updateDealItemSchema.parse(request.body);
+    const result = await service.updateDealItem(request.tenant_id, id, itemId, body);
+    return reply.send({ data: result.item, totalBudget: result.totalBudget });
+  });
+
+  /**
+   * Удаление позиции из сделки с автопересчетом бюджета сделки.
+   */
+  app.delete("/:id/items/:itemId", { onRequest: canWrite }, async (request, reply) => {
+    const { id } = idParamsSchema.parse(request.params);
+    const { itemId } = z.object({ itemId: z.string().min(1) }).parse(request.params);
+    const result = await service.deleteDealItem(request.tenant_id, id, itemId);
+    return reply.send({
+      data: { success: true, totalBudget: result.totalBudget },
+      success: true,
+      totalBudget: result.totalBudget,
+    });
   });
 }

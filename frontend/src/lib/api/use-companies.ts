@@ -13,7 +13,7 @@ export interface CompanyDTO {
   domainName: string;
   phone: string;
   email: string;
-  requisites: { inn: string; ogrn: string; bik: string; accountNumber: string; legalAddress: string };
+  requisites: { inn: string; kpp?: string; ogrn: string; bik: string; accountNumber: string; legalAddress: string };
   managerName: string;
   managerId: string | null;
   /** Twenty: company.annualRevenue. null — доход неизвестен, это не 0. */
@@ -31,11 +31,48 @@ export interface CompanyDTO {
   dealsBudgetTotal: number;
 }
 export interface CompanyStatsDTO { contactsCount:number; dealsCount:number; dealsBudgetTotal:number; }
-export interface CompaniesQueryParams { search?:string; managerId?:string; limit?:number; offset?:number; }
+export interface CompaniesQueryParams { search?:string; managerId?:string; limit?:number; offset?:number; sort?:string; order?:"asc"|"desc"; }
 export interface CompaniesListResult { items:CompanyDTO[]; total:number; limit:number; offset:number; }
+
+export interface CompanyInnLookupResult {
+  inn: string;
+  name: string;
+  fullName?: string;
+  kpp?: string;
+  ogrn?: string;
+  legalAddress?: string;
+  directorName?: string;
+  directorPost?: string;
+  type: "LEGAL" | "INDIVIDUAL";
+}
+
 const BASE="/api/v1/crm/companies";
-export const companyKeys={all:["companies"] as const,list:(p:CompaniesQueryParams)=>["companies","list",p] as const,detail:(id:string)=>["companies","detail",id] as const,stats:(id:string)=>["companies","stats",id] as const};
-export function useCompanies(p:CompaniesQueryParams={}):UseQueryResult<CompaniesListResult,ApiClientError>{const limit=p.limit??25,offset=p.offset??0;return useQuery({queryKey:companyKeys.list({...p,limit,offset}),queryFn:async()=>{const r=await apiClient.get<CompanyDTO[]>(BASE,{query:{search:p.search,manager_id:p.managerId,limit,offset}});const m:ApiMeta=r.meta??{};return{items:r.data,total:typeof m.total==="number"?m.total:r.data.length,limit:typeof m.limit==="number"?m.limit:limit,offset:typeof m.offset==="number"?m.offset:offset};},placeholderData:(x)=>x});}
+export const companyKeys={
+  all:["companies"] as const,
+  list:(p:CompaniesQueryParams)=>["companies","list",p] as const,
+  detail:(id:string)=>["companies","detail",id] as const,
+  stats:(id:string)=>["companies","stats",id] as const,
+  innLookup:(inn:string)=>["companies","inn-lookup",inn] as const,
+};
+
+export function useCompanyInnLookup(inn: string | null | undefined): UseQueryResult<CompanyInnLookupResult, ApiClientError> {
+  const cleanInn = (inn ?? "").replace(/\D/g, "").trim();
+  const isValid = cleanInn.length === 10 || cleanInn.length === 12;
+
+  return useQuery({
+    queryKey: companyKeys.innLookup(cleanInn),
+    queryFn: async () => {
+      const res = await apiClient.get<CompanyInnLookupResult>(`${BASE}/lookup-inn`, {
+        query: { inn: cleanInn },
+      });
+      return res.data;
+    },
+    enabled: isValid,
+    staleTime: 1000 * 60 * 60, // 1 час
+    retry: false,
+  });
+}
+export function useCompanies(p:CompaniesQueryParams={}):UseQueryResult<CompaniesListResult,ApiClientError>{const limit=p.limit??25,offset=p.offset??0;return useQuery({queryKey:companyKeys.list({...p,limit,offset}),queryFn:async()=>{const r=await apiClient.get<CompanyDTO[]>(BASE,{query:{search:p.search,manager_id:p.managerId,limit,offset,sort_by:p.sort,sort_dir:p.order}});const m:ApiMeta=r.meta??{};return{items:r.data,total:typeof m.total==="number"?m.total:r.data.length,limit:typeof m.limit==="number"?m.limit:limit,offset:typeof m.offset==="number"?m.offset:offset};},placeholderData:(x)=>x});}
 /**
  * Одна компания по идентификатору.
  *
@@ -52,6 +89,48 @@ export function useDeleteCompany():UseMutationResult<null,ApiClientError,string>
   return useMutation({mutationFn:async(id)=>{await apiClient.delete<null>(`${BASE}/${id}`);return null;},onSuccess:(_,id)=>{qc.removeQueries({queryKey:companyKeys.detail(id)});void qc.invalidateQueries({queryKey:companyKeys.all});}});
 }
 
+export interface BulkActionPayload {
+  mode: "ids" | "all";
+  ids?: string[];
+  excluded_ids?: string[];
+  filters?: Record<string, unknown>;
+}
+
+export function useEnrichCompanyInn(): UseMutationResult<
+  CompanyDTO,
+  ApiClientError,
+  { id: string; inn?: string }
+> {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ id, inn }) => {
+      const res = await apiClient.post<CompanyDTO>(`${BASE}/${id}/enrich-inn`, { inn });
+      return res.data;
+    },
+    onSuccess: (updated) => {
+      qc.setQueryData(companyKeys.detail(updated.id), updated);
+      void qc.invalidateQueries({ queryKey: companyKeys.all });
+    },
+  });
+}
+
+export function useBulkDeleteCompanies(): UseMutationResult<
+  { count: number },
+  ApiClientError,
+  BulkActionPayload
+> {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (payload) => {
+      const res = await apiClient.post<{ count: number }>(`${BASE}/bulk-delete`, payload);
+      return res.data;
+    },
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: companyKeys.all });
+    },
+  });
+}
+
 export function toCompanyFormValues(x:CompanyDTO):CreateCompanyPayload{
   return {
     name: x.name,
@@ -61,6 +140,7 @@ export function toCompanyFormValues(x:CompanyDTO):CreateCompanyPayload{
     phone: x.phone,
     email: x.email,
     inn: x.requisites.inn,
+    kpp: x.requisites.kpp ?? "",
     ogrn: x.requisites.ogrn,
     bik: x.requisites.bik,
     account_number: x.requisites.accountNumber,

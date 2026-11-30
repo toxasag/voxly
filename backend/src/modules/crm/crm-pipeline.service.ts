@@ -1,5 +1,6 @@
+import { nullIfBlank } from "../../lib/string.utils.js";
 import { query, queryOne, transaction, type TransactionClient } from "../../db/client.js";
-import { DealsService } from "./deals/deals.service.js";
+import { DealsService, notifyDealStageChanged } from "./deals/deals.service.js";
 import { ContactsService } from "./contacts/contacts.service.js";
 import {
   contactChannelFor,
@@ -8,11 +9,16 @@ import {
   contactSocialsFrom,
   displayNameFrom,
   extractPhoneNumber,
+  extractSelfPhoneFromText,
   extractEmailAddress,
   isBotSender,
+  isBannedName,
   UNKNOWN_CONTACT_NAME,
   type ChannelProfile,
 } from "./channel-identity.js";
+
+const CHANNELS_WITH_PROTOCOL_PHONE = new Set(["max", "whatsapp"]);
+const MESSENGER_IDENTITY_CHANNELS = new Set(["max", "whatsapp", "telegram", "telegram_bot"]);
 import { NotFoundError } from "../../plugins/errorHandler.js";
 import { CrmEnrichmentService } from "./enrichment.service.js";
 import { MaxBridgeService } from "../channels/max-bridge.service.js";
@@ -21,6 +27,11 @@ import { notificationQueue } from "../notifications/notification.queue.js";
 import { isPlaceholderName, resolveContactIdentity } from "./identity-resolution.js";
 import { getDealConversationSummary } from "./leads/lead-summary.service.js";
 import { attributionEngineService } from "../analytics/attribution-engine.service.js";
+import { ConversionDispatcherService } from "../analytics/conversion-dispatcher.service.js";
+import type { VisitorGeoData } from "../../services/geo-enrichment.service.js";
+import { messageTranslationService } from "./translation/message-translation.service.js";
+import { presenceService } from "./chat/presence.service.js";
+import { chatEventBus } from "./chat/chat-events.js";
 
 // Профиль и проверка бота объявлены в `channel-identity.ts` вместе с раскладкой по полям,
 // но реэкспортируются здесь: транспорт получает их вместе с типом входящего
@@ -52,9 +63,15 @@ export interface InboundMessageInput {
   senderTelegramUsername?: string;
   senderUsername?: string;
   isBot?: boolean;
+  peerUserId?: string;
+  chatThreadId?: string;
   attachment?: string | null;
   attachmentType?: string | null;
   deliveryStatus?: "neutral" | "pending" | "sent" | "failed" | "received";
+  /** Внешний ID сообщения у провайдера (Telegram/MAX/WhatsApp) для точной идемпотентности. */
+  externalMessageId?: string;
+  /** Исходное время сообщения на стороне мессенджера (используется при gap-recovery). */
+  messageTimestamp?: Date | string;
   /** Профиль из канала; без него имя контакта станет «Клиент». */
   profile?: ChannelProfile;
   /** Идентификатор и аналитика посетителя сайта */
@@ -74,13 +91,15 @@ export interface InboundMessageInput {
   visitCount?: number;
   utmTags?: Record<string, string>;
   sourceMetadata?: Record<string, unknown>;
+  geo?: VisitorGeoData;
+  isDraft?: boolean;
 }
 
 /** Найденный контакт: ФИО нужно заголовку сделки, когда профиль недоступен. */
 interface ExistingContact {
   id: string;
-  first_name: string;
-  last_name: string;
+  first_name: string | null;
+  last_name: string | null;
   phone?: string | null;
   email?: string | null;
   telegram_chat_id?: string | number | null;
@@ -89,6 +108,8 @@ interface ExistingContact {
   socials?: unknown;
   is_personal?: boolean | null;
   custom_fields?: Record<string, unknown> | null;
+  messenger_id?: string | null;
+  messenger_name?: string | null;
 }
 
 export interface CrmPipelineResult {
@@ -98,9 +119,10 @@ export interface CrmPipelineResult {
   isNewDeal: boolean;
   isPersonal?: boolean;
   isBot?: boolean;
+  inboundMessageId?: string | null;
 }
 
-const EXISTING_CONTACT_COLUMNS = "id, first_name, last_name, phone, email, telegram_chat_id, telegram_username, socials, is_personal, custom_fields";
+const EXISTING_CONTACT_COLUMNS = "id, first_name, last_name, phone, email, telegram_chat_id, telegram_username, socials, is_personal, custom_fields, messenger_id, messenger_name";
 
 const DEFAULT_STAGES: ReadonlyArray<{
   name: string;
@@ -118,11 +140,6 @@ const DEFAULT_STAGES: ReadonlyArray<{
   { name: "Успешно реализовано", isWon: true, isLost: false, isSystem: true, color: "emerald" },
   { name: "Закрыто и не реализовано", isWon: false, isLost: true, isSystem: true, color: "rose" },
 ];
-
-function nullIfBlank(value: string | undefined): string | null {
-  if (value === undefined || value === "") return null;
-  return value;
-}
 
 interface PipelineLogger {
   info: (obj: object, message: string) => void;
@@ -248,8 +265,36 @@ export class CrmPipelineService {
       }
     }
 
-    const extractedPhone = extractPhoneNumber(rawText);
-    const effectiveSenderPhone = baseInput.senderPhone?.trim() || extractedPhone || undefined;
+    // Защита CRM-воронки: запрет автогенерации контактов и сделок для внутренних уведомлений CRM
+    if (
+      rawText.startsWith("Новая заявка:") ||
+      (rawText.includes("Этап: Новый лид") && rawText.includes("Суть обращения:")) ||
+      rawText.includes("Открыть сделку в CRM")
+    ) {
+      this.log.info(
+        { tenantId: input.tenantId, channel: input.channel, chatId: input.chatId },
+        "Skipping lead/contact creation: internal CRM notification message",
+      );
+      return {
+        contactId: "",
+        dealId: "",
+        isNewContact: false,
+        isNewDeal: false,
+        isBot: true,
+      };
+    }
+
+    const isMessengerWithProtocolPhone = CHANNELS_WITH_PROTOCOL_PHONE.has(baseInput.channel);
+    const validatedSenderPhone = baseInput.senderPhone ? extractPhoneNumber(baseInput.senderPhone) : null;
+    const validatedProfilePhone = baseInput.profile?.phone ? extractPhoneNumber(baseInput.profile.phone) : null;
+    const verifiedChannelPhone = validatedSenderPhone || validatedProfilePhone || null;
+    const selfFirstNameHint = baseInput.profile?.firstName || baseInput.senderName || null;
+    // Для MAX и WhatsApp телефон берётся строго из данных самого мессенджера — случайный номер
+    // монтажника/третьего лица в тексте чата не должен становиться телефоном карточки.
+    const extractedPhone = isMessengerWithProtocolPhone
+      ? null
+      : extractSelfPhoneFromText(rawText, { selfFirstName: selfFirstNameHint });
+    const effectiveSenderPhone = verifiedChannelPhone || extractedPhone || undefined;
     const extractedEmail = extractEmailAddress(rawText);
     const effectiveSenderEmail = baseInput.senderEmail?.trim() || extractedEmail || undefined;
 
@@ -288,13 +333,76 @@ export class CrmPipelineService {
       };
     }
 
+    // Защита CRM-воронки: запрет автогенерации контактов и сделок для собственных подключенных аккаунтов и сотрудников тенанта.
+    // Применяется ТОЛЬКО к персональным MTProto-сессиям (channel === 'telegram'), где события считываются из личного Telegram-аккаунта.
+    // Для каналов ботов и виджетов (telegram_bot, webchat, max, whatsapp) фильтрация "own account" ЗАПРЕЩЕНА:
+    // операторы, владельцы тенантов и клиенты имеют полное право писать боту для тестирования или заказов.
+    if (input.channel !== "telegram_bot" && input.channel !== "webchat") {
+      const senderPeerId = enrichedInput.senderTelegramChatId || enrichedInput.chatId;
+      const senderCleanUsername = (
+        enrichedInput.senderTelegramUsername ||
+        enrichedInput.senderUsername ||
+        ""
+      )
+        .replace(/^@/, "")
+        .toLowerCase()
+        .trim();
+      const senderPhoneNormalized = enrichedInput.senderPhone || undefined;
+
+      const ownAccount = await queryOne<{ id: string }>(
+        `SELECT id FROM (
+           SELECT id FROM channel_accounts
+           WHERE tenant_id = $1 AND deleted_at IS NULL
+             AND (
+               (remote_user_id IS NOT NULL AND remote_user_id <> '' AND remote_user_id = $2)
+               OR ($3::text <> '' AND LOWER(REPLACE(external_id, '@', '')) = $3)
+               OR ($4::text IS NOT NULL AND external_id = $4)
+             )
+           UNION ALL
+           SELECT id FROM users
+           WHERE tenant_id = $1 AND deleted_at IS NULL
+             AND (
+               (telegram_chat_id IS NOT NULL AND telegram_chat_id::text = $2)
+               OR ($3::text <> '' AND LOWER(telegram_username) = $3)
+               OR ($4::text IS NOT NULL AND phone = $4)
+             )
+         ) t LIMIT 1`,
+        [
+          input.tenantId,
+          senderPeerId,
+          senderCleanUsername,
+          senderPhoneNormalized ?? null,
+        ],
+      ).catch(() => null);
+
+      if (ownAccount) {
+        this.log.info(
+          {
+            tenantId: input.tenantId,
+            channel: input.channel,
+            chatId: input.chatId,
+            senderPeerId,
+            senderCleanUsername,
+          },
+          "Skipping lead/contact creation: sender is tenant's own channel account or user",
+        );
+        return {
+          contactId: "",
+          dealId: "",
+          isNewContact: false,
+          isNewDeal: false,
+          isPersonal: true,
+        };
+      }
+    }
+
     const result = await transaction(async (tx) => {
       const contact = await this.findContact(tx, input.tenantId, enrichedInput);
 
       // Если контакт помечен как личный — полностью игнорируем входящее сообщение:
       // не создаём сделку, не пишем в deal_messages, не отвечаем AI-ботом.
-      // Сообщения не помечаются прочитанными, телефон клиента звонит и уведомляет штатно.
-      if (contact !== null && contact.is_personal) {
+      // Исключение: обращения в официальный telegram_bot или webchat (где клиент явно пишет боту).
+      if (contact !== null && contact.is_personal && input.channel !== "telegram_bot" && input.channel !== "webchat") {
         return {
           contactId: contact.id,
           dealId: "",
@@ -342,12 +450,39 @@ export class CrmPipelineService {
         contactId = contact.id;
 
         // Обогащение существующего контакта (enrichment):
-        // 1. Привязываем telegram_chat_id, если его ещё не было
-        if (input.senderTelegramChatId && !contact.telegram_chat_id) {
+        // 1. Привязываем telegram_chat_id, если его ещё не было, отправитель верифицирован и НЕ является ботом
+        const systemBotId = process.env.TELEGRAM_AUTH_BOT_TOKEN?.split(":")[0]?.trim();
+        const isSenderBot =
+          isBotSender(input) ||
+          (systemBotId !== undefined && input.senderTelegramChatId === systemBotId);
+
+        // Привязывать telegram_chat_id к СУЩЕСТВУЮЩЕМУ контакту разрешено ТОЛЬКО если:
+        // - Отправитель НЕ является ботом
+        // - Сообщение получено напрямую из канала Telegram или Telegram Bot
+        // - Отправитель верифицирован (совпадает проверенный телефон контакта или telegram_username, либо у контакта ещё не привязан chat_id)
+        const isVerifiedTelegramSender =
+          (input.channel === "telegram" || input.channel === "telegram_bot") &&
+          (Boolean(validatedSenderPhone && contact.phone && validatedSenderPhone === extractPhoneNumber(contact.phone)) ||
+           Boolean(input.senderTelegramUsername && contact.telegram_username && input.senderTelegramUsername.replace(/^@/, "").toLowerCase() === contact.telegram_username.replace(/^@/, "").toLowerCase()) ||
+           (!contact.phone && !contact.telegram_chat_id) ||
+           (input.senderTelegramChatId && contact.telegram_chat_id && String(contact.telegram_chat_id) === String(input.senderTelegramChatId)));
+
+        if (input.senderTelegramChatId && !contact.telegram_chat_id && !isSenderBot && isVerifiedTelegramSender) {
           await tx.query(
             `UPDATE contacts SET telegram_chat_id = $1 WHERE id = $2 AND telegram_chat_id IS NULL`,
             [Number(input.senderTelegramChatId), contact.id],
           );
+          contact.telegram_chat_id = input.senderTelegramChatId;
+        }
+
+        // 1.0. Привязываем telegram_username, если он появился
+        const freshTgUsername = (input.profile?.username || input.senderTelegramUsername)?.replace(/^@/, "").trim();
+        if (freshTgUsername && (!contact.telegram_username || contact.telegram_username.trim().length === 0)) {
+          await tx.query(
+            `UPDATE contacts SET telegram_username = $1, updated_at = now() WHERE id = $2 AND tenant_id = $3 AND (telegram_username IS NULL OR telegram_username = '')`,
+            [freshTgUsername, contact.id, input.tenantId],
+          );
+          contact.telegram_username = freshTgUsername;
         }
 
         // 1.1. Привязываем телефон, если он появился
@@ -374,12 +509,14 @@ export class CrmPipelineService {
         }
 
         // 1.3. Если имя контакта было заглушкой «Посетитель сайта ...» или «Клиент» — обновляем с номером
+        const currentFirstName = contact.first_name ?? "";
+        const currentLastName = contact.last_name ?? "";
         if (
           effectiveSenderPhone &&
-          (contact.first_name.startsWith("Посетитель") ||
-            contact.first_name === UNKNOWN_CONTACT_NAME ||
-            contact.first_name.startsWith("Клиент") ||
-            contact.last_name.toLowerCase().includes("сайта"))
+          (currentFirstName.startsWith("Посетитель") ||
+            currentFirstName === UNKNOWN_CONTACT_NAME ||
+            currentFirstName.startsWith("Клиент") ||
+            currentLastName.toLowerCase().includes("сайта"))
         ) {
           const newClientName = `Клиент ${effectiveSenderPhone}`;
           await tx.query(
@@ -391,24 +528,44 @@ export class CrmPipelineService {
             [newClientName, contact.id, input.tenantId],
           );
           contact.first_name = newClientName;
-          if (contact.last_name.toLowerCase().includes("сайта")) {
+          if (currentLastName.toLowerCase().includes("сайта")) {
             contact.last_name = "";
           }
         }
 
-        // 1.5. Привязываем max_chat_id для MAX, если его ещё не было
-        if (input.channel === "max" && input.chatId) {
+        // 1.5. Привязываем max_chat_id, messenger_id и messenger_name для MAX
+        if (input.channel === "max" && (input.chatId || input.chatThreadId)) {
+          const effectiveMaxChatId = input.chatId || input.chatThreadId;
+          const maxUserId = input.peerUserId ?? null;
           await tx.query(
             `UPDATE contacts
-             SET custom_fields = jsonb_set(
-               COALESCE(custom_fields, '{}'::jsonb),
-               '{max_chat_id}',
-               to_jsonb($1::text),
-               true
-             )
-             WHERE id = $2 AND tenant_id = $3
-               AND (custom_fields->>'max_chat_id' IS NULL OR custom_fields->>'max_chat_id' = '')`,
-            [input.chatId, contact.id, input.tenantId],
+             SET messenger_id = COALESCE(messenger_id, $1),
+                 messenger_name = COALESCE(messenger_name, 'Макс'),
+                 custom_fields = jsonb_set(
+                   jsonb_set(
+                     COALESCE(custom_fields, '{}'::jsonb),
+                     '{max_chat_id}',
+                     to_jsonb($1::text),
+                     true
+                   ),
+                   '{max_user_id}',
+                   CASE WHEN $4::text IS NOT NULL THEN to_jsonb($4::text) ELSE COALESCE(custom_fields->'max_user_id', 'null'::jsonb) END,
+                   true
+                 ),
+                 socials = CASE 
+                   WHEN NOT (COALESCE(socials, '[]'::jsonb) @> $5::jsonb)
+                   THEN (COALESCE(socials, '[]'::jsonb) || $5::jsonb)
+                   ELSE socials
+                 END,
+                 updated_at = now()
+             WHERE id = $2 AND tenant_id = $3`,
+            [
+              effectiveMaxChatId ?? null,
+              contact.id,
+              input.tenantId,
+              maxUserId ?? null,
+              JSON.stringify([{ kind: "max", value: effectiveMaxChatId }]),
+            ],
           );
         }
 
@@ -541,6 +698,15 @@ export class CrmPipelineService {
           );
         }
 
+        if (input.geo) {
+          await tx.query(
+            `UPDATE contacts
+             SET custom_fields = jsonb_set(COALESCE(custom_fields, '{}'::jsonb), '{geo}', $1::jsonb, true)
+             WHERE id = $2 AND tenant_id = $3`,
+            [JSON.stringify(input.geo), contact.id, input.tenantId],
+          );
+        }
+
         if (input.sourceMetadata && Object.keys(input.sourceMetadata).length > 0) {
           await tx.query(
             `UPDATE contacts
@@ -556,7 +722,9 @@ export class CrmPipelineService {
         // представился в сообщении («Меня зовут Наталья», подпись «С уважением, Наталья Дюдяева») —
         // обогащаем карточку контакта и заголовок сделки.
         const newName = contactNameFrom(input);
-        const isCurrentPlaceholder = isPlaceholderName(contact.first_name, contact.last_name);
+        const safeFirstName = contact.first_name ?? "";
+        const safeLastName = contact.last_name ?? "";
+        const isCurrentPlaceholder = isPlaceholderName(safeFirstName, safeLastName);
 
         const identity = resolveContactIdentity({
           messageText: input.text,
@@ -569,19 +737,19 @@ export class CrmPipelineService {
             socials: Array.isArray(contact.socials) ? (contact.socials as Array<{ kind: string; value: string }>) : null,
           },
           currentContact: {
-            firstName: contact.first_name,
-            lastName: contact.last_name,
+            firstName: safeFirstName,
+            lastName: safeLastName,
           },
         });
 
-        const shouldUpdateContact = identity && (
+        const shouldUpdateContact = identity && !isBannedName(identity.firstName) && !isBannedName(identity.lastName) && (
           isCurrentPlaceholder ||
           identity.source === "message_body" ||
           identity.source === "email_signature" ||
-          (!contact.last_name && Boolean(identity.lastName))
+          (!safeLastName && Boolean(identity.lastName))
         );
 
-        if (shouldUpdateContact && identity && (identity.firstName !== contact.first_name || (identity.lastName || "") !== (contact.last_name || ""))) {
+        if (shouldUpdateContact && identity && (identity.firstName !== safeFirstName || (identity.lastName || "") !== safeLastName)) {
           await tx.query(
             `UPDATE contacts SET first_name = $1, last_name = $2, updated_at = now() WHERE id = $3 AND tenant_id = $4`,
             [identity.firstName, identity.lastName || "", contact.id, input.tenantId],
@@ -589,7 +757,11 @@ export class CrmPipelineService {
           contact.first_name = identity.firstName;
           contact.last_name = identity.lastName || "";
           displayName = `${identity.firstName} ${identity.lastName || ""}`.trim();
-        } else if (contact.first_name === UNKNOWN_CONTACT_NAME && newName.first_name !== UNKNOWN_CONTACT_NAME) {
+        } else if (
+          safeFirstName === UNKNOWN_CONTACT_NAME &&
+          newName.first_name !== UNKNOWN_CONTACT_NAME &&
+          !isBannedName(newName.first_name)
+        ) {
           await tx.query(
             `UPDATE contacts SET first_name = $1, last_name = $2, updated_at = now() WHERE id = $3 AND tenant_id = $4`,
             [newName.first_name, newName.last_name, contact.id, input.tenantId],
@@ -600,8 +772,10 @@ export class CrmPipelineService {
         }
       } else {
         const customFields: Record<string, unknown> = {};
-        if (input.channel === "max" && input.chatId) {
-          customFields.max_chat_id = input.chatId;
+        if (input.channel === "max") {
+          const effectiveChatId = input.chatId || input.chatThreadId;
+          if (effectiveChatId) customFields.max_chat_id = effectiveChatId;
+          if (input.peerUserId) customFields.max_user_id = input.peerUserId;
         }
         const siteVisitorId =
           input.visitorId ||
@@ -628,6 +802,7 @@ export class CrmPipelineService {
         if (input.pageUrl) customFields.page_url = input.pageUrl;
         if (input.visitCount) customFields.visit_count = input.visitCount;
         if (input.pageHistory) customFields.page_history = input.pageHistory;
+        if (input.geo) customFields.geo = input.geo;
 
         const initialName = contactNameFrom(input);
         const resolvedIdentity = resolveContactIdentity({
@@ -644,10 +819,24 @@ export class CrmPipelineService {
             lastName: initialName.last_name,
           },
         });
-        const finalFirstName = resolvedIdentity?.firstName || initialName.first_name;
-        const finalLastName = resolvedIdentity?.lastName !== undefined ? resolvedIdentity.lastName : initialName.last_name;
+        let finalFirstName = resolvedIdentity?.firstName || initialName.first_name;
+        let finalLastName = resolvedIdentity?.lastName !== undefined ? resolvedIdentity.lastName : initialName.last_name;
+        if (isBannedName(finalFirstName)) {
+          finalFirstName = UNKNOWN_CONTACT_NAME;
+        }
+        if (isBannedName(finalLastName)) {
+          finalLastName = "";
+        }
         if (finalFirstName !== initialName.first_name || (finalLastName && finalLastName !== initialName.last_name)) {
           displayName = `${finalFirstName} ${finalLastName || ""}`.trim();
+        }
+
+        const socialsList = contactSocialsFrom(input);
+        if (input.channel === "max") {
+          const maxIdVal = input.chatId || input.chatThreadId;
+          if (maxIdVal && !socialsList.some((s) => s.kind === "max")) {
+            socialsList.push({ kind: "max", value: maxIdVal });
+          }
         }
 
         // Компания не подставляется заглушкой «Не указана»: у входящего лида её
@@ -657,16 +846,20 @@ export class CrmPipelineService {
           last_name: finalLastName,
           phones: contactPhonesFrom(input),
           email: input.senderEmail ? input.senderEmail.trim() : undefined,
-          socials: contactSocialsFrom(input),
+          socials: socialsList,
           telegram_chat_id: input.senderTelegramChatId ?? undefined,
+          telegram_username: (input.profile?.username || input.senderTelegramUsername)?.replace(/^@/, "").trim() || undefined,
           channel: contactChannelFor(input.channel),
+          messenger_id: input.channel === "max" ? (input.chatId || input.chatThreadId) : undefined,
+          messenger_name: input.channel === "max" ? "Макс" : undefined,
           notes: `Автоматически создан из ${this.channelLabel(input.channel)}`,
           custom_fields: customFields,
           source_metadata: input.sourceMetadata,
         });
       }
 
-      const activeDeal = await this.findActiveDeal(tx, input.tenantId, contactId);
+      const effectiveThreadId = input.chatThreadId || (input.channel === "max" ? input.chatId : undefined);
+      const activeDeal = await this.findActiveDeal(tx, input.tenantId, contactId, effectiveThreadId);
 
       let dealId: string;
       let isNewDeal = false;
@@ -688,6 +881,10 @@ export class CrmPipelineService {
       if (input.gaId) dealCustomFields.ga_id = input.gaId;
       if (input.fbId) dealCustomFields.fb_id = input.fbId;
       if (input.tmrLvid) dealCustomFields.tmr_lvid = input.tmrLvid;
+      if (input.isDraft) {
+        dealCustomFields.is_draft = true;
+        dealCustomFields.draft_reason = "lead_salvage";
+      }
       const contactCf = (contact?.custom_fields ?? {}) as Record<string, unknown>;
       if (input.utmTags && Object.keys(input.utmTags).length > 0) {
         dealCustomFields.utm_tags = input.utmTags;
@@ -711,9 +908,25 @@ export class CrmPipelineService {
       }
       if (input.visitCount) dealCustomFields.visit_count = input.visitCount;
       if (input.pageHistory) dealCustomFields.page_history = input.pageHistory;
+      if (input.geo) {
+        dealCustomFields.geo = input.geo;
+      } else if (contactCf.geo) {
+        dealCustomFields.geo = contactCf.geo;
+      }
 
       if (activeDeal !== null) {
         dealId = activeDeal.id;
+
+        if (effectiveThreadId) {
+          await tx.query(
+            `UPDATE deals
+             SET chat_thread_id = COALESCE(chat_thread_id, $1),
+                 status = COALESCE(status, 'active'),
+                 updated_at = now()
+             WHERE id = $2 AND tenant_id = $3`,
+            [effectiveThreadId, activeDeal.id, input.tenantId],
+          );
+        }
 
         if (Object.keys(dealCustomFields).length > 0) {
           await tx.query(
@@ -747,8 +960,11 @@ export class CrmPipelineService {
         }
 
         // Если имя контакта известно (не плейсхолдер), обновляем заголовок сделки, если он был заглушкой
-        if (contact && !isPlaceholderName(contact.first_name, contact.last_name)) {
-          const resolvedContactName = `${contact.first_name} ${contact.last_name || ""}`.trim();
+        if (contact && !isPlaceholderName(contact.first_name ?? "", contact.last_name ?? "")) {
+          const resolvedContactName = [contact.first_name ?? "", contact.last_name ?? ""]
+            .filter(Boolean)
+            .join(" ")
+            .trim();
           await tx.query(
             `UPDATE deals
              SET title = 'Заявка от ' || $1 || ' (' || $2 || ')',
@@ -828,6 +1044,12 @@ export class CrmPipelineService {
                 [input.tenantId, activeDeal.id, currentStage.id, newLeadStage.id],
               );
 
+              notifyDealStageChanged({
+                tenantId: input.tenantId,
+                dealId: activeDeal.id,
+                stageId: newLeadStage.id,
+              });
+
               const contactIdentifier =
                 effectiveSenderPhone ||
                 effectiveSenderEmail ||
@@ -866,17 +1088,18 @@ export class CrmPipelineService {
             pipelineId = await this.seedDefaultPipeline(tx, input.tenantId);
           }
 
-          // Анонимный веб-чат без контактов идёт в «Первый контакт»,
-          // заявки с подтвержденными контактами (мессенджеры, телефон, email) — в «Новый лид»
-          const isAnonymousWebchat =
-            input.channel === "webchat" &&
-            !effectiveSenderPhone &&
-            !effectiveSenderEmail &&
-            !input.senderPhone &&
-            !input.senderEmail &&
-            (!contact || ((!contact.phone || contact.phone.trim().length === 0) && (!contact.email || contact.email.trim().length === 0)));
+          // Если у лида нет подтвержденных контактов для связи (телефон / email) —
+          // обращение идёт в системный нулевой этап «Первый контакт» для квалификации AI-ботом.
+          // Лиды с переданными контактами — сразу в «Новый лид».
+          const hasContactDetails = Boolean(
+            effectiveSenderPhone ||
+            effectiveSenderEmail ||
+            input.senderPhone ||
+            input.senderEmail ||
+            (contact && ((contact.phone && contact.phone.trim().length > 0) || (contact.email && contact.email.trim().length > 0)))
+          );
 
-          const targetStageName = isAnonymousWebchat ? "Первый контакт" : "Новый лид";
+          const targetStageName = hasContactDetails ? "Новый лид" : "Первый контакт";
 
           let stage = await tx.queryOne<{ id: string }>(
             `SELECT id FROM stages
@@ -904,10 +1127,11 @@ export class CrmPipelineService {
 
           const phoneLabel = effectiveSenderPhone || (contact && contact.phone) || "";
           let dealTitle: string;
+          const draftSuffix = input.isDraft ? " (Черновик)" : "";
           if (phoneLabel && (displayName.startsWith("Посетитель") || displayName.startsWith("Клиент") || displayName.includes("сайта ("))) {
-            dealTitle = `Заявка от ${phoneLabel} (${this.channelLabel(input.channel)})`;
+            dealTitle = `Заявка от ${phoneLabel} (${this.channelLabel(input.channel)}${draftSuffix})`;
           } else {
-            dealTitle = `Заявка от ${displayName} (${this.channelLabel(input.channel)})`;
+            dealTitle = `Заявка от ${displayName} (${this.channelLabel(input.channel)}${draftSuffix})`;
           }
 
           const deal = await this.deals.createInTx(tx, input.tenantId, createdBy, {
@@ -922,6 +1146,8 @@ export class CrmPipelineService {
             // не находится, и каждое следующее сообщение клиента создавало
             // новую — канал плодил дубли.
             contact_id: contactId,
+            chat_thread_id: effectiveThreadId,
+            status: "active",
             source_widget_id: input.channel === "webchat" && input.channelAccountId ? input.channelAccountId : undefined,
             custom_fields: dealCustomFields,
             source_metadata: input.sourceMetadata,
@@ -940,48 +1166,186 @@ export class CrmPipelineService {
             : "Вложение"
           : "");
 
-      // Защита от дублирования сообщений при параллельной доставке вебхуков и повторах запросов клиентом
+      const externalMsgId =
+        input.externalMessageId?.trim() ||
+        (typeof input.sourceMetadata?.external_message_id === "string" ||
+        typeof input.sourceMetadata?.external_message_id === "number"
+          ? String(input.sourceMetadata.external_message_id).trim()
+          : null) ||
+        null;
+
+      const mergedMetadata: Record<string, unknown> = {
+        ...(input.sourceMetadata ?? {}),
+        ...(input.isDraft ? { is_draft: true, draft_reason: "lead_salvage" } : {}),
+        ...(externalMsgId ? { external_message_id: externalMsgId } : {}),
+      };
+
+      const messageCreatedAtIso =
+        input.messageTimestamp instanceof Date
+          ? input.messageTimestamp.toISOString()
+          : typeof input.messageTimestamp === "string" && input.messageTimestamp.trim().length > 0
+            ? input.messageTimestamp
+            : null;
+
+      // Защита от дублирования сообщений: сначала точный ключ external_message_id или exact attachment URL,
+      // а текстовое окно 60 сек применяем только если у входящего или существующего сообщения нет external_message_id
       const existingMsg = await tx.queryOne<{ id: string }>(
         `SELECT id FROM deal_messages
          WHERE tenant_id = $1 AND deal_id = $2
            AND direction = 'inbound'
-           AND (content = $3 OR (attachment IS NOT NULL AND attachment = $4))
            AND channel = $5
-           AND created_at > now() - interval '60 seconds'
+           AND delivery_status <> 'failed'
+           AND (
+             ($6::text IS NOT NULL AND metadata->>'external_message_id' = $6)
+             OR ($4::text IS NOT NULL AND attachment IS NOT NULL AND attachment = $4)
+             OR (
+               (
+                 $6::text IS NULL
+                 OR COALESCE(NULLIF(metadata->>'external_message_id', ''), '') = ''
+               )
+               AND content = $3
+               AND (
+                 ($7::timestamptz IS NOT NULL AND created_at >= $7::timestamptz - interval '60 seconds' AND created_at <= $7::timestamptz + interval '60 seconds')
+                 OR ($7::timestamptz IS NULL AND created_at > now() - interval '60 seconds')
+               )
+             )
+           )
          LIMIT 1`,
-        [input.tenantId, dealId, contentText, input.attachment ?? null, input.channel],
+        [
+          input.tenantId,
+          dealId,
+          contentText,
+          input.attachment ?? null,
+          input.channel,
+          externalMsgId,
+          messageCreatedAtIso,
+        ],
       );
 
-      if (!existingMsg) {
-        const deliveryStatus = input.deliveryStatus ?? (input.attachment ? "received" : "neutral");
+        // Вставляем входящее сообщение
+        let inboundMessageId: string | null = null;
+        let inboundMessageCreatedAt: string | null = null;
+        if (!existingMsg) {
+          const deliveryStatus = input.deliveryStatus ?? (input.attachment ? "received" : "neutral");
+          const insertedMsg = await tx.queryOne<{ id: string; created_at: Date | string }>(
+            `INSERT INTO deal_messages
+               (tenant_id, deal_id, channel_account_id, source, direction, sender_name, content, channel, delivery_status, attachment, attachment_type, metadata, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, COALESCE($13::timestamptz, now()))
+             RETURNING id, created_at`,
+            [
+              input.tenantId,
+              dealId,
+              nullIfBlank(input.channelAccountId),
+              "client",
+              "inbound",
+              input.senderName,
+              contentText,
+              input.channel,
+              deliveryStatus,
+              input.attachment ?? null,
+              input.attachmentType ?? null,
+              JSON.stringify(mergedMetadata),
+              messageCreatedAtIso,
+            ],
+          );
+          if (insertedMsg?.id) {
+            inboundMessageId = insertedMsg.id;
+            inboundMessageCreatedAt =
+              insertedMsg.created_at instanceof Date
+                ? insertedMsg.created_at.toISOString()
+                : String(insertedMsg.created_at);
+          }
+        }
+
+        // Обновляем таймстамп активности сделки для поднятия в канбане/списке
         await tx.query(
-          `INSERT INTO deal_messages
-             (tenant_id, deal_id, channel_account_id, source, direction, sender_name, content, channel, delivery_status, attachment, attachment_type)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-          [
-            input.tenantId,
-            dealId,
-            nullIfBlank(input.channelAccountId),
-            "client",
-            "inbound",
-            input.senderName,
-            contentText,
-            input.channel,
-            deliveryStatus,
-            input.attachment ?? null,
-            input.attachmentType ?? null,
-          ],
+          `UPDATE deals SET updated_at = now() WHERE id = $1 AND tenant_id = $2`,
+          [dealId, input.tenantId],
         );
+
+        return {
+          contactId,
+          dealId,
+          isNewContact,
+          isNewDeal,
+          inboundMessageId,
+          inboundMessageContent: contentText,
+          inboundMessageCreatedAt,
+        };
+      });
+
+      // Пушим событие о новом входящем сообщении в SSE-шину сразу после коммита
+      if (result.inboundMessageId && result.dealId) {
+        chatEventBus.emitChatEvent({
+          type: "message_created",
+          tenantId: input.tenantId,
+          dealId: result.dealId,
+          data: {
+            id: result.inboundMessageId,
+            deal_id: result.dealId,
+            dealId: result.dealId,
+            channel_account_id: nullIfBlank(input.channelAccountId),
+            source: "client",
+            direction: "inbound",
+            sender_name: input.senderName,
+            senderName: input.senderName,
+            content: result.inboundMessageContent ?? "",
+            channel: input.channel,
+            attachment: input.attachment ?? null,
+            attachmentType: input.attachmentType ?? null,
+            delivery_status: input.deliveryStatus ?? (input.attachment ? "received" : "neutral"),
+            created_at: result.inboundMessageCreatedAt ?? new Date().toISOString(),
+            createdAt: result.inboundMessageCreatedAt ?? new Date().toISOString(),
+          },
+          timestamp: new Date().toISOString(),
+        });
       }
 
-      // Обновляем таймстамп активности сделки для поднятия в канбане/списке
-      await tx.query(
-        `UPDATE deals SET updated_at = now() WHERE id = $1 AND tenant_id = $2`,
-        [dealId, input.tenantId],
-      );
+      // Автоматический перевод иноязычного входящего сообщения запускается строго ПОСЛЕ коммита транзакции
+      if (result.inboundMessageId && result.inboundMessageContent) {
+        messageTranslationService.autoTranslateIfForeign({
+          tenantId: input.tenantId,
+          messageId: result.inboundMessageId,
+          content: result.inboundMessageContent,
+        });
+      }
 
-      return { contactId, dealId, isNewContact, isNewDeal };
-    });
+    // Фиксируем активность контакта (онлайн-присутствие)
+    if (result.contactId) {
+      void presenceService.recordContactActivity(input.tenantId, result.contactId, result.dealId);
+    }
+
+    // При ответе клиента все предшествующие исходящие сообщения считаются доставленными и прочитанными
+    if (result.dealId) {
+      void (async () => {
+        try {
+          const updated = await query<{ id: string }>(
+            `UPDATE deal_messages
+             SET delivery_status = 'read',
+                 read_at = COALESCE(read_at, now()),
+                 delivered_at = COALESCE(delivered_at, now())
+             WHERE tenant_id = $1 AND deal_id = $2
+               AND direction = 'outbound'
+               AND delivery_status IN ('sent', 'delivered')
+             RETURNING id`,
+            [input.tenantId, result.dealId],
+          );
+          if (updated.length > 0) {
+            chatEventBus.emitChatEvent({
+              type: "delivery_updated",
+              tenantId: input.tenantId,
+              dealId: result.dealId,
+              data: {
+                messageIds: updated.map((m) => m.id),
+                status: "read",
+                readAt: new Date().toISOString(),
+              },
+              timestamp: new Date().toISOString(),
+            });
+          }
+        } catch {}
+      })();
+    }
 
     // Асинхронные уведомления и выжимка только если создана или найдена сделка (не бот, не личный контакт)
     if (result.dealId) {
@@ -990,6 +1354,10 @@ export class CrmPipelineService {
       // Мгновенные Web Push & In-App уведомления
       if (result.isNewDeal) {
         void notificationQueue.dispatchLeadCreated({
+          tenantId: input.tenantId,
+          dealId: result.dealId,
+        });
+        void ConversionDispatcherService.getInstance().handleDealCreated({
           tenantId: input.tenantId,
           dealId: result.dealId,
         });
@@ -1010,7 +1378,9 @@ export class CrmPipelineService {
 
     // Автоматическое кросс-канальное обогащение контакта по номеру телефона (Never invent)
     if (result.contactId) {
-      const phoneCandidates = [input.senderPhone, contactPhonesFrom(input)[0]?.number];
+      const phoneCandidates = isMessengerWithProtocolPhone
+        ? [verifiedChannelPhone]
+        : [effectiveSenderPhone, contactPhonesFrom(enrichedInput)[0]?.number];
       const validPhone = phoneCandidates.find((p) => p && p.replace(/\D/g, "").length >= 10);
       if (validPhone) {
         const enrichService = new CrmEnrichmentService();
@@ -1018,6 +1388,7 @@ export class CrmPipelineService {
           .enrichContact(input.tenantId, result.contactId, {
             phoneOverride: validPhone,
             channels: ["telegram", "max", "whatsapp"],
+            dealId: result.dealId,
           })
           .catch(() => {
             // Ошибки провайдеров не влияют на создание сделки
@@ -1137,8 +1508,55 @@ export class CrmPipelineService {
     pauseMinutes?: number;
     attachment?: string | null;
     attachmentType?: string | null;
+    externalMessageId?: string;
+    messageTimestamp?: Date | string;
+    sourceMetadata?: Record<string, unknown>;
   }): Promise<{ dealId: string | null; messageId: string | null; pausedUntil: string | null }> {
-    return transaction(async (tx) => {
+    // Fallback через bridge для MAX выполняется вне открытой транзакции БД:
+    // внешний HTTP-запрос никогда не удерживает коннект пула PostgreSQL.
+    let maxFallbackDialog: { phone: string; userId?: string } | null = null;
+    if (input.channel === "max" && input.channelAccountId && !input.senderPhone) {
+      const existingByMax = await queryOne<{ id: string }>(
+        `SELECT id FROM contacts
+         WHERE tenant_id = $1 AND deleted_at IS NULL
+           AND (
+             custom_fields->>'max_chat_id' = $2
+             OR ($3::text IS NOT NULL AND custom_fields->>'max_user_id' = $3)
+             OR socials @> $4::jsonb
+             OR ($3::text IS NOT NULL AND socials @> $5::jsonb)
+           )
+         LIMIT 1`,
+        [
+          input.tenantId,
+          input.chatId,
+          input.peerUserId ?? null,
+          JSON.stringify([{ kind: "max", value: input.chatId }]),
+          JSON.stringify([{ kind: "max", value: input.peerUserId ?? "" }]),
+        ],
+      );
+      if (!existingByMax) {
+        try {
+          const bridge = new MaxBridgeService();
+          const dialogsResp = await bridge.getPrivateDialogs({
+            botId: input.channelAccountId,
+            dialogLimit: 30,
+            messageLimit: 1,
+          });
+          if (dialogsResp.ok && Array.isArray(dialogsResp.dialogs)) {
+            const foundDialog = dialogsResp.dialogs.find(
+              (d) => d.chatId === input.chatId || (input.peerUserId && d.userId === input.peerUserId),
+            );
+            if (foundDialog?.phone) {
+              maxFallbackDialog = { phone: foundDialog.phone, userId: foundDialog.userId };
+            }
+          }
+        } catch {
+          // best-effort lookup
+        }
+      }
+    }
+
+    const txResult = await transaction(async (tx) => {
       let contact = await this.findContact(tx, input.tenantId, {
         tenantId: input.tenantId,
         channel: input.channel,
@@ -1176,40 +1594,23 @@ export class CrmPipelineService {
         );
       }
 
-      // Fallback через bridge для MAX: если телефон не пришел в вебхуке, берем его из диалогов моста
-      if (!contact && input.channel === "max" && input.channelAccountId) {
-        try {
-          const bridge = new MaxBridgeService();
-          const dialogsResp = await bridge.getPrivateDialogs({
-            botId: input.channelAccountId,
-            dialogLimit: 30,
-            messageLimit: 1,
-          });
-          if (dialogsResp.ok && Array.isArray(dialogsResp.dialogs)) {
-            const foundDialog = dialogsResp.dialogs.find(
-              (d) => d.chatId === input.chatId || (input.peerUserId && d.userId === input.peerUserId),
-            );
-            if (foundDialog?.phone) {
-              contact = await this.findContactByPhone(tx, input.tenantId, foundDialog.phone);
-              if (contact) {
-                await tx.query(
-                  `UPDATE contacts
-                   SET custom_fields = jsonb_set(
-                     jsonb_set(COALESCE(custom_fields, '{}'::jsonb), '{max_chat_id}', to_jsonb($1::text), true),
-                     '{max_user_id}', to_jsonb($2::text), true
-                   )
-                   WHERE id = $3 AND tenant_id = $4`,
-                  [input.chatId, foundDialog.userId || input.peerUserId || "", contact.id, input.tenantId],
-                );
-              }
-            }
-          }
-        } catch {
-          // best-effort lookup
+      // Применяем предварительно найденный вне транзакции телефон из MAX bridge
+      if (!contact && maxFallbackDialog) {
+        contact = await this.findContactByPhone(tx, input.tenantId, maxFallbackDialog.phone);
+        if (contact) {
+          await tx.query(
+            `UPDATE contacts
+             SET custom_fields = jsonb_set(
+               jsonb_set(COALESCE(custom_fields, '{}'::jsonb), '{max_chat_id}', to_jsonb($1::text), true),
+               '{max_user_id}', to_jsonb($2::text), true
+             )
+             WHERE id = $3 AND tenant_id = $4`,
+            [input.chatId, maxFallbackDialog.userId || input.peerUserId || "", contact.id, input.tenantId],
+          );
         }
       }
 
-      if (contact === null) {
+      if (!contact) {
         return { dealId: null, messageId: null, pausedUntil: null };
       }
 
@@ -1250,44 +1651,101 @@ export class CrmPipelineService {
             : "Вложение"
           : "");
 
-      // Дедупликация исходящих сообщений в пределах 20 секунд (исключает дублирование при отправке из веб-CRM)
+      const externalMsgId = input.externalMessageId?.trim() || null;
+      const messageCreatedAtIso =
+        input.messageTimestamp instanceof Date
+          ? input.messageTimestamp.toISOString()
+          : typeof input.messageTimestamp === "string" && input.messageTimestamp.trim().length > 0
+            ? input.messageTimestamp
+            : null;
+
+      // Дедупликация исходящих сообщений: по external_message_id / вложению или в пределах 60 секунд для строк без external_message_id
       const existingOutbound = await tx.queryOne<{ id: string }>(
         `SELECT id FROM deal_messages
          WHERE tenant_id = $1 AND deal_id = $2
            AND direction = 'outbound'
-           AND (content = $3 OR (attachment IS NOT NULL AND attachment = $4))
            AND channel = $5
-           AND created_at >= now() - interval '20 seconds'
+           AND delivery_status <> 'failed'
+           AND (
+             ($6::text IS NOT NULL AND metadata->>'external_message_id' = $6)
+             OR ($4::text IS NOT NULL AND attachment IS NOT NULL AND attachment = $4)
+             OR (
+               (
+                 $6::text IS NULL
+                 OR COALESCE(NULLIF(metadata->>'external_message_id', ''), '') = ''
+               )
+               AND content = $3
+               AND (
+                 ($7::timestamptz IS NOT NULL AND created_at >= $7::timestamptz - interval '60 seconds' AND created_at <= $7::timestamptz + interval '60 seconds')
+                 OR ($7::timestamptz IS NULL AND created_at >= now() - interval '60 seconds')
+               )
+             )
+           )
          ORDER BY created_at DESC LIMIT 1`,
-        [input.tenantId, activeDeal.id, contentText, input.attachment ?? null, input.channel],
+        [
+          input.tenantId,
+          activeDeal.id,
+          contentText,
+          input.attachment ?? null,
+          input.channel,
+          externalMsgId,
+          messageCreatedAtIso,
+        ],
       );
 
       if (existingOutbound) {
+        // Убеждаемся, что при повторном событии или дубле сделка и контакт гарантированно остаются на паузе
+        await tx.query(
+          `UPDATE deals
+           SET ai_paused_until = '9999-12-31 23:59:59+00'::timestamptz,
+               custom_fields = jsonb_set(
+                 COALESCE(custom_fields, '{}'::jsonb),
+                 '{ai_paused_reason}',
+                 to_jsonb($3::text),
+                 true
+               ),
+               updated_at = now()
+           WHERE tenant_id = $1 AND (id = $2 OR ($4::uuid IS NOT NULL AND contact_id = $4::uuid AND deleted_at IS NULL))`,
+          [input.tenantId, activeDeal.id, "messenger_takeover", contact.id],
+        );
+
         return {
           dealId: activeDeal.id,
           messageId: existingOutbound.id,
           pausedUntil: null,
+          inserted: false,
+          contentText,
+          createdAt: null as string | null,
         };
       }
 
-      const pauseMins = input.pauseMinutes ?? 30;
+      // При ответе оператора из нативного мессенджера (fromMe) ставим AI на бессрочную паузу (ручной перехват)
+      // до явного возобновления оператором («Снять с паузы» в CRM).
       const pauseRes = await tx.queryOne<{ paused_until: string }>(
         `UPDATE deals
-         SET ai_paused_until = CASE
-               WHEN ai_paused_until IS NOT NULL AND ai_paused_until > '2090-01-01'::timestamptz THEN ai_paused_until
-               ELSE now() + ($1 || ' minutes')::interval
-             END,
+         SET ai_paused_until = '9999-12-31 23:59:59+00'::timestamptz,
+             custom_fields = jsonb_set(
+               COALESCE(custom_fields, '{}'::jsonb),
+               '{ai_paused_reason}',
+               to_jsonb($3::text),
+               true
+             ),
              updated_at = now()
-         WHERE id = $2 AND tenant_id = $3
+         WHERE tenant_id = $1 AND (id = $2 OR ($4::uuid IS NOT NULL AND contact_id = $4::uuid AND deleted_at IS NULL))
          RETURNING ai_paused_until::text AS paused_until`,
-        [pauseMins.toString(), activeDeal.id, input.tenantId],
+        [input.tenantId, activeDeal.id, "messenger_takeover", contact.id],
       );
 
-      const msgRes = await tx.queryOne<{ id: string }>(
+      const mergedOutboundMetadata: Record<string, unknown> = {
+        ...(input.sourceMetadata ?? {}),
+        ...(externalMsgId ? { external_message_id: externalMsgId } : {}),
+      };
+
+      const msgRes = await tx.queryOne<{ id: string; created_at: Date | string }>(
         `INSERT INTO deal_messages
-           (tenant_id, deal_id, channel_account_id, source, direction, sender_name, content, channel, delivery_status, attachment, attachment_type)
-         VALUES ($1, $2, $3, 'manager', 'outbound', $4, $5, $6, 'sent', $7, $8)
-         RETURNING id`,
+           (tenant_id, deal_id, channel_account_id, source, direction, sender_name, content, channel, delivery_status, attachment, attachment_type, metadata, created_at)
+         VALUES ($1, $2, $3, 'manager', 'outbound', $4, $5, $6, 'sent', $7, $8, $9::jsonb, COALESCE($10::timestamptz, now()))
+         RETURNING id, created_at`,
         [
           input.tenantId,
           activeDeal.id,
@@ -1297,6 +1755,8 @@ export class CrmPipelineService {
           input.channel,
           input.attachment ?? null,
           input.attachmentType ?? null,
+          JSON.stringify(mergedOutboundMetadata),
+          messageCreatedAtIso,
         ],
       );
 
@@ -1304,13 +1764,53 @@ export class CrmPipelineService {
         dealId: activeDeal.id,
         messageId: msgRes?.id ?? null,
         pausedUntil: pauseRes?.paused_until ?? null,
+        inserted: Boolean(msgRes?.id),
+        contentText,
+        createdAt:
+          msgRes?.created_at instanceof Date
+            ? msgRes.created_at.toISOString()
+            : msgRes?.created_at
+              ? String(msgRes.created_at)
+              : null,
       };
     });
+
+    if (txResult.inserted && txResult.dealId && txResult.messageId) {
+      chatEventBus.emitChatEvent({
+        type: "message_created",
+        tenantId: input.tenantId,
+        dealId: txResult.dealId,
+        data: {
+          id: txResult.messageId,
+          deal_id: txResult.dealId,
+          dealId: txResult.dealId,
+          channel_account_id: nullIfBlank(input.channelAccountId),
+          source: "manager",
+          direction: "outbound",
+          sender_name: input.senderName ?? "Менеджер",
+          senderName: input.senderName ?? "Менеджер",
+          content: txResult.contentText ?? input.text,
+          channel: input.channel,
+          attachment: input.attachment ?? null,
+          attachmentType: input.attachmentType ?? null,
+          delivery_status: "sent",
+          created_at: txResult.createdAt ?? new Date().toISOString(),
+          createdAt: txResult.createdAt ?? new Date().toISOString(),
+        },
+        timestamp: new Date().toISOString(),
+      });
+    }
+
+    return {
+      dealId: txResult.dealId,
+      messageId: txResult.messageId,
+      pausedUntil: txResult.pausedUntil,
+    };
   }
 
   /** То же для уже существующего контакта — из его записи, а не из профиля. */
   private contactDisplayName(contact: ExistingContact): string {
-    const full = `${contact.first_name} ${contact.last_name}`.trim();
+    const full = [contact.first_name ?? "", contact.last_name ?? ""].filter(Boolean).join(" ").trim();
     return full === "" ? UNKNOWN_CONTACT_NAME : full;
   }
 
@@ -1319,6 +1819,72 @@ export class CrmPipelineService {
     tenantId: string,
     input: InboundMessageInput,
   ): Promise<ExistingContact | null> {
+    // Дедупликация и сопоставление контакта для MAX (по chat_id, peerUserId, chatThreadId, messenger_id, socials)
+    if (input.channel === "max" || input.peerUserId || input.chatThreadId) {
+      const maxIds: string[] = [];
+      if (input.chatId) maxIds.push(input.chatId.trim());
+      if (input.chatThreadId && !maxIds.includes(input.chatThreadId.trim())) maxIds.push(input.chatThreadId.trim());
+      if (input.peerUserId && !maxIds.includes(input.peerUserId.trim())) maxIds.push(input.peerUserId.trim());
+
+      for (const maxId of maxIds) {
+        if (!maxId) continue;
+        const byMax = await tx.queryOne<ExistingContact>(
+          `SELECT ${EXISTING_CONTACT_COLUMNS} FROM contacts
+           WHERE tenant_id = $1
+             AND deleted_at IS NULL
+             AND (
+               custom_fields->>'max_chat_id' = $2
+               OR custom_fields->>'max_user_id' = $2
+               OR messenger_id = $2
+               OR socials @> $3::jsonb
+             )
+           LIMIT 1`,
+          [tenantId, maxId, JSON.stringify([{ kind: "max", value: maxId }])],
+        );
+        if (byMax !== null) return byMax;
+      }
+
+      // Если контакт еще не найден, но канал MAX — пробуем определить телефон через нативный MaxTsAdapter или MaxBridgeService
+      if (input.channel === "max" && input.channelAccountId) {
+        try {
+          const accRow = await tx.queryOne<{ credentials: Record<string, unknown> | null }>(
+            `SELECT credentials FROM channel_accounts
+             WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL`,
+            [tenantId, input.channelAccountId],
+          );
+          const provider = String(accRow?.credentials?.provider ?? accRow?.credentials?.adapter ?? "");
+          if (provider === "native-ts" || provider === "ts") {
+            const { messagingRegistry } = await import("../messaging/messaging-registry.js");
+            const profileRes = await messagingRegistry
+              .getMaxTsAdapter()
+              .lookupProfileByUserId(tenantId, input.channelAccountId, input.peerUserId, input.chatId || input.chatThreadId);
+            if (profileRes.exists && profileRes.phone) {
+              const byMaxPhone = await this.findContactByPhone(tx, tenantId, profileRes.phone);
+              if (byMaxPhone !== null) return byMaxPhone;
+            }
+          } else {
+            const bridge = new MaxBridgeService();
+            const dialogsResp = await bridge.getPrivateDialogs({
+              botId: input.channelAccountId,
+              dialogLimit: 20,
+              messageLimit: 10,
+            });
+            if (dialogsResp.ok && Array.isArray(dialogsResp.dialogs)) {
+              const foundDialog = dialogsResp.dialogs.find(
+                (d) => (input.chatId && d.chatId === input.chatId) || (input.peerUserId && d.userId === input.peerUserId),
+              );
+              if (foundDialog && foundDialog.phone) {
+                const byDialogPhone = await this.findContactByPhone(tx, tenantId, foundDialog.phone);
+                if (byDialogPhone !== null) return byDialogPhone;
+              }
+            }
+          }
+        } catch {
+          // Игнорируем временные сетевые ошибки адаптера/бриджа
+        }
+      }
+    }
+
     if (input.senderTelegramChatId !== undefined && input.senderTelegramChatId.length > 0) {
       const byChatId = await tx.queryOne<ExistingContact>(
         `SELECT ${EXISTING_CONTACT_COLUMNS} FROM contacts
@@ -1326,11 +1892,31 @@ export class CrmPipelineService {
         [tenantId, Number(input.senderTelegramChatId)],
       );
       if (byChatId !== null) return byChatId;
+
+      // Если контакт с таким telegram_chat_id был ранее soft-deleted,
+      // но клиент снова написал нам — восстанавливаем контакт, чтобы не терять историю, телефон и не плодить дубликаты
+      const deletedContact = await tx.queryOne<{ id: string }>(
+        `SELECT id FROM contacts
+         WHERE tenant_id = $1 AND telegram_chat_id = $2 AND deleted_at IS NOT NULL
+         ORDER BY updated_at DESC LIMIT 1`,
+        [tenantId, Number(input.senderTelegramChatId)],
+      );
+      if (deletedContact) {
+        await tx.query(
+          `UPDATE contacts SET deleted_at = NULL, updated_at = now() WHERE id = $1 AND tenant_id = $2`,
+          [deletedContact.id, tenantId],
+        );
+        const restored = await tx.queryOne<ExistingContact>(
+          `SELECT ${EXISTING_CONTACT_COLUMNS} FROM contacts WHERE id = $1 AND tenant_id = $2`,
+          [deletedContact.id, tenantId],
+        );
+        if (restored) return restored;
+      }
     }
 
     // Дедупликация по telegram_username и соцсетям
-    if (input.profile?.username !== undefined && input.profile.username.length > 0) {
-      const clean = input.profile.username.replace(/^@/, "").trim();
+    const candidateUsername = (input.profile?.username || input.senderTelegramUsername || input.senderUsername)?.replace(/^@/, "").trim();
+    if (candidateUsername !== undefined && candidateUsername.length > 0) {
       const byUsername = await tx.queryOne<ExistingContact>(
         `SELECT ${EXISTING_CONTACT_COLUMNS} FROM contacts
          WHERE tenant_id = $1
@@ -1341,12 +1927,19 @@ export class CrmPipelineService {
              OR socials @> $4::jsonb
            )
          LIMIT 1`,
-        [tenantId, clean, JSON.stringify([{ value: `@${clean}` }]), JSON.stringify([{ value: clean }])],
+        [tenantId, candidateUsername, JSON.stringify([{ value: `@${candidateUsername}` }]), JSON.stringify([{ value: candidateUsername }])],
       );
       if (byUsername !== null) return byUsername;
     }
 
-    const phoneToSearch = input.senderPhone || extractPhoneNumber(input.text);
+    const verifiedLookupPhone =
+      extractPhoneNumber(input.senderPhone) || extractPhoneNumber(input.profile?.phone);
+    const phoneToSearch = MESSENGER_IDENTITY_CHANNELS.has(input.channel)
+      ? verifiedLookupPhone
+      : (verifiedLookupPhone ||
+          extractSelfPhoneFromText(input.text, {
+            selfFirstName: input.profile?.firstName || input.senderName,
+          }));
     if (phoneToSearch !== undefined && phoneToSearch !== null && phoneToSearch.length > 0) {
       const byPhone = await this.findContactByPhone(tx, tenantId, phoneToSearch);
       if (byPhone !== null) return byPhone;
@@ -1565,7 +2158,9 @@ export class CrmPipelineService {
     tx: TransactionClient,
     tenantId: string,
     contactId: string,
+    chatThreadId?: string,
   ): Promise<{ id: string } | null> {
+    const threadId = chatThreadId?.trim() || null;
     const row = await tx.queryOne<{
       id: string;
       stage_name: string;
@@ -1577,13 +2172,16 @@ export class CrmPipelineService {
        FROM deals d
        JOIN stages s ON s.id = d.stage_id
        WHERE d.tenant_id = $1
-         AND d.contact_id = $2
+         AND (
+           ($3::text IS NOT NULL AND d.chat_thread_id = $3)
+           OR (d.contact_id = $2 AND (d.status IS NULL OR d.status != 'duplicate'))
+         )
          AND d.deleted_at IS NULL
          AND s.is_won = false
          AND s.is_lost = false
-       ORDER BY d.created_at DESC
+       ORDER BY (CASE WHEN $3::text IS NOT NULL AND d.chat_thread_id = $3 THEN 0 ELSE 1 END), d.created_at DESC
        LIMIT 1`,
-      [tenantId, contactId],
+      [tenantId, contactId, threadId],
     );
 
     if (row && row.is_stale_first_contact) {

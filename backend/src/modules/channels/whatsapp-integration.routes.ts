@@ -8,6 +8,7 @@ import { CrmPipelineService } from "../crm/crm-pipeline.service.js";
 import { AgentPipelineService } from "../ai/agent-pipeline.service.js";
 import { ChatMediaService } from "../crm/chat/media.service.js";
 import { chatEventBus } from "../crm/chat/chat-events.js";
+import { messageTranslationService } from "../crm/translation/message-translation.service.js";
 import { getEnv } from "../../config/env.js";
 import { safeEqual } from "../../services/credentials-cipher.js";
 
@@ -66,6 +67,7 @@ export interface WhatsappHistorySyncParams {
   phone: string;
   senderName?: string;
   limit?: number;
+  preloadedRecords?: Array<Record<string, unknown>>;
   log?: FastifyBaseLogger;
 }
 
@@ -93,17 +95,20 @@ export async function syncWhatsappDialogHistory(params: WhatsappHistorySyncParam
 
   const remoteJid = params.phone.includes("@") ? params.phone : `${cleanPhone}@s.whatsapp.net`;
 
-  let records = await evolution.findMessages(instanceName, {
-    remoteJid,
-    offset: params.limit ?? 50,
-  });
+  let records = params.preloadedRecords;
+  if (!records) {
+    records = await evolution.findMessages(instanceName, {
+      remoteJid,
+      offset: params.limit ?? 50,
+    });
 
-  if (!records || records.length === 0) {
-    if (!params.phone.includes("@")) {
-      records = await evolution.findMessages(instanceName, {
-        remoteJid: `${cleanPhone}@lid`,
-        offset: params.limit ?? 50,
-      });
+    if (!records || records.length === 0) {
+      if (!params.phone.includes("@")) {
+        records = await evolution.findMessages(instanceName, {
+          remoteJid: `${cleanPhone}@lid`,
+          offset: params.limit ?? 50,
+        });
+      }
     }
   }
 
@@ -116,12 +121,15 @@ export async function syncWhatsappDialogHistory(params: WhatsappHistorySyncParam
     return tA - tB;
   });
 
+  let hasOutboundManager = false;
+
   await runWithTenantContext(params.tenantId, async () => {
     for (const item of list) {
       const msg = asRecord(item.message);
       if (!msg) continue;
       const key = asRecord(item.key);
       const isOutbound = asBoolean(key?.fromMe);
+      if (isOutbound) hasOutboundManager = true;
       const msgTimestamp = Number(item.messageTimestamp);
       const msgDate = msgTimestamp ? new Date(msgTimestamp * 1000) : new Date();
 
@@ -196,18 +204,21 @@ export async function syncWhatsappDialogHistory(params: WhatsappHistorySyncParam
 
       const source = isOutbound ? "manager" : "client";
       const direction = isOutbound ? "outbound" : "inbound";
+      const externalMsgId = typeof key?.id === "string" ? key.id : null;
 
       const existing = await queryOne<{ id: string }>(
         `SELECT id FROM deal_messages
          WHERE tenant_id = $1 AND deal_id = $2
            AND channel = 'whatsapp'
+           AND delivery_status <> 'failed'
            AND (
-             (attachment IS NOT NULL AND attachment = $3)
+             ($3::text IS NOT NULL AND metadata->>'external_message_id' = $3)
+             OR ($4::text IS NOT NULL AND attachment IS NOT NULL AND attachment = $4)
              OR (
-               content = $4
+               content = $5 AND direction = $6
                AND (
-                 created_at BETWEEN $5::timestamptz - interval '60 seconds' AND $5::timestamptz + interval '60 seconds'
-                 OR (direction = $6 AND created_at > now() - interval '2 minutes')
+                 (created_at >= $7::timestamptz - interval '12 hours' AND created_at <= $7::timestamptz + interval '12 hours')
+                 OR created_at >= now() - interval '24 hours'
                )
              )
            )
@@ -215,10 +226,11 @@ export async function syncWhatsappDialogHistory(params: WhatsappHistorySyncParam
         [
           params.tenantId,
           params.dealId,
-          attachmentUrl ?? null,
+          externalMsgId,
+          attachmentUrl,
           text,
-          msgDate.toISOString(),
           direction,
+          msgDate.toISOString(),
         ],
       );
 
@@ -229,8 +241,8 @@ export async function syncWhatsappDialogHistory(params: WhatsappHistorySyncParam
 
       const [inserted] = await query<{ id: string }>(
         `INSERT INTO deal_messages
-           (tenant_id, deal_id, channel_account_id, source, direction, sender_name, content, channel, delivery_status, attachment, attachment_type, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 'whatsapp', $8, $9, $10, $11)
+           (tenant_id, deal_id, channel_account_id, source, direction, sender_name, content, channel, delivery_status, attachment, attachment_type, metadata, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'whatsapp', $8, $9, $10, $11::jsonb, $12)
          RETURNING id`,
         [
           params.tenantId,
@@ -243,12 +255,20 @@ export async function syncWhatsappDialogHistory(params: WhatsappHistorySyncParam
           isOutbound ? "sent" : "received",
           attachmentUrl,
           attachmentType,
+          JSON.stringify(externalMsgId ? { external_message_id: externalMsgId } : {}),
           msgDate.toISOString(),
         ],
       );
 
       if (inserted) {
         insertedCount++;
+        if (!isOutbound && text) {
+          messageTranslationService.autoTranslateIfForeign({
+            tenantId: params.tenantId,
+            messageId: inserted.id,
+            content: text,
+          });
+        }
         chatEventBus.emitChatEvent({
           type: "message_created",
           tenantId: params.tenantId,
@@ -271,6 +291,22 @@ export async function syncWhatsappDialogHistory(params: WhatsappHistorySyncParam
           timestamp: new Date().toISOString(),
         });
       }
+    }
+
+    if (hasOutboundManager) {
+      await query(
+        `UPDATE deals
+         SET ai_paused_until = '9999-12-31 23:59:59+00'::timestamptz,
+             custom_fields = jsonb_set(
+               COALESCE(custom_fields, '{}'::jsonb),
+               '{ai_paused_reason}',
+               to_jsonb('messenger_takeover'::text),
+               true
+             ),
+             updated_at = now()
+         WHERE tenant_id = $1 AND id = $2`,
+        [params.tenantId, params.dealId],
+      );
     }
   });
 
@@ -413,6 +449,8 @@ async function handleWhatsappWebhook(request: FastifyRequest, reply: FastifyRepl
       text = isDocument ? "Документ" : isImage ? "Изображение" : "Вложение";
     }
 
+    const externalMessageId = typeof key?.id === "string" && key.id.trim().length > 0 ? key.id.trim() : undefined;
+
     if (fromMe) {
       await runWithTenantContext(account.tenant_id, () =>
         crm.processNativeOutbound({
@@ -425,7 +463,8 @@ async function handleWhatsappWebhook(request: FastifyRequest, reply: FastifyRepl
           senderName: "Менеджер",
           attachment: attachmentUrl,
           attachmentType: attachmentType,
-          pauseMinutes: 30,
+          externalMessageId,
+          pauseMinutes: 60,
         }),
       );
       continue;
@@ -446,6 +485,7 @@ async function handleWhatsappWebhook(request: FastifyRequest, reply: FastifyRepl
         attachment: attachmentUrl,
         attachmentType: attachmentType,
         deliveryStatus: attachmentUrl ? "received" : "neutral",
+        externalMessageId,
         profile: {
           firstName: pushName || undefined,
           phone: phoneE164,

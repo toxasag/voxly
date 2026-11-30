@@ -41,7 +41,13 @@ export type ChannelSlug = (typeof CHANNEL_SLUGS)[number];
  * только тарифными позициями маркетплейса, и `requireModule` к ним не
  * применялся.
  */
-export const MODULE_SLUGS = ["service_center", "finance", "ai_bots", ...CHANNEL_SLUGS] as const;
+export const MODULE_SLUGS = [
+  "service_center",
+  "finance",
+  "ai_bots",
+  "products_services",
+  ...CHANNEL_SLUGS,
+] as const;
 
 export type ModuleSlug = (typeof MODULE_SLUGS)[number];
 
@@ -86,6 +92,8 @@ export interface User {
   /** Глобальная платформенная роль; null у обычных пользователей CRM. */
   platform_role: PlatformRole | null;
   permissions: Permission[];
+  is_partner?: boolean;
+  tenant_is_partner?: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -96,7 +104,9 @@ export interface Tenant {
   slug?: string;
   plan: string;
   status: "trial" | "active" | "past_due" | "suspended";
+  is_partner?: boolean;
   parent_tenant_id?: string | null;
+  owner_partner_id?: string | null;
   auth_settings?: {
     require_telegram_auth: boolean;
     allow_password_auth?: boolean;

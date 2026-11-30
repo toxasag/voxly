@@ -1,3 +1,143 @@
+- **Added Commercial Proposals (KP) & Invoices on Deal Products/Services Tab (2026-11-27)**:
+  - `backend/src/db/migrations/0143_invoices_document_type.sql`, `backend/src/modules/finance/` (`finance.types.ts`, `invoices.service.ts`, `invoices.routes.ts`, `invoice-html.service.ts`, `invoice-pdf.service.ts`, `invoice-reminders.service.ts`), `backend/src/services/email.service.ts`: добавлен `document_type` (`'invoice' | 'proposal'`), нумерация КП с префиксом `КП`, отдельные шаблоны печати HTML и PDF для Коммерческого предложения (без банковского платёжного поручения и QR-оплаты, со сроком действия и примечаниями), фильтрация `GET /api/v1/invoices` по `deal_id` и `document_type` (раздел `/finance` по умолчанию показывает только счета, напоминания об оплате игнорируют КП), добавлена отправка PDF клиенту в MAX / Telegram / WhatsApp и на E-mail с PDF-вложением.
+  - `frontend/src/components/crm/deals/` (`DealDocumentsSection.tsx`, `GenerateDealDocumentModal.tsx`, `DealProductsServicesTab.tsx`), `frontend/src/lib/api/use-invoices.ts`: на вкладку «Услуги/Товары» сделки добавлен блок «Документы по сделке (КП и счета)» с кнопками «Сформировать КП» и «Сформировать счёт», печатью, скачиванием PDF, отправкой клиенту (мессенджеры и E-mail), конвертацией «Счёт из КП», выгрузкой в Контур.Эльбу, отметкой оплаты, редактированием и удалением.
+
+- **Fixed Orphaned/Duplicate Purchase Requests in CRM Deals (2026-11-27)**:
+  - `backend/src/modules/crm/deals/deals.service.ts`: `deleteDealItem` и `softDelete` теперь удаляют связанные не заказанные (`status = 'pending'`, `supplier_order_id IS NULL`) заявки в `purchase_requests` вместо оставления осиротевших записей с `deal_item_id = NULL`; `updateDealItem` синхронизирует количество (с учётом остатка склада), название, SKU, ед. изм. и закупочную цену связанной `pending`-заявки и возвращает актуальный статус заявки в DTO.
+  - `backend/src/modules/warehouse/warehouse.service.ts`: `createPurchaseRequest` дедуплицирует повторные запросы по одному `deal_item_id` (обновляет существующую `pending`-заявку вместо создания дубля).
+  - `frontend/src/components/crm/deals/DealProductsServicesTab.tsx`, `frontend/src/lib/api/use-warehouse.ts`, `frontend/src/app/(dashboard)/warehouse/page.tsx`: кнопка при дефиците «Добавить и в закупку» теперь добавляет товар в сделку и создаёт привязанную к `deal_item_id` заявку (убрано создание отвязных `deal_item_id = null` дублей); в блок «Заявки на закупку по этой сделке» добавлена кнопка удаления ожидающих заявок; ссылка «Открыть на складе» ведёт сразу на `/warehouse?section=purchases`; мутации заявок инвалидируют кэш сделок (`["deals"]`).
+
+- **Fixed Infinite Notifications Loop (429 Storm), DealDrawer Error State & Contact Creation UX (2026-11-27)**:
+  - `frontend/src/lib/notifications/use-inapp-notifications.ts`, `DealDrawer.tsx`, `crm/deals/[id]/page.tsx`: стабилизированы колбэки `markEntityRead` / `markOneRead` / `markAllRead` (зависимость от `mutation.mutate` вместо нестабильного объекта `mutation`), инвалидация `notifications` переведена с `onSettled` на `onSuccess`, добавлена `useRef`-дедупликация в `DealDrawer` и `crm/deals/[id]/page.tsx` — полностью устранён шторм ~6 000–12 000 req/min, вызывавший `HTTP 429 Rate limit exceeded`.
+  - `frontend/src/components/crm/deals/DealDrawer.tsx`: ошибка загрузки сделки (например `429`/сеть) больше не маскируется под «Сделка не найдена» — добавлен заголовок «Не удалось загрузить сделку» и кнопка «Повторить».
+  - `frontend/src/components/crm/deals/DrawerCreateContact.tsx`: убрана слепая запись `socials: max/whatsapp` и `channel: "max"` из номера телефона до ресёрча, заменены вводящие в заблуждение серые плейсхолдеры номера, добавлен debounce 350 мс на поиск дублей контактов.
+  - `frontend/src/components/crm/deals/DrawerCreateDeal.tsx`: убран дублирующийся вывод имени владельца рядом с `UserAvatar`.
+
+- **Fixed Local Datetime Double-Shift Across Finance, Warehouse & Repairs Forms (2026-11-26)**:
+  - `frontend/src/lib/utils.ts`: расширен `toLocalDateTimeInput` для `Date | string` и добавлен `localDateInputToIso` (сохраняет точное текущее время при выборе сегодняшней даты в `input[type="date"]` и локальный полдень для других дат).
+  - `CreateTransactionModal.tsx`, `EditTransactionModal.tsx`, `InvoiceCreateModal.tsx`, `InvoicePaymentModal.tsx`, `TransactionsTable.tsx`, `WarehouseIntakeDialog.tsx`, `IntakeModal.tsx`, `GenerateInvoiceModal.tsx`: убраны все `new Date().toISOString().slice(0, 16|10)`, вызывавшие двойной сдвиг времени на `-3 часа` (UTC вместо локальной таймзоны в `datetime-local`) и ночной сдвиг даты / `03:00` при `type="date"`.
+
+- **Added Paid & Due Summary Cards to Repairs Stats Bar (2026-11-26)**:
+  - `backend/src/modules/repairs/` (`repairs.service.ts`, `repairs.routes.ts`): `GET /api/v1/repairs` теперь возвращает в `meta` агрегаты `paidAmount`, `paidCount`, `unpaidAmount`, `unpaidCount` по всей отфильтрованной выборке с учётом итоговой стоимости наряда (работы + запчасти / `final_cost`, без отказных в «К оплате»).
+  - `frontend/src/lib/api/use-repairs.ts`, `frontend/src/app/(dashboard)/repairs/page.tsx`: в строку статистики `/repairs` добавлены карточки «Оплачено» и «К оплате» (сумма в ₽ + количество заказов) в единую 5-колоночную строку `md:grid-cols-5`.
+
+- **Synced Repair Order Part Retail Prices to Warehouse Cards (2026-11-26)**:
+  - `backend/src/modules/repairs/repairs.service.ts`: в `addPart` (с фоллбэком поиска товара по точному `name`, когда артикул пустой/`Б/А`) и `updatePart` (переведён в `withTenant` + `assertEditable`) добавлена синхронизация `warehouse_items.retail_price` при установке `retail_price > 0` в наряде (нулевая цена не затирает прайс склада).
+  - `frontend/src/lib/api/use-repairs.ts`: `useCreatePart`, `useUpdatePart` и `useDeletePart` теперь инвалидируют `["warehouse"]`, чтобы `/warehouse` и автодополнение запчастей сразу показывали обновлённые цены и остатки.
+  - `frontend/src/components/repairs/detail/PartsTable.tsx`: добавлено инлайн-редактирование розничной цены прямо в таблице запчастей наряда с сохранением в наряде и на складе.
+  - `frontend/src/components/warehouse/WarehouseIntakeDialog.tsx`: при оприходовании по заказу поставщику сохраняется существующая `retailPrice` товара со склада вместо принудительной перезаписи формулой `закупка × 1.4`.
+
+- **Added Multi-Select Bulk Service Addition in Repair Order Work Items (2026-11-26)**:
+  - `backend/src/modules/repairs/` (`repairs.types.ts`, `repairs.service.ts`, `repairs.routes.ts`): добавлен транзакционный эндпоинт `POST /api/v1/repairs/:id/works/batch` (`createWorksBatchSchema`, `addWorksBatch`) для пакетного добавления до 100 услуг с дедупликацией по названию/цене и однократным пересчётом стоимости наряда и бюджета сделки.
+  - `frontend/src/lib/api/use-repairs.ts`: добавлен хук `useCreateWorksBatch()`.
+  - `frontend/src/components/repairs/detail/WorkItemsTable.tsx` и `ServiceCatalogDialog.tsx`: реализован мультивыбор услуг чекбоксами прямо в выпадающем каталоге «Выполненные работы» (с «Выбрать все» / «Снять все», счётчиком количества в списке, панелью редактирования выбранных услуг и пакетной кнопкой «Добавить выбранные (N)») и в модальном окне «Справочник услуг».
+
+- **Fixed MAX Phone Auth Captcha Handling & QR Fallback UX (2026-11-26)**:
+  - Диагностировано на живом WebSocket MAX (`wss://api.oneme.ru/websocket`): отправка SMS через `opcode 17 (START_AUTH)` требует `captchaToken` от VK Captcha (`opcode 224` → `https://id.vk.ru/not_robot_captcha?domain=web.max.ru...`), которая жёстко ограничена заголовком `Content-Security-Policy: frame-ancestors web.max.ru ...` и возвращает `captcha.validation-failed` («Проверка не пройдена, попробуйте ещё раз») вне домена `web.max.ru`.
+  - `max-native-auth.service.ts`: добавлены `language: "ru"` в `START_AUTH`, извлечение `callOutParams.trackId` и понятная ошибка `MAX_CAPTCHA_REQUIRED` вместо «Проверка не пройдена».
+  - `ConnectMaxModal.tsx`: добавлено предупреждение о капче VK в SMS-вкладке, кнопка быстрого перехода к QR-коду при `MAX_CAPTCHA_REQUIRED` и корректный перезапуск QR без сброса выбранного провайдера при переключении вкладок.
+
+- **Fixed MAX Forwarded Multi-Photo Ingestion & `.bin` Media Serving (2026-11-26)**:
+  - `mime.utils.ts`, `media.service.ts`, `app.ts`: добавлено определение MIME по magic bytes (`detectMimeFromBuffer` / `detectMimeFromFileHeader`), замена заглушки `file.bin` на реальное расширение (`.webp`, `.jpg`, `.png`, `.mp4`, `.ogg`) при сохранении и корректный `Content-Type` / `inline` на `GET /uploads/:filename` даже для уже сохранённых legacy `_file.bin` вложений (ранее блокировались браузером из-за `X-Content-Type-Options: nosniff` + `application/octet-stream`).
+  - `MaxTsAdapter.ts`, `max-attachments.ts`, `messaging-registry.ts`, `max-integration.routes.ts`, `crm-pipeline.service.ts`: обход вложенных `FORWARD`-ссылок MAX и сохранение **всех** вложений сообщения (`[0..N]` вместо одного `attachments[0]`) с ключами `msgId` / `${msgId}:att:${idx}`, метаданными `is_forwarded` / `external_attachment_id` и защитой текстовой дедупликации от коллизий при разных `external_message_id`.
+  - `CrmChatView.tsx`: исправлено чтение токена в `getAuthTokenForUrl()` через `readAccessToken()` (`getvoxly_auth_token` вместо несуществующего `getvoxly_access_token`) и добавлен `ChatImageAttachment` с fallback-ссылкой при ошибке загрузки.
+
+- **Fixed MAX Phone Resolution & Third-Party Phone Protection (2026-11-26)**:
+  - `channel-identity.ts` & `crm-pipeline.service.ts`: добавлены `isThirdPartyPhoneContext` / `extractSelfPhoneFromText`; входящий пайплайн для `max` и `whatsapp` больше не подставляет чужие телефоны из текста переписки (например, контакты монтажников/водителей) в `contacts.phone`, не объединяет по ним контакты в `findContact` и не запускает по ним обогащение.
+  - `MaxTsAdapter.ts` & `messaging-registry.ts`: кеш `contactCache` разделён по `${channelAccountId}:${userId}`, `lookupContactInfo` возвращает раздельные `firstName`/`lastName` и дозапрашивает `CONTACT_INFO (32)` при отсутствии телефона, добавлен `lookupProfileByUserId` (с проверкой `CHAT_INFO (48)`), а `persistSessionUpdate` сохраняет собственный телефон аккаунта в `credentials`.
+  - `enrichment.service.ts`, `max-identity.ts`, `max-integration.routes.ts`, `channel-history-sync.service.ts`: `CrmEnrichmentService` и синк истории MAX теперь определяют телефон и пустую фамилию клиента по `max_user_id`/`max_chat_id` через активные аккаунты тенанта даже при скрытом поиске по номеру (`46`) или пустом `contacts.phone`.
+
+- **Fixed `/integrations/max` History Sync & Direct Link UI (2026-11-26)**:
+  - `channel-history-sync.service.ts`: удалён несуществующий фильтр `deleted_at IS NULL` у таблицы `pipelines` (исправляло ошибку `column "deleted_at" does not exist` при синке истории MAX); добавлена изоляция ошибок отдельных контактов (например, контактов-поставщиков) в MAX-цикле.
+  - `ChannelAccountLinksCard.tsx`, `ChannelAccountsTable.tsx`, `use-max-auth.ts`: в блоке `Прямая ссылка (Direct Link)` на странице MAX заменена ошибочная метка `MTProto` на `MAX Web` / `Переход в профиль MAX`, добавлен вывод причины при ошибке синка, переключение disabled → connected при наличии `credentials` и остановка polling при `status === "error"`.
+
+### Improved · Двухэтапная переработка интеграции личных аккаунтов MAX и нативный клиент `web.max.ru` (2026-11-26)
+
+- **Wave 1 (`max-bridge` & Session Resilience)**:
+  - Сервис `apps/max-bridge` перенесён в единый репозиторий GETVOXLY (`Dockerfile`, `src/main.py`, `requirements.txt`), добавлена сборка в `docker-compose.yml` и шаг обновления в `scripts/deploy.sh` / `scripts/remote-build.sh`.
+  - В `apps/max-bridge/src/main.py` реализован `VoxlyWebClient(WebClient)` с `relogin=False` (запрет тихого удаления `web.db` при временных сбоях; сброс только при фатальных `login.token`/`login.blocked`/`login.flood`/`user.not.found`), закрытием временного `pending-*` `WebClient` до переноса в `{bot_id}/`, стабильным `device_id`/`user_agent`, автообновлением QR и ограниченным ожиданием 2FA.
+  - В `channel_accounts.credentials` сохраняется AES-256-GCM бэкап `encrypted_session`, `/api/internal/max/bots/active` отдаёт неудалённые аккаунты для восстановления на старте, добавлен двусторонний синк статусов (`POST /bots/status`) и ручная проверка сессии (`POST /accounts/:id/check`, `AUTH_MANAGED_CHANNELS`, `supportsSessionCheck` в `ChannelAccountsTable.tsx`).
+- **Wave 2 (`native-ts` `MaxTsAdapter` по протоколу `web.max.ru`)**:
+  - Реализован `backend/src/modules/messaging/adapters/max/max-protocol.ts`: бинарный framing `ver=10` (10B BE header), MessagePack с поддержкой `BigInt` (`ext type 1`), LZ4-блочная компрессия (`MFLIMIT=12`, `LASTLITERALS=5`) и zstd-декомпрессия.
+  - Переработан `MaxTsAdapter.ts` (`MaxCommand`/`MaxOpcode`): `SessionInit (6)`, `LOGIN (19)`/`AUTH_CONFIRM (23)`, `cmd=1` ACK для `1`/`128`/`137`, дедупликация `lastInSeq`, 35s read-timeout, jittered reconnect backoff, `cmd=2` retry queue, фото/файловый upload (`80`/`87`/`136`), `getPrivateDialogs`, `downloadMedia`, `lookupProfileByPhone (46)`, управление сессиями (`96`/`97`) и безопасный резолв `userId -> XOR chatId`.
+  - Добавлен `max-native-auth.service.ts` (нативный QR `288`/`289`/`291`, резервный вход по телефону/SMS/звонку `17`/`18`/`294` и 2FA `115`), маршруты `/auth/phone/*`, `/accounts/:id/sessions`, `/accounts/:id/sessions/close-others`, `/accounts/:id/provider` и UI выбора провайдера/входа по телефону и управления сессиями в `ConnectMaxModal.tsx` и `ChannelAccountsTable.tsx`.
+
+### Improved · Сквозная серверная сортировка, cross-page выбор «Выбрать все N» и пагинация таблиц (2026-11-26)
+
+- **Unified Server-Side Sorting & SQL Indexes**: Добавлен общий модуль `backend/src/lib/table-query.ts` (`buildSortOrderBy` со строгим whitelist колонок, `NULLS LAST` на `LOWER(NULLIF(BTRIM(...), ''))`, детерминированный tie-breaker `id DESC`) и миграция `0141_table_sorting_indexes.sql`. Серверная сортировка охватывает все фильтрованные данные в Складе (номенклатура по FIFO-себестоимости `COALESCE(fifo.fifo_cost_price, i.cost_price, 0)`, партии, заявки, заказы поставщикам, движения), CRM (контакты, компании, задачи, сделки), Ремонтах, Финансах (операции, счета), Услугах и Системных логах; при смене сортировки страница сбрасывается на `page = 1`. `RecordTable` поддерживает `serverSort` с отключением локального `.sort()`.
+- **Cross-Page Multi-Selection (`excluded_ids` + active filters)**: Добавлен хук `frontend/src/lib/hooks/use-table-selection.ts` и обновлён `TableBulkBar` (поддержка счётчика `Выбрано X из N` при исключениях). Унифицирован контракт `mode: "ids" | "all"`, `excluded_ids`, `filters` (включая `tasks.service.ts` и `deals.service.ts` с фильтром по активному срезу `preset` и поиску, Склад с экспортами/массовым редактированием/заявками/удалением, Ремонты и Финансы/Счета).
+- **Server Pagination**: Устранены захардкоженные лимиты (`limit: 25` в Ремонтах, `limit: 100` в Финансах, `limit: 200` в Задачах, обрезка таблиц Складом/Сделками/Услугами) — подключён `WarehousePagination` (25–250 строк) и серверные мета-счётчики (`presetCounts`, `inProgressCount`, `readyCount`).
+
+### Improved · Плавный автоскролл при печати и замедление набора в виджете (2026-11-24)
+
+- **Sticky Auto-Scroll During Typing**: В React-виджете (`ChatWidget.tsx`) и standalone embed-скрипте (`widget.js`, `widget-script.ts`) внедрена sticky-логика прокрутки на каждом тике посимвольной печати (`typeWriter` / `typeNextChar`). Сообщение больше не сползает под поле ввода, удерживая нижний край над полем ввода; при ручном чтении истории пользователем вверх (>100px) автоскролл не перехватывает экран до отправки нового сообщения или возврата к низу.
+- **2x Slower Realistic Typing Speed**: Скорость печати замедлена в 2 раза — интервал между символами увеличен с 12 мс до 24 мс синхронно во всех компонентах (`ChatWidget.tsx`, `WidgetSettings.tsx`, `widget/page.tsx`, `widget.js`, `widget-script.ts`). Обновлены пресеты скорости в настройках: 48 мс («Плавная»), 24 мс («Норм»), 12 мс («Быстрая»).
+
+### Changed · Единые модалки создания товаров и услуг из /warehouse во всех модулях (2026-11-27)
+
+- **Unified Item Creation (`CreateItemModal`)**: Все точки создания нового товара — заказ поставщику (`CreateSupplierOrderModal`), карточка наряда (`PartAddModal` в `/repairs/[id]`) и карточка сделки CRM (`DealProductAddModal` в `/crm/deals/[id]`) — переведены на единую каноническую модалку `CreateItemModal` из `/warehouse` (с полными полями: Наименование, Артикул/SKU, Бренд, Категория, Подходит к моделям, Ед. изм., Мин. остаток, Себестоимость, Розничная цена) и автоматической привязкой созданного `warehouse_item_id`.
+- **Unified Service Creation (`CreateOrEditServiceModal`)**: Все точки создания новой услуги — диалог справочника (`ServiceCatalogDialog`), таблица работ наряда (`WorkItemsTable`) и вкладка сделок (`DealProductsServicesTab`) — переведены на единую каноническую модалку `CreateOrEditServiceModal` из `/warehouse` (Наименование, Описание, Базовая цена, Ед. измерения, Длительность) с синхронной инвалидацией кэшей `/services` и `/repairs/catalog/services`.
+
+### Fixed · Модалка заказа поставщику: автозаполнение по ИНН и создание товара (2026-11-27)
+
+- **INN Lookup for New Suppliers**: В `CreateSupplierOrderModal.tsx` и `EditSupplierOrderModal.tsx` в блоке создания нового контрагента-поставщика добавлен автоматический поиск реквизитов через `GET /api/v1/crm/companies/lookup-inn` при вводе 10/12 цифр ИНН и кнопка «Заполнить по ИНН» с сохранением названия, КПП, ОГРН и юридического адреса.
+- **Deduplicated Add Item Button**: В `CreateSupplierOrderModal.tsx` удалена дублирующая кнопка `+ Добавить товар` в шапке таблицы позиций, оставлена единственная кнопка `+ Добавить ещё одну позицию`.
+- **Inline Warehouse Item Creation**: HTML `<datalist>` заменён на интерактивный комбобокс поиска по номенклатуре (название/артикул, остаток, закупочная цена) с формой быстрого создания нового товара в базе склада (`POST /api/v1/warehouse/items`) и мгновенной привязкой `itemId`; в `useCreateWarehouseItem` исправлена инвалидация префикса `["warehouse", "items"]`.
+
+### Added · Частичное оприходование заказов поставщикам и Landed Cost (2026-11-24)
+
+- **Partial Receiving & Receipt History**: Добавлена миграция `0137_supplier_order_partial_receipts_and_landed_cost.sql` (`supplier_order_items.received_quantity`, таблицы `supplier_order_receipts`, `supplier_order_receipt_items`, `supplier_order_receipt_costs` с RLS, поля себестоимости в `warehouse_batches` и флаг `is_capitalized_cost` в `transactions`). При приёмке можно указывать фактическое количество по каждой строке (`0 <= qty <= remaining`, серверная блокировка `FOR UPDATE`), заказ получает статус «Частично оприходован» (`partially_received`) с прогрессом `Принято X из Y` и кнопкой «Доприходовать», а история всех приёмок хранится в карточке заказа.
+- **Landed Cost Allocation into FIFO Batches**: Добавлена чистая утилита распределения доп. расходов (`backend/src/modules/warehouse/landed-cost.utils.ts` и клиентский предпросмотр `frontend/src/lib/warehouse/landed-cost.ts`) с методами `by_value` (по умолчанию), `by_quantity` и `manual`, с точностью до копейки и отнесением остатка округления на последнюю активную строку. Итоговая цена единицы (`base_purchase_price + unit_landed_cost`) записывается в `warehouse_batches.purchase_price`, автоматически прокидываясь в FIFO-списание нарядов (`/repairs`), сделки CRM, оценку склада и COGS.
+- **Finance & P&L Consistency (No Double Counting)**: Каждый доп. расход (доставка, курьер и др.) создаёт отдельную расходную операцию в `/finance` со списанием со счёта, выбранной статьёй расхода, `created_by` и флагом `is_capitalized_cost = true`. Отчёт P&L (`FinanceService.pnl`, `ProfitLossView.tsx`) исключает капитализированные расходы из операционных и выводит их справочно в `capitalizedCosts`, исключая двойной учёт с FIFO COGS.
+
+### Fixed · Связка Склад ↔ Финансы: автокатегория «Закупка запчастей» и автор операции (2026-11-24)
+
+- **Auto-Category for Supplier Orders**: При оплате заказа поставщику (`paySupplierOrder`, `createReceiptFromSupplierOrder`) и при оприходовании с расходом (`intakeBatch`, `intakeDocument`) расходная операция автоматически получает `category_id` и `category_name` категории «Закупка запчастей» (существующей категории тенанта либо создаваемой автоматически), а также `supplier_order_id` и `repair_order_id`.
+- **Transaction Author Preservation**: Исправлена запись `created_by` при оплате заказа поставщику, переводах между счетами, дублировании и редактировании операций (`updateTransaction` возвращает `createdById`/`createdByName` и восстанавливает пустого автора).
+- **Bidirectional Warehouse ↔ Finance Consistency**: Удаление расходной операции в `/finance` откатывает статус связанного заказа поставщику из `paid` в `pending_payment`; отмена/удаление оплаченного заказа мягко удаляет проводку и пересчитывает баланс кассы; добавлена двусторонняя инвалидация кэшей TanStack Query и миграция-бэкфилл `0135`.
+
+### Added · Персистентность фильтров на страницах ремонтов и сделок (2026-11-24)
+
+- **Shared Persisted Filters Hook**: Добавлен хук `usePersistedFilters` (`frontend/src/lib/hooks/use-persisted-filters.ts`) с изоляцией `localStorage` по `tenant:userId:page`, приоритетом явных URL-параметров, безопасной SSR-гидрацией, защитой от битых/устаревших значений и сохранением сторонних параметров URL (`?record=`, `?dealId=`).
+- **Repairs (`/repairs`)**: Статус, фильтр оплаты и поиск сохраняются между переходами и перезагрузкой; запрос `useRepairs` ожидает гидрации фильтров без лишнего дефолтного рефетча; добавлена кнопка «Сбросить» и очистка поиска.
+- **CRM Deals (`/crm/deals`)**: Срез («Все сделки», «В работе», «Крупные», «Успешные»), воронка, поиск и сортировка сохраняются между переходами и F5 с защитой от удалённого `pipelineId` и кнопкой «Сбросить».
+
+### Fixed · Бессрочная пауза AI при ответе с телефона и пауза по кнопке в CRM (2026-11-24)
+
+- **Indefinite Native Takeover Pause**: При ответе оператора с телефона (WhatsApp, Telegram, MAX) в `processNativeOutbound` и `telegram-bot-integration` выставляется бессрочная пауза (`ai_paused_until = '9999-12-31'`) с причиной `messenger_takeover` на все активные сделки контакта. AI-агент не возобновляет ответы, пока оператор явно не нажмет «Снять с паузы» в интерфейсе.
+- **Explicit Button Pause in System**: В `CrmChatView.tsx` удален автоматический вызов паузы `handleInputActivity` при фокусе или наборе текста в `TelegramComposer`. Открытие чата в веб-CRM не ставит автопаузу; пауза включается исключительно по клику на кнопку «Пауза».
+- **Accurate AI Status & Manual Takeover**: В `deal-messaging.service.ts` метод `getAiStatus` возвращает `status: 'paused'` и `isPaused: true` для причин `messenger_takeover` и `manual_takeover` вне зависимости от даты. Ручная пауза в CRM и отправка исходящих сообщений через CRM переводят диалог в режим ручного перехвата.
+- **Migration of Active Deals**: Все 30 активных сделок MPRO, находившиеся в режиме ручного перехвата, переведены на бессрочную паузу до явного снятия оператором.
+
+### Fixed · Каскадное удаление сообщений чата при soft-delete сделок и точный подсчёт CRM (2026-11-24)
+
+- **Cascade Deal Messages Cleanup**: Создана миграция 0131 и триггер `trg_deals_soft_delete_messages`: при soft-delete сделки (`deleted_at = now()`) все сообщения переписок (`deal_messages`) автоматически каскадно удаляются. Удалены 1082 осиротевших сообщения удалённых сделок.
+- **Accurate CRM Knowledge Stats**: `getCrmStats` считает только неудалённые сделки (`d.deleted_at IS NULL`) и реальные сообщения мессенджеров (`dm.channel != 'system'`), поддерживая изоляцию по привязанным каналам агента (`agent_id`).
+- **Cascade Deletion in Services**: В `deals.service.ts`, `contacts.service.ts` и `companies.service.ts` реализовано каскадное удаление связанных сделок и их сообщений чата при удалении контакта или компании.
+- **Multi-Messenger Labeling**: В `synthesizeFromCrm` добавлена поддержка и явная маркировка всех каналов мессенджеров (Telegram, WhatsApp, MAX, онлайн-чат).
+
+### Added · Каскадный роутер NoirLight, Паспорт компании и изоляция каналов MPRO (2026-11-24)
+
+- **NoirLight Cascading Router**: Добавлены модели `glm-4.5`, `qwen3.8-27b`, `glm-5.3`, `qwen-omni-plus`, `nemotron-super` с провайдером NoirLight и мгновенным каскадным переходом между ними и Google Gemini (`gemini-3.5-flash`, `gemini-3.5-flash-lite`).
+- **Company Profile Summary (Human-in-the-Loop)**: Создана миграция 0130 (`company_profile_summary`, `company_profile_approved`). LLM синтезирует эталонный паспорт компании из базы знаний/сайта; утвержденный пользователем паспорт внедряется в системный промпт через `<approved_company_profile>` с наивысшим приоритетом над сырыми чанками RAG.
+- **Simplified Bot Onboarding**: Упрощено создание нового AI-бота до 3-4 ключевых полей (Название, Сайт, Имя консультанта с синхронизацией из виджета, Модель) с возможностью раскрыть расширенную конфигурацию.
+- **MPRO Multi-Messenger Regional Isolation**: Созданы изолированные агенты для WhatsApp Пхукет (`+66827612885`) и Бали (`+62881037492717`) с фильтрацией CRM-сообщений при синтезе базы знаний.
+
+### Added · Кнопка редактирования услуг в справочнике (2026-11-23)
+
+- **Edit Service Button & Modal**: В диалоговом окне «Справочник услуг» (`ServiceCatalogDialog.tsx`), `ServiceItem.tsx` и странице `/services` добавлена кнопка «Редактировать» с модальным окном изменения наименования, цены, единиц измерения и описания услуги.
+- **Backend PUT Endpoint**: В `services.routes.ts` и `repairs.routes.ts` зарегистрирован метод `PUT /api/services/:id` и `PUT /catalog/services/:id` с валидацией входных данных и обновлением каталога.
+- **Client Cache Synchronization**: Хук `useUpdateService` вызывает `PUT /api/services/:id` и автоматически инвалидирует кеши справочников для синхронного обновления карточек и нарядов.
+- **Components & Routing**: Созданы компоненты `ServiceItem`, `ServiceList`, `EditServiceModal`, shadcn-совместимый `Button`, а также страница `app/(dashboard)/services/page.tsx` с роутом `/services`.
+
+### Added · Склад и наряды на ремонт: статус резерва и закупки (2026-11-23)
+
+- **Warehouse Items Status**: В `GET /api/v1/warehouse/items` добавлены поля `reserved`, `status` и `stockStatus` (`"reserved" | "in_stock" | "out_of_stock"`).
+- **Bulk Purchase Requests**: Добавлен эндпоинт `POST /api/v1/purchase-requests` с поддержкой массива `itemIds` для создания заявок на закупку.
+- **Floating Action Bar**: На странице `/warehouse` добавлена кнопка «Сформировать заявку» для выбранных позиций со статусом резерва или дефицитом.
+- **Sorting in Warehouse**: Интерактивная сортировка таблицы склада по каждому из 9 заголовков с сохранением направления.
+- **PartsTable Out-of-Stock**: В таблице запчастей карточки ремонта `/repairs/[id]` добавлен бейдж «Нет в наличии» и действие «Отметить для заказа» / «В закупке».
+
 ### Added · Security notifications — пароль изменён (2026-10-28)
 
 Добавлен брендированный `sendPasswordChangedEmail`. Уведомление отправляется
@@ -4170,6 +4310,10 @@ UI-диалогам. Все проверки `tsc --noEmit` проходят с 
 
 ### Fixed
 
+- **Дедупликация заявок с сайта и скрытие дубликатов сделок в воронке**:
+  - `sites.service.ts`: при повторных отправках форм с сайта для одного и того же контакта (по номеру телефона/email) проверяется наличие активной открытой сделки в воронке; заявка прикрепляется к существующей сделке (обогащение описания, сообщение в чат сделки, таймлайн) вместо генерации дублирующей карточки в канбане.
+  - `deals.service.ts`: методы `list`, `kanban` и `kanbanStage` фильтруют сделки с `status = 'duplicate'`.
+  - Миграция `0128`: автоматическое объединение дублирующих сделок vertexsiam и Tilda test.
 - **Дублирующийся мок-набор прав** в `lib/context/tenant.tsx`, который питал
   `Sidebar`/`Header` независимо от реальных прав из `/auth/*`, удалён.
   Теперь навигация и фильтры модулей отражают фактические права пользователя.

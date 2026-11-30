@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { toIso, toIsoOrNull } from "../../../lib/date.utils.js";
 
 // ---------------------------------------------------------------------------
 // Validation schemas
@@ -26,6 +27,8 @@ export const createDealSchema = z.object({
   owner_id: optionalUuid,
   source_widget_id: optionalUuid,
   close_date: optionalDate,
+  chat_thread_id: z.string().optional(),
+  status: z.string().optional(),
   custom_fields: z.record(z.unknown()).optional(),
   source_metadata: z.record(z.unknown()).optional(),
 });
@@ -41,10 +44,13 @@ export const updateDealSchema = z.object({
   owner_id: optionalUuid,
   source_widget_id: optionalUuid,
   close_date: optionalDate,
+  chat_thread_id: z.string().optional(),
+  status: z.string().optional(),
   position: z.number().optional(),
   custom_fields: z.record(z.unknown()).optional(),
   source_metadata: z.record(z.unknown()).optional(),
   closed_at: z.string().datetime().optional().or(z.literal("")),
+  created_at: z.string().datetime({ offset: true }).or(z.string().datetime()).optional().or(z.literal("")),
 });
 
 export const moveDealStageSchema = z.object({
@@ -123,6 +129,8 @@ export interface DealRow {
   position: number;
   closed_at: Date | string | null;
   lead_notified_at?: Date | string | null;
+  chat_thread_id?: string | null;
+  status?: string;
   created_at: Date | string;
   updated_at: Date | string;
   /**
@@ -143,6 +151,12 @@ export interface DealRow {
   contact_email?: string | null;
   contact_job_title?: string | null;
   contact_is_personal?: boolean | null;
+  contact_socials?: Array<{ kind: string; value: string }> | null;
+  contact_channel?: string | null;
+  contact_telegram_username?: string | null;
+  contact_whatsapp?: string | null;
+  source_channel?: string | null;
+  source_channel_label?: string | null;
   owner_name?: string | null;
   latest_note_body?: string | null;
   tasks_count?: string | number | null;
@@ -170,6 +184,8 @@ export interface DealDTO {
   position: number;
   closedAt: string | null;
   leadNotifiedAt?: string | null;
+  chatThreadId?: string | null;
+  status?: string;
   createdAt: string;
   updatedAt: string;
   /** Денормализованные подписи связей для таблицы и канбана. */
@@ -183,20 +199,18 @@ export interface DealDTO {
   contactEmail?: string | null;
   contactJobTitle?: string | null;
   contactIsPersonal?: boolean;
+  contactSocials?: Array<{ kind: string; value: string }>;
+  contactChannel?: string | null;
+  contactTelegramUsername?: string | null;
+  contactWhatsapp?: string | null;
+  sourceChannel?: string | null;
+  sourceChannelLabel?: string | null;
   ownerName: string | null;
   latestNote: string | null;
   tasksCount?: number;
   pendingTasksCount?: number;
   nextTaskTitle?: string | null;
   nextTaskDueDate?: string | null;
-}
-
-function toIso(value: Date | string): string {
-  return value instanceof Date ? value.toISOString() : value;
-}
-
-function toIsoOrNull(value: Date | string | null): string | null {
-  return value === null ? null : toIso(value);
 }
 
 /** `DATE` из pg приходит объектом Date; наружу отдаём только календарную часть. */
@@ -231,6 +245,8 @@ export function toDealDTO(row: DealRow): DealDTO {
     position: Number(row.position),
     closedAt: toIsoOrNull(row.closed_at),
     leadNotifiedAt: toIsoOrNull(row.lead_notified_at ?? null),
+    chatThreadId: row.chat_thread_id ?? null,
+    status: row.status ?? "active",
     createdAt: toIso(row.created_at),
     updatedAt: toIso(row.updated_at),
     companyName: row.company_name ?? null,
@@ -243,6 +259,12 @@ export function toDealDTO(row: DealRow): DealDTO {
     contactEmail: row.contact_email || null,
     contactJobTitle: row.contact_job_title || null,
     contactIsPersonal: Boolean(row.contact_is_personal),
+    contactSocials: Array.isArray(row.contact_socials) ? row.contact_socials : [],
+    contactChannel: row.contact_channel || null,
+    contactTelegramUsername: row.contact_telegram_username || null,
+    contactWhatsapp: row.contact_whatsapp || null,
+    sourceChannel: row.source_channel || null,
+    sourceChannelLabel: row.source_channel_label || null,
     ownerName: row.owner_name ?? null,
     latestNote: row.latest_note_body ?? null,
     tasksCount: Number(row.tasks_count ?? 0),
@@ -260,7 +282,15 @@ export function toDealDTO(row: DealRow): DealDTO {
  * причину в `delivery_error`: неотправленное сообщение обязано отличаться в
  * таймлайне от отправленного, иначе менеджер ждёт ответа на то, что не ушло.
  */
-export const deliveryStatusSchema = z.enum(["neutral", "pending", "sent", "failed", "received"]);
+export const deliveryStatusSchema = z.enum([
+  "neutral",
+  "pending",
+  "sent",
+  "delivered",
+  "read",
+  "failed",
+  "received",
+]);
 export type DeliveryStatus = z.infer<typeof deliveryStatusSchema>;
 
 export interface AudioTranscriptMetadata {
@@ -281,9 +311,19 @@ export interface DocumentInfoMetadata {
   error?: string;
 }
 
+export interface MessageTranslationMetadata {
+  ru?: string;
+  source_lang?: string;
+  translated_at?: string;
+  [lang: string]: string | undefined;
+}
+
 export interface DealMessageMetadata {
   transcript?: AudioTranscriptMetadata;
   document_info?: DocumentInfoMetadata;
+  translations?: Record<string, string>;
+  translation?: MessageTranslationMetadata;
+  detected_lang?: string;
   [key: string]: unknown;
 }
 
@@ -302,6 +342,8 @@ export interface DealMessageRow {
   metadata?: Record<string, unknown> | null;
   delivery_status: string;
   delivery_error: string | null;
+  delivered_at?: Date | string | null;
+  read_at?: Date | string | null;
   created_at: Date | string;
 }
 
@@ -319,6 +361,8 @@ export interface DealMessageDTO {
   metadata: DealMessageMetadata;
   deliveryStatus: DeliveryStatus;
   deliveryError: string | null;
+  deliveredAt?: string | null;
+  readAt?: string | null;
   createdAt: string;
 }
 
@@ -343,6 +387,8 @@ export function toDealMessageDTO(row: DealMessageRow): DealMessageDTO {
     metadata: (row.metadata as DealMessageMetadata) ?? {},
     deliveryStatus: toDeliveryStatus(row.delivery_status),
     deliveryError: row.delivery_error,
+    deliveredAt: row.delivered_at ? toIso(row.delivered_at) : null,
+    readAt: row.read_at ? toIso(row.read_at) : null,
     createdAt: toIso(row.created_at),
   };
 }
@@ -453,4 +499,105 @@ export interface DealContactHistoryDTO {
   otherDeals: DealOtherDealItemDTO[];
   timeline: DealContactTimelineItemDTO[];
 }
+
+export const createDealItemSchema = z.object({
+  item_type: z.enum(["product", "service"]),
+  item_id: z.string().uuid().nullable().optional(),
+  name: z.string().min(1, "Наименование обязательно").max(255),
+  description: z.string().max(2000).optional().default(""),
+  sku: z.string().max(100).optional().default(""),
+  price: z.number().nonnegative("Цена не может быть отрицательной").default(0),
+  cost_price: z.number().nonnegative("Себестоимость не может быть отрицательной").optional(),
+  quantity: z.number().positive("Количество должно быть больше 0").default(1),
+  unit: z.string().max(30).optional().default("шт"),
+  discount_percent: z.number().min(0).max(100).optional().default(0),
+  discount_amount: z.number().nonnegative().optional().default(0),
+  sort_order: z.number().int().optional().default(0),
+  save_to_catalog: z.boolean().optional().default(false),
+  add_to_purchase_request: z.boolean().optional().default(false),
+});
+
+export type CreateDealItemPayload = z.infer<typeof createDealItemSchema>;
+
+export const updateDealItemSchema = z.object({
+  name: z.string().min(1).max(255).optional(),
+  description: z.string().max(2000).optional(),
+  sku: z.string().max(100).optional(),
+  price: z.number().nonnegative().optional(),
+  cost_price: z.number().nonnegative().optional(),
+  quantity: z.number().positive().optional(),
+  unit: z.string().max(30).optional(),
+  discount_percent: z.number().min(0).max(100).optional(),
+  discount_amount: z.number().nonnegative().optional(),
+  sort_order: z.number().int().optional(),
+});
+
+export type UpdateDealItemPayload = z.infer<typeof updateDealItemSchema>;
+
+export type DealItemCostSource =
+  | "manual"
+  | "estimated_fifo"
+  | "fifo_batch"
+  | "negative_stock"
+  | "pending_purchase";
+
+export interface DealItemBatchAllocationDTO {
+  batchId: string | null;
+  batchNumber: string;
+  supplierName: string;
+  quantity: number;
+  unitCost: number;
+  totalCost: number;
+}
+
+export interface DealItemRow {
+  id: string;
+  tenant_id: string;
+  deal_id: string;
+  item_type: "product" | "service";
+  item_id: string | null;
+  name: string;
+  description: string | null;
+  sku: string | null;
+  price: string | number;
+  cost_price?: string | number;
+  cost_source?: string | null;
+  consumed_at?: Date | string | null;
+  quantity: string | number;
+  unit: string | null;
+  discount_percent: string | number;
+  discount_amount: string | number;
+  total_amount: string | number;
+  sort_order: number;
+  created_at: Date | string;
+  updated_at?: Date | string;
+}
+
+export interface DealItemDTO {
+  id: string;
+  dealId: string;
+  itemType: "product" | "service";
+  itemId: string | null;
+  name: string;
+  description: string;
+  sku: string;
+  price: number;
+  costPrice: number;
+  costSource?: DealItemCostSource;
+  consumedAt?: string | null;
+  batchAllocations?: DealItemBatchAllocationDTO[];
+  markupPercent?: number;
+  marginPercent?: number;
+  purchaseRequestId?: string | null;
+  purchaseRequestStatus?: string | null;
+  quantity: number;
+  unit: string;
+  discountPercent: number;
+  discountAmount: number;
+  totalAmount: number;
+  sortOrder: number;
+  createdAt: string;
+  updatedAt?: string;
+}
+
 

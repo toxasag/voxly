@@ -3,9 +3,12 @@ import { Api, TelegramClient } from "telegram";
 import { StringSession } from "telegram/sessions/index.js";
 import QRCode from "qrcode";
 
+import { maskPhone } from "../../lib/mask.utils.js";
+import { pluralRu } from "../../lib/string.utils.js";
 import { query, queryOne, withTenant } from "../../db/client.js";
 import { AppError, NotFoundError } from "../../plugins/errorHandler.js";
 import { decryptSecret, encryptSecret } from "../../services/credentials-cipher.js";
+import { quotaService } from "../quotas/quota.service.js";
 import {
   TelegramMtprotoService,
   TelegramPasswordRequiredError,
@@ -640,7 +643,7 @@ export class TelegramAuthService {
       username: input.user.username,
     });
 
-    return withTenant(input.tenantId, async (tx) => {
+    const accountId = await withTenant(input.tenantId, async (tx) => {
       const row = await tx.queryOneOrThrow<{ id: string }>(
         `INSERT INTO channel_accounts
            (tenant_id, channel, label, external_id, status, status_message,
@@ -663,6 +666,18 @@ export class TelegramAuthService {
 
       return row.id;
     });
+
+    void import("./channel-history-sync.service.js")
+      .then(({ enqueueChannelHistorySync }) =>
+        enqueueChannelHistorySync({
+          tenantId: input.tenantId,
+          channelAccountId: accountId,
+          channel: "telegram",
+        }),
+      )
+      .catch(() => {});
+
+    return accountId;
   }
 
   /** Читает сохранённую сессию MTProto для проверки её состояния. */
@@ -777,6 +792,11 @@ export class TelegramAuthService {
   }
 
   private async assertQuotaAvailable(tenantId: string): Promise<void> {
+    const quota = await quotaService.checkQuota(tenantId, "telegram_channels");
+    if (quota.isUnlimited) {
+      return;
+    }
+
     const module = await queryOne<{ quantity: number }>(
       `SELECT quantity FROM installed_modules WHERE tenant_id = $1 AND slug = 'telegram'`,
       [tenantId],
@@ -792,11 +812,12 @@ export class TelegramAuthService {
       [tenantId],
     );
 
-    if (Number(used?.total ?? 0) >= module.quantity) {
+    const effectiveLimit = quota.maxLimit ?? module.quantity;
+    if (Number(used?.total ?? 0) >= effectiveLimit) {
       throw new AppError(
         409,
         "CHANNEL_LIMIT_REACHED",
-        `По тарифу оплачено ${module.quantity} ${pluralConnections(module.quantity)}. Увеличьте количество в маркетплейсе.`,
+        `По тарифу оплачено ${effectiveLimit} ${pluralConnections(effectiveLimit)}. Увеличьте количество в маркетплейсе.`,
       );
     }
   }
@@ -838,14 +859,6 @@ function isUserInputError(code: string): boolean {
 }
 
 /** Телефон в логах маскируется: журналы читают шире, чем сами данные. */
-function maskPhone(phone: string): string {
-  return phone.length <= 5 ? "***" : `${phone.slice(0, 3)}***${phone.slice(-2)}`;
-}
-
 function pluralConnections(count: number): string {
-  const mod10 = count % 10;
-  const mod100 = count % 100;
-  if (mod10 === 1 && mod100 !== 11) return "подключение";
-  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return "подключения";
-  return "подключений";
+  return pluralRu(count, ["подключение", "подключения", "подключений"]);
 }

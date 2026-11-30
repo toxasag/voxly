@@ -14,6 +14,9 @@ import {
   MessageSquare,
   Sparkles,
   GitMerge,
+  Globe,
+  Boxes,
+  PackagePlus,
   type LucideIcon,
 } from "lucide-react";
 
@@ -73,24 +76,41 @@ export const MARKETING_NAV: NavItem[] = [
  * здесь: до этого связь «модуль ↔ пункт меню» жила только в сайдбаре, и пять
  * каналов в неё не попали — маркетплейс их продавал, а меню о них не знало.
  */
-export const MODULE_NAV: NavItem[] = CORE_MODULE_ENTRIES.map((entry) => ({
-  label: entry.label,
-  href: entry.href,
-  icon: entry.icon,
-  always: false,
-  moduleSlug: entry.slug,
-  permission: entry.permission,
-}));
+export const MODULE_NAV: NavItem[] = [
+  ...CORE_MODULE_ENTRIES.map((entry) => ({
+    label: entry.label,
+    href: entry.href,
+    icon: entry.icon,
+    always: false,
+    moduleSlug: entry.slug,
+    permission: entry.permission,
+  })),
+  {
+    label: "Услуги/Товары",
+    href: "/warehouse",
+    icon: PackagePlus,
+    always: false,
+    moduleSlug: "products_services",
+  },
+];
 
 /** Каналы связи — отдельный блок сайдбара, как «Управление платформой». */
-export const CHANNEL_NAV: NavItem[] = CHANNEL_ENTRIES.map((entry) => ({
-  label: entry.label,
-  href: entry.href,
-  icon: entry.icon,
-  always: false,
-  moduleSlug: entry.slug,
-  permission: entry.permission,
-}));
+export const CHANNEL_NAV: NavItem[] = [
+  {
+    label: "Сайты",
+    href: "/channels/sites",
+    icon: Globe,
+    always: true,
+  },
+  ...CHANNEL_ENTRIES.map((entry) => ({
+    label: entry.label,
+    href: entry.href,
+    icon: entry.icon,
+    always: false,
+    moduleSlug: entry.slug,
+    permission: entry.permission,
+  })),
+];
 
 /** Маркетплейс входит в базовый тариф: без него отключённый модуль не вернуть. */
 export const MARKETPLACE_NAV: NavItem = {
@@ -179,6 +199,9 @@ export function isNavItemVisible(
   }
 
   if (item.always || item.moduleSlug === undefined) return true;
+  if (item.href === "/warehouse") {
+    return installedSlugs.has("products_services") || installedSlugs.has("service_center");
+  }
   return installedSlugs.has(item.moduleSlug);
 }
 

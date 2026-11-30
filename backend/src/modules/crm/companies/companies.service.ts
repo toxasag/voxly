@@ -1,3 +1,5 @@
+import { nullIfBlank } from "../../../lib/string.utils.js";
+import { buildSortOrderBy, nullableTextExpr, type SortDirection } from "../../../lib/table-query.js";
 import type {
   CompanyDTO,
   CompanyRow,
@@ -7,6 +9,7 @@ import type {
 } from "./companies.types.js";
 import { toCompanyDTO } from "./companies.types.js";
 import { query, queryOne, queryOneOrThrow, type SqlParam } from "../../../db/client.js";
+import type { BulkActionPayload } from "../shared/bulk-action.types.js";
 
 /**
  * Колонки списка вместе с агрегатами связей.
@@ -16,7 +19,7 @@ import { query, queryOne, queryOneOrThrow, type SqlParam } from "../../../db/cli
  * индексам `contacts.company_id` и `deals.company_id`.
  */
 const COMPANY_COLUMNS_WITH_COUNTS = `
-  c.id, c.tenant_id, c.name, c.domain_name, c.phone, c.email, c.inn, c.ogrn, c.bik,
+  c.id, c.tenant_id, c.name, c.domain_name, c.phone, c.email, c.inn, c.kpp, c.ogrn, c.bik,
   c.account_number, c.legal_address, c.manager_name, c.manager_id, c.annual_revenue,
   c.linkedin_link, c.address_city, c.address_street, c.address_country, c.address_postcode,
   c.notes, c.custom_fields, c.created_by, c.created_at, c.updated_at,
@@ -46,16 +49,13 @@ const COMPANY_COUNT_JOINS = `
   LEFT JOIN users u ON u.id = c.created_by AND u.tenant_id = c.tenant_id
 `;
 
-function nullIfBlank(value: string | undefined): string | null {
-  if (value === undefined || value === "") return null;
-  return value;
-}
-
 export interface ListCompaniesOptions {
   search?: string;
   managerId?: string;
   limit: number;
   offset: number;
+  sortBy?: string;
+  sortDir?: SortDirection;
 }
 
 export class CompaniesService {
@@ -92,12 +92,36 @@ export class CompaniesService {
 
     params.push(options.limit, options.offset);
 
+    const orderBy = buildSortOrderBy({
+      sortBy: options.sortBy,
+      sortDir: options.sortDir,
+      columns: {
+        name: nullableTextExpr("c.name"),
+        domain: { expr: nullableTextExpr("c.domain_name"), nullable: true },
+        domain_name: { expr: nullableTextExpr("c.domain_name"), nullable: true },
+        created_by: { expr: nullableTextExpr("u.name"), nullable: true },
+        manager: { expr: nullableTextExpr("c.manager_name"), nullable: true },
+        manager_name: { expr: nullableTextExpr("c.manager_name"), nullable: true },
+        created: "c.created_at",
+        created_at: "c.created_at",
+        linkedin: { expr: nullableTextExpr("c.linkedin_link"), nullable: true },
+        address: { expr: nullableTextExpr("c.address_city"), nullable: true },
+        reach: { expr: "c.annual_revenue", nullable: true },
+        inn: { expr: nullableTextExpr("c.inn"), nullable: true },
+        contacts: "COALESCE(ct.contacts_count, 0)",
+        deals: "COALESCE(d.deals_count, 0)",
+        budget: "COALESCE(d.deals_budget_total, 0)",
+      },
+      defaultOrderBy: "c.created_at DESC",
+      tieBreaker: "c.id DESC",
+    });
+
     const rows = await query<CompanyRow>(
       `SELECT ${COMPANY_COLUMNS_WITH_COUNTS}
        FROM companies c
        ${COMPANY_COUNT_JOINS}
        WHERE ${where}
-       ORDER BY c.created_at DESC
+       ORDER BY ${orderBy}
        LIMIT $${params.length - 1} OFFSET $${params.length}`,
       params,
     );
@@ -129,11 +153,11 @@ export class CompaniesService {
   ): Promise<CompanyDTO> {
     const row = await queryOneOrThrow<CompanyRow>(
       `INSERT INTO companies
-         (tenant_id, name, domain_name, phone, email, inn, ogrn, bik, account_number, legal_address,
+         (tenant_id, name, domain_name, phone, email, inn, kpp, ogrn, bik, account_number, legal_address,
           manager_name, manager_id, annual_revenue, linkedin_link, address_city, address_street,
           address_country, address_postcode, notes, custom_fields, created_by)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
-               $19, $20::jsonb, $21)
+               $19, $20, $21::jsonb, $22)
        RETURNING id`,
       [
         tenantId,
@@ -142,6 +166,7 @@ export class CompaniesService {
         payload.phone ?? "",
         payload.email ?? "",
         payload.inn ?? "",
+        payload.kpp ?? "",
         payload.ogrn ?? "",
         payload.bik ?? "",
         payload.account_number ?? "",
@@ -187,6 +212,7 @@ export class CompaniesService {
     if (payload.phone !== undefined) push("phone", payload.phone);
     if (payload.email !== undefined) push("email", payload.email);
     if (payload.inn !== undefined) push("inn", payload.inn);
+    if (payload.kpp !== undefined) push("kpp", payload.kpp);
     if (payload.ogrn !== undefined) push("ogrn", payload.ogrn);
     if (payload.bik !== undefined) push("bik", payload.bik);
     if (payload.account_number !== undefined) push("account_number", payload.account_number);
@@ -220,6 +246,13 @@ export class CompaniesService {
     );
 
     if (updated === null) return null;
+
+    if (payload.name !== undefined) {
+      await query(
+        `UPDATE contacts SET company_name = $1 WHERE company_id = $2 AND tenant_id = $3`,
+        [payload.name, id, tenantId],
+      );
+    }
 
     // Перечитываем: RETURNING не отдаёт агрегаты и имя создателя — они приходят
     // JOIN-ами, и без этого inline-правка обнуляла бы счётчики на карточке.
@@ -258,6 +291,124 @@ export class CompaniesService {
       [tenantId, id],
     );
 
+    if (row !== null) {
+      // Каскадно помечаем удаленными контакты и сделки компании, удаляем переписки
+      await query(
+        `UPDATE contacts SET deleted_at = now()
+         WHERE tenant_id = $1 AND company_id = $2 AND deleted_at IS NULL`,
+        [tenantId, id],
+      );
+      const deals = await query<{ id: string }>(
+        `UPDATE deals SET deleted_at = now()
+         WHERE tenant_id = $1 AND company_id = $2 AND deleted_at IS NULL
+         RETURNING id`,
+        [tenantId, id],
+      );
+      if (deals.length > 0) {
+        const dealIds = deals.map((d) => d.id);
+        await query(
+          `DELETE FROM deal_messages WHERE tenant_id = $1 AND deal_id = ANY($2::uuid[])`,
+          [tenantId, dealIds],
+        );
+      }
+      return true;
+    }
+
     return row !== null;
+  }
+
+  async bulkDelete(tenantId: string, payload: BulkActionPayload): Promise<{ count: number }> {
+    if (payload.mode === "ids") {
+      const ids = payload.ids ?? [];
+      if (ids.length === 0) return { count: 0 };
+      const rows = await query<{ id: string }>(
+        `UPDATE companies
+         SET deleted_at = now()
+         WHERE tenant_id = $1 AND id = ANY($2::uuid[]) AND deleted_at IS NULL
+         RETURNING id`,
+        [tenantId, ids],
+      );
+      if (rows.length > 0) {
+        const companyIds = rows.map((r) => r.id);
+        await query(
+          `UPDATE contacts SET deleted_at = now()
+           WHERE tenant_id = $1 AND company_id = ANY($2::uuid[]) AND deleted_at IS NULL`,
+          [tenantId, companyIds],
+        );
+        const deals = await query<{ id: string }>(
+          `UPDATE deals SET deleted_at = now()
+           WHERE tenant_id = $1 AND company_id = ANY($2::uuid[]) AND deleted_at IS NULL
+           RETURNING id`,
+          [tenantId, companyIds],
+        );
+        if (deals.length > 0) {
+          const dealIds = deals.map((d) => d.id);
+          await query(
+            `DELETE FROM deal_messages WHERE tenant_id = $1 AND deal_id = ANY($2::uuid[])`,
+            [tenantId, dealIds],
+          );
+        }
+      }
+      return { count: rows.length };
+    }
+
+    const conditions: string[] = ["c.tenant_id = $1", "c.deleted_at IS NULL"];
+    const params: SqlParam[] = [tenantId];
+
+    const filters = payload.filters ?? {};
+    if (typeof filters.search === "string" && filters.search.trim().length > 0) {
+      params.push(`%${filters.search.trim()}%`);
+      const placeholder = `$${params.length}`;
+      conditions.push(
+        `(c.name ILIKE ${placeholder}
+          OR c.domain_name ILIKE ${placeholder}
+          OR c.inn ILIKE ${placeholder}
+          OR c.phone ILIKE ${placeholder}
+          OR c.manager_name ILIKE ${placeholder})`,
+      );
+    }
+
+    if (typeof filters.manager_id === "string" && filters.manager_id.trim().length > 0) {
+      params.push(filters.manager_id.trim());
+      conditions.push(`c.manager_id = $${params.length}`);
+    }
+
+    if (Array.isArray(payload.excluded_ids) && payload.excluded_ids.length > 0) {
+      params.push(payload.excluded_ids);
+      conditions.push(`NOT (c.id = ANY($${params.length}::uuid[]))`);
+    }
+
+    const where = conditions.join(" AND ");
+    const rows = await query<{ id: string }>(
+      `UPDATE companies c
+       SET deleted_at = now()
+       WHERE ${where}
+       RETURNING c.id`,
+      params,
+    );
+
+    if (rows.length > 0) {
+      const companyIds = rows.map((r) => r.id);
+      await query(
+        `UPDATE contacts SET deleted_at = now()
+         WHERE tenant_id = $1 AND company_id = ANY($2::uuid[]) AND deleted_at IS NULL`,
+        [tenantId, companyIds],
+      );
+      const deals = await query<{ id: string }>(
+        `UPDATE deals SET deleted_at = now()
+         WHERE tenant_id = $1 AND company_id = ANY($2::uuid[]) AND deleted_at IS NULL
+         RETURNING id`,
+        [tenantId, companyIds],
+      );
+      if (deals.length > 0) {
+        const dealIds = deals.map((d) => d.id);
+        await query(
+          `DELETE FROM deal_messages WHERE tenant_id = $1 AND deal_id = ANY($2::uuid[])`,
+          [tenantId, dealIds],
+        );
+      }
+    }
+
+    return { count: rows.length };
   }
 }

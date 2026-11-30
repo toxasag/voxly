@@ -6,8 +6,16 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { authenticatePlugin } from "../../plugins/authenticate.js";
 import { NotificationChannelsService } from "./notification-channels.service.js";
+import { notificationPreferencesService } from "./notification-preferences.service.js";
 
-const channelTypeSchema = z.enum(["email", "telegram", "whatsapp"]);
+const updatePreferencesBody = z.object({
+  notifications_enabled: z.boolean().optional(),
+  sound_enabled: z.boolean().optional(),
+  inapp_enabled: z.boolean().optional(),
+  push_enabled: z.boolean().optional(),
+});
+
+const channelTypeSchema = z.enum(["email", "telegram", "whatsapp", "bitrix24"]);
 
 const createChannelBody = z
   .object({
@@ -29,8 +37,11 @@ const createChannelBody = z
     },
   );
 
-const toggleChannelBody = z.object({
-  is_active: z.boolean(),
+const updateChannelBody = z.object({
+  destination: z.string().optional(),
+  target_value: z.string().optional(),
+  extra_meta: z.record(z.unknown()).optional(),
+  is_active: z.boolean().optional(),
 });
 
 const testChannelBody = z.object({
@@ -71,10 +82,17 @@ export default async function notificationChannelsRoutes(app: FastifyInstance): 
     return reply.send({ data: { ok: deleted }, ok: deleted });
   });
 
+  app.put("/:id", { onRequest: admin }, async (request, reply) => {
+    const { id } = channelParams.parse(request.params);
+    const body = updateChannelBody.parse(request.body);
+    const channel = await service.updateChannel(request.tenant_id, id, body);
+    return reply.send({ data: channel, channel });
+  });
+
   app.patch("/:id", { onRequest: admin }, async (request, reply) => {
     const { id } = channelParams.parse(request.params);
-    const body = toggleChannelBody.parse(request.body);
-    const channel = await service.toggleChannel(request.tenant_id, id, body.is_active);
+    const body = updateChannelBody.parse(request.body);
+    const channel = await service.updateChannel(request.tenant_id, id, body);
     return reply.send({ data: channel, channel });
   });
 
@@ -97,5 +115,34 @@ export default async function notificationChannelsRoutes(app: FastifyInstance): 
   app.get("/telegram/bind-link", { onRequest: admin }, async (request, reply) => {
     const linkInfo = service.getTelegramBindLink(request.tenant_id);
     return reply.send({ data: linkInfo, ok: true, ...linkInfo });
+  });
+
+  // Персональные настройки пользователя (мастер-выключатель, звук, in-app, push)
+  app.get("/preferences", async (request, reply) => {
+    const prefs = await notificationPreferencesService.getUserPreferences(
+      request.tenant_id,
+      request.authUser.id,
+    );
+    return reply.send({ data: prefs, ...prefs });
+  });
+
+  app.patch("/preferences", async (request, reply) => {
+    const body = updatePreferencesBody.parse(request.body ?? {});
+    const updated = await notificationPreferencesService.updateUserPreferences(
+      request.tenant_id,
+      request.authUser.id,
+      body,
+    );
+    return reply.send({ data: updated, ...updated });
+  });
+
+  app.put("/preferences", async (request, reply) => {
+    const body = updatePreferencesBody.parse(request.body ?? {});
+    const updated = await notificationPreferencesService.updateUserPreferences(
+      request.tenant_id,
+      request.authUser.id,
+      body,
+    );
+    return reply.send({ data: updated, ...updated });
   });
 }

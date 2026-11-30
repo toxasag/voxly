@@ -2,21 +2,13 @@
 
 import { useMutation, useQuery, useQueryClient, type UseMutationResult, type UseQueryResult } from "@tanstack/react-query";
 import { apiClient, type ApiClientError, type ApiMeta } from "@/lib/api/apiClient";
+import type { RepairStatus, RepairFilterStatus, RepairPriority, RepairPaymentStatus } from "@/lib/repairs/repairs.types";
 
 // ---------------------------------------------------------------------------
 // DTOs — mirror backend/src/modules/repairs/repairs.types.ts.
 // ---------------------------------------------------------------------------
 
-export type RepairStatus =
-  | "intake"
-  | "waiting_parts"
-  | "ready"
-  | "issued"
-  | "diagnostics"
-  | "approval"
-  | "in_progress"
-  | "rejected";
-export type RepairPriority = "low" | "normal" | "high" | "urgent";
+export type { RepairStatus, RepairFilterStatus, RepairPriority, RepairPaymentStatus };
 
 export interface EquipmentDTO {
   type: string;
@@ -24,6 +16,7 @@ export interface EquipmentDTO {
   model: string;
   serialNumber: string;
   packageContents: string;
+  packageContentsItems?: string[];
   appearance: string;
 }
 
@@ -40,12 +33,25 @@ export interface RepairWorkDTO {
   description: string;
   masterId: string;
   masterName: string;
+  quantity?: number;
+  unitPrice?: number;
   cost: number;
   createdAt: string;
 }
 
+export interface RepairPartBatchAllocationDTO {
+  batchId: string | null;
+  batchNumber: string;
+  supplierName: string;
+  quantity: number;
+  unitCost: number;
+  totalCost: number;
+}
+
 export interface RepairPartDTO {
   id: string;
+  warehouseItemId?: string | null;
+  status?: string | null;
   name: string;
   article: string;
   quantity: number;
@@ -54,6 +60,11 @@ export interface RepairPartDTO {
   retailTotal: number;
   costTotal: number;
   margin: number;
+  markupPercent?: number;
+  marginPercent?: number;
+  consumedAt?: string | null;
+  costSource?: string;
+  batchAllocations?: RepairPartBatchAllocationDTO[];
   createdAt: string;
 }
 
@@ -61,6 +72,10 @@ export interface RepairNoteDTO {
   id: string;
   authorId: string;
   authorName: string;
+  userId?: string;
+  repairId?: string;
+  repairOrderId?: string;
+  dealId?: string | null;
   kind: string;
   content: string;
   fromStatus: string | null;
@@ -100,6 +115,27 @@ export interface ClientLookupDealDTO {
   ownerName: string | null;
 }
 
+export interface ClientMessengerSourceDTO {
+  channel: "telegram" | "whatsapp" | "max" | "crm";
+  name: string;
+  username?: string;
+  avatarUrl?: string;
+  phone?: string;
+  isVerified?: boolean;
+}
+
+export interface ExistingContactDTO {
+  contactId: string | null;
+  fullName: string;
+  phone?: string | null;
+  email?: string | null;
+  companyId?: string | null;
+  companyName?: string | null;
+  repairsCount: number;
+  activeDealsCount: number;
+  matchedBy?: "phone" | "name" | null;
+}
+
 export interface ClientLookupResultDTO {
   found: boolean;
   client: {
@@ -122,6 +158,14 @@ export interface ClientLookupResultDTO {
     legalAddress: string;
   } | null;
   activeDeals: ClientLookupDealDTO[];
+  suggestedName?: string | null;
+  suggestedSource?: "telegram" | "whatsapp" | "max" | "crm" | null;
+  sources?: ClientMessengerSourceDTO[];
+  channelsChecked?: string[];
+  messengerLookupStatus?: "idle" | "searching" | "found" | "not_found";
+  repairsCount?: number;
+  existsInCrm?: boolean;
+  existingContact?: ExistingContactDTO | null;
 }
 
 export interface AdditionalContact {
@@ -143,6 +187,7 @@ export interface ServiceDictionariesDTO {
   models: DictionaryItemDTO[];
   accessories: DictionaryItemDTO[];
   malfunctions: DictionaryItemDTO[];
+  categories?: DictionaryItemDTO[];
 }
 
 export interface EquipmentHistoryItemDTO {
@@ -190,6 +235,7 @@ export interface RepairOrderDTO {
   dealNote?: string | null;
   dealBudget?: number | null;
   dealStageName?: string | null;
+  dealPaymentStatus?: RepairPaymentStatus | null;
   companyId?: string | null;
   companyName?: string | null;
   companyInn?: string | null;
@@ -199,8 +245,11 @@ export interface RepairOrderDTO {
   customerEmail?: string | null;
   equipment: EquipmentDTO;
   defectDescription: string;
+  malfunctions?: string[];
   defectPhotos: string[];
+  additionalContacts?: AdditionalContact[];
   status: RepairStatus;
+  paymentStatus: RepairPaymentStatus;
   nextStatus: RepairStatus | null;
   allowedTransitions: RepairStatus[];
   priority: RepairPriority;
@@ -230,17 +279,26 @@ export interface RepairsListResult {
   total: number;
   limit: number;
   offset: number;
+  inProgressCount?: number;
+  readyCount?: number;
+  paidAmount?: number;
+  paidCount?: number;
+  unpaidAmount?: number;
+  unpaidCount?: number;
 }
 
 export interface RepairsQueryParams {
   dealId?: string;
-  status?: RepairStatus;
+  status?: RepairStatus | "active";
+  paymentStatus?: RepairPaymentStatus;
   priority?: RepairPriority;
   masterId?: string;
   customerId?: string;
   search?: string;
   limit?: number;
   offset?: number;
+  sort?: string;
+  order?: "asc" | "desc";
 }
 
 export interface EquipmentIntakeItem {
@@ -272,7 +330,8 @@ export interface CreateBatchRepairPayload {
   company_legal_address?: string;
   deal_id?: string;
   priority?: RepairPriority;
-  master_id: string;
+  payment_status?: RepairPaymentStatus;
+  master_id?: string;
   master_name?: string;
   estimated_cost?: number;
   notes?: string;
@@ -304,7 +363,8 @@ export interface CreateRepairPayload {
   malfunctions?: string[];
   defect_photos?: string[];
   priority?: RepairPriority;
-  master_id: string;
+  payment_status?: RepairPaymentStatus;
+  master_id?: string;
   master_name?: string;
   estimated_cost?: number;
   notes?: string;
@@ -313,7 +373,10 @@ export interface CreateRepairPayload {
 export interface RepairServiceCatalogItemDTO {
   id: string;
   name: string;
+  description?: string;
   defaultPrice: number;
+  unit?: string;
+  durationMinutes?: number | null;
   createdAt: string;
 }
 
@@ -339,6 +402,7 @@ export interface UpdateRepairPayload {
   defect_description?: string;
   malfunctions?: string[];
   priority?: RepairPriority;
+  payment_status?: RepairPaymentStatus;
   master_id?: string;
   master_name?: string;
   estimated_cost?: number;
@@ -360,22 +424,43 @@ export interface CreateWorkPayload {
   description: string;
   master_id: string;
   master_name: string;
-  cost: number;
+  quantity?: number;
+  unit_price?: number;
+  cost?: number;
+}
+
+export interface CreateWorksBatchPayload {
+  items: CreateWorkPayload[];
+}
+
+export interface CreateWorksBatchResult {
+  items: RepairWorkDTO[];
+  addedCount: number;
+  mergedCount: number;
 }
 
 export interface UpdateWorkPayload {
   description?: string;
   master_id?: string;
   master_name?: string;
+  quantity?: number;
+  unit_price?: number;
   cost?: number;
 }
 
 export interface CreatePartPayload {
+  warehouse_item_id?: string;
+  status?: string;
   name: string;
   article?: string;
+  sku?: string;
   quantity?: number;
   retail_price: number;
+  price?: number;
   cost_price?: number;
+  add_to_purchase_request?: boolean;
+  save_to_catalog?: boolean;
+  idempotency_key?: string;
 }
 
 export interface UpdatePartPayload {
@@ -405,6 +490,7 @@ export const DEFAULT_PAGE_SIZE = 25;
 
 export const repairKeys = {
   all: ["repairs"] as const,
+  lists: () => ["repairs", "list"] as const,
   list: (params: RepairsQueryParams) => ["repairs", "list", params] as const,
   detail: (id: string) => ["repairs", "detail", id] as const,
   totals: (id: string) => ["repairs", "totals", id] as const,
@@ -422,7 +508,10 @@ export const repairKeys = {
 // Queries
 // ---------------------------------------------------------------------------
 
-export function useRepairs(params: RepairsQueryParams = {}): UseQueryResult<RepairsListResult, ApiClientError> {
+export function useRepairs(
+  params: RepairsQueryParams = {},
+  options?: { enabled?: boolean },
+): UseQueryResult<RepairsListResult, ApiClientError> {
   const limit = params.limit ?? DEFAULT_PAGE_SIZE;
   const offset = params.offset ?? 0;
 
@@ -433,12 +522,15 @@ export function useRepairs(params: RepairsQueryParams = {}): UseQueryResult<Repa
         query: {
           deal_id: params.dealId,
           status: params.status,
+          payment_status: params.paymentStatus,
           priority: params.priority,
           master_id: params.masterId,
           customer_id: params.customerId,
           search: params.search,
           limit,
           offset,
+          sort_by: params.sort,
+          sort_dir: params.order,
         },
       });
 
@@ -449,8 +541,15 @@ export function useRepairs(params: RepairsQueryParams = {}): UseQueryResult<Repa
         total: typeof meta.total === "number" ? meta.total : res.data.length,
         limit: typeof meta.limit === "number" ? meta.limit : limit,
         offset: typeof meta.offset === "number" ? meta.offset : offset,
+        inProgressCount: typeof meta.inProgressCount === "number" ? meta.inProgressCount : undefined,
+        readyCount: typeof meta.readyCount === "number" ? meta.readyCount : undefined,
+        paidAmount: typeof meta.paidAmount === "number" ? meta.paidAmount : undefined,
+        paidCount: typeof meta.paidCount === "number" ? meta.paidCount : undefined,
+        unpaidAmount: typeof meta.unpaidAmount === "number" ? meta.unpaidAmount : undefined,
+        unpaidCount: typeof meta.unpaidCount === "number" ? meta.unpaidCount : undefined,
       };
     },
+    enabled: options?.enabled ?? true,
     placeholderData: (previous) => previous,
   });
 }
@@ -561,6 +660,25 @@ export function useRepairDictionaries(): UseQueryResult<ServiceDictionariesDTO, 
   });
 }
 
+export interface RepairMasterDTO {
+  id: string;
+  fullName: string;
+  email: string | null;
+  phone: string | null;
+  role: string;
+}
+
+export function useRepairMasters(): UseQueryResult<RepairMasterDTO[], ApiClientError> {
+  return useQuery<RepairMasterDTO[], ApiClientError>({
+    queryKey: [...repairKeys.all, "masters"],
+    queryFn: async () => {
+      const res = await apiClient.get<RepairMasterDTO[]>(`${BASE_PATH}/masters`);
+      return res.data;
+    },
+    staleTime: 30_000,
+  });
+}
+
 export function useBrands(): UseQueryResult<DictionaryItemDTO[], ApiClientError> {
   return useQuery<DictionaryItemDTO[], ApiClientError>({
     queryKey: dictionaryKeys.brands(),
@@ -622,7 +740,9 @@ export function useCreateBrandModel(): UseMutationResult<
   });
 }
 
-export function useRepairServicesCatalog(): UseQueryResult<RepairServiceCatalogItemDTO[], ApiClientError> {
+export function useRepairServicesCatalog(
+  enabled = true,
+): UseQueryResult<RepairServiceCatalogItemDTO[], ApiClientError> {
   return useQuery<RepairServiceCatalogItemDTO[], ApiClientError>({
     queryKey: repairKeys.servicesCatalog,
     queryFn: async () => {
@@ -630,19 +750,43 @@ export function useRepairServicesCatalog(): UseQueryResult<RepairServiceCatalogI
       return res.data;
     },
     staleTime: 60_000,
+    enabled,
   });
 }
 
 export function useAddRepairServiceToCatalog(): UseMutationResult<
   RepairServiceCatalogItemDTO,
   ApiClientError,
-  { name: string; default_price?: number }
+  { name: string; description?: string; default_price?: number; unit?: string; duration_minutes?: number | null }
 > {
   const queryClient = useQueryClient();
 
-  return useMutation<RepairServiceCatalogItemDTO, ApiClientError, { name: string; default_price?: number }>({
+  return useMutation<
+    RepairServiceCatalogItemDTO,
+    ApiClientError,
+    { name: string; description?: string; default_price?: number; unit?: string; duration_minutes?: number | null }
+  >({
     mutationFn: async (payload) => {
       const res = await apiClient.post<RepairServiceCatalogItemDTO>(`${BASE_PATH}/catalog/services`, payload);
+      return res.data;
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: repairKeys.servicesCatalog });
+      void queryClient.invalidateQueries({ queryKey: ["services"] });
+    },
+  });
+}
+
+export function useDeleteRepairServiceFromCatalog(): UseMutationResult<
+  { success: boolean },
+  ApiClientError,
+  string
+> {
+  const queryClient = useQueryClient();
+
+  return useMutation<{ success: boolean }, ApiClientError, string>({
+    mutationFn: async (id: string) => {
+      const res = await apiClient.delete<{ success: boolean }>(`${BASE_PATH}/catalog/services/${id}`);
       return res.data;
     },
     onSuccess: () => {
@@ -682,6 +826,9 @@ export function useCreateRepair(): UseMutationResult<RepairOrderDTO, ApiClientEr
     },
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: repairKeys.all });
+      void queryClient.invalidateQueries({ queryKey: ["deals"] });
+      void queryClient.invalidateQueries({ queryKey: ["companies"] });
+      void queryClient.invalidateQueries({ queryKey: ["contacts"] });
     },
   });
 }
@@ -696,6 +843,9 @@ export function useCreateBatchRepair(): UseMutationResult<RepairOrderDTO[], ApiC
     },
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: repairKeys.all });
+      void queryClient.invalidateQueries({ queryKey: ["deals"] });
+      void queryClient.invalidateQueries({ queryKey: ["companies"] });
+      void queryClient.invalidateQueries({ queryKey: ["contacts"] });
     },
   });
 }
@@ -726,6 +876,8 @@ export function useAddRepairDictionaryItem(): UseMutationResult<
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: repairKeys.dictionaries });
       void queryClient.invalidateQueries({ queryKey: dictionaryKeys.all });
+      void queryClient.invalidateQueries({ queryKey: ["warehouse", "brands"] });
+      void queryClient.invalidateQueries({ queryKey: ["warehouse", "categories"] });
     },
   });
 }
@@ -747,6 +899,11 @@ export function useRenameRepairDictionaryItem(): UseMutationResult<
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: repairKeys.dictionaries });
       void queryClient.invalidateQueries({ queryKey: dictionaryKeys.all });
+      void queryClient.invalidateQueries({ queryKey: ["warehouse", "brands"] });
+      void queryClient.invalidateQueries({ queryKey: ["warehouse", "categories"] });
+      void queryClient.invalidateQueries({ queryKey: ["warehouse", "items"] });
+      void queryClient.invalidateQueries({ queryKey: ["warehouse", "models"] });
+      void queryClient.invalidateQueries({ queryKey: repairKeys.all });
     },
   });
 }
@@ -766,6 +923,11 @@ export function useDeleteRepairDictionaryItem(): UseMutationResult<
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: repairKeys.dictionaries });
       void queryClient.invalidateQueries({ queryKey: dictionaryKeys.all });
+      void queryClient.invalidateQueries({ queryKey: ["warehouse", "brands"] });
+      void queryClient.invalidateQueries({ queryKey: ["warehouse", "categories"] });
+      void queryClient.invalidateQueries({ queryKey: ["warehouse", "items"] });
+      void queryClient.invalidateQueries({ queryKey: ["warehouse", "models"] });
+      void queryClient.invalidateQueries({ queryKey: repairKeys.all });
     },
   });
 }
@@ -784,6 +946,7 @@ export function useUpdateRepair(): UseMutationResult<RepairOrderDTO, ApiClientEr
         return { ...old, ...order };
       });
       void queryClient.invalidateQueries({ queryKey: repairKeys.all });
+      void queryClient.invalidateQueries({ queryKey: repairKeys.detail(order.id) });
       void queryClient.invalidateQueries({ queryKey: ["deals"] });
     },
   });
@@ -818,6 +981,33 @@ export function useChangeRepairStatus(): UseMutationResult<RepairOrderDTO, ApiCl
         return { ...old, ...order };
       });
       void queryClient.invalidateQueries({ queryKey: repairKeys.all });
+      void queryClient.invalidateQueries({ queryKey: repairKeys.detail(order.id) });
+      void queryClient.invalidateQueries({ queryKey: ["deals"] });
+    },
+  });
+}
+
+export function useUpdateRepairPaymentStatus(): UseMutationResult<
+  RepairOrderDTO,
+  ApiClientError,
+  { id: string; paymentStatus: RepairPaymentStatus }
+> {
+  const queryClient = useQueryClient();
+
+  return useMutation<RepairOrderDTO, ApiClientError, { id: string; paymentStatus: RepairPaymentStatus }>({
+    mutationFn: async ({ id, paymentStatus }) => {
+      const res = await apiClient.patch<RepairOrderDTO>(`${BASE_PATH}/${id}/payment-status`, {
+        payment_status: paymentStatus,
+      });
+      return res.data;
+    },
+    onSuccess: (order) => {
+      queryClient.setQueryData(repairKeys.detail(order.id), (old: RepairOrderDetailDTO | undefined) => {
+        if (!old) return old;
+        return { ...old, ...order };
+      });
+      void queryClient.invalidateQueries({ queryKey: repairKeys.all });
+      void queryClient.invalidateQueries({ queryKey: repairKeys.detail(order.id) });
       void queryClient.invalidateQueries({ queryKey: ["deals"] });
     },
   });
@@ -835,6 +1025,39 @@ export function useCreateWork(): UseMutationResult<RepairWorkDTO, ApiClientError
       void queryClient.invalidateQueries({ queryKey: repairKeys.works(variables.orderId) });
       void queryClient.invalidateQueries({ queryKey: repairKeys.detail(variables.orderId) });
       void queryClient.invalidateQueries({ queryKey: repairKeys.totals(variables.orderId) });
+      void queryClient.invalidateQueries({ queryKey: ["deals"] });
+    },
+  });
+}
+
+export function useCreateWorksBatch(): UseMutationResult<
+  CreateWorksBatchResult,
+  ApiClientError,
+  { orderId: string; payload: CreateWorksBatchPayload }
+> {
+  const queryClient = useQueryClient();
+
+  return useMutation<
+    CreateWorksBatchResult,
+    ApiClientError,
+    { orderId: string; payload: CreateWorksBatchPayload }
+  >({
+    mutationFn: async ({ orderId, payload }) => {
+      const res = await apiClient.post<RepairWorkDTO[]>(`${BASE_PATH}/${orderId}/works/batch`, payload);
+      const meta = (res.meta ?? {}) as Record<string, unknown>;
+      const addedCount = typeof meta.addedCount === "number" ? meta.addedCount : res.data.length;
+      const mergedCount = typeof meta.mergedCount === "number" ? meta.mergedCount : 0;
+      return {
+        items: res.data,
+        addedCount,
+        mergedCount,
+      };
+    },
+    onSuccess: (_, variables) => {
+      void queryClient.invalidateQueries({ queryKey: repairKeys.works(variables.orderId) });
+      void queryClient.invalidateQueries({ queryKey: repairKeys.detail(variables.orderId) });
+      void queryClient.invalidateQueries({ queryKey: repairKeys.totals(variables.orderId) });
+      void queryClient.invalidateQueries({ queryKey: repairKeys.lists() });
       void queryClient.invalidateQueries({ queryKey: ["deals"] });
     },
   });
@@ -869,6 +1092,7 @@ export function useDeleteWork(): UseMutationResult<{ id: string; deleted: boolea
       void queryClient.invalidateQueries({ queryKey: repairKeys.works(variables.orderId) });
       void queryClient.invalidateQueries({ queryKey: repairKeys.detail(variables.orderId) });
       void queryClient.invalidateQueries({ queryKey: repairKeys.totals(variables.orderId) });
+      void queryClient.invalidateQueries({ queryKey: repairKeys.lists() });
       void queryClient.invalidateQueries({ queryKey: ["deals"] });
     },
   });
@@ -886,6 +1110,9 @@ export function useCreatePart(): UseMutationResult<RepairPartDTO, ApiClientError
       void queryClient.invalidateQueries({ queryKey: repairKeys.parts(variables.orderId) });
       void queryClient.invalidateQueries({ queryKey: repairKeys.detail(variables.orderId) });
       void queryClient.invalidateQueries({ queryKey: repairKeys.totals(variables.orderId) });
+      void queryClient.invalidateQueries({ queryKey: repairKeys.lists() });
+      void queryClient.invalidateQueries({ queryKey: ["warehouse"] });
+      void queryClient.invalidateQueries({ queryKey: ["deals"] });
     },
   });
 }
@@ -902,6 +1129,9 @@ export function useUpdatePart(): UseMutationResult<RepairPartDTO, ApiClientError
       void queryClient.invalidateQueries({ queryKey: repairKeys.parts(variables.orderId) });
       void queryClient.invalidateQueries({ queryKey: repairKeys.detail(variables.orderId) });
       void queryClient.invalidateQueries({ queryKey: repairKeys.totals(variables.orderId) });
+      void queryClient.invalidateQueries({ queryKey: repairKeys.lists() });
+      void queryClient.invalidateQueries({ queryKey: ["warehouse"] });
+      void queryClient.invalidateQueries({ queryKey: ["deals"] });
     },
   });
 }
@@ -918,6 +1148,9 @@ export function useDeletePart(): UseMutationResult<{ id: string; deleted: boolea
       void queryClient.invalidateQueries({ queryKey: repairKeys.parts(variables.orderId) });
       void queryClient.invalidateQueries({ queryKey: repairKeys.detail(variables.orderId) });
       void queryClient.invalidateQueries({ queryKey: repairKeys.totals(variables.orderId) });
+      void queryClient.invalidateQueries({ queryKey: repairKeys.lists() });
+      void queryClient.invalidateQueries({ queryKey: ["warehouse"] });
+      void queryClient.invalidateQueries({ queryKey: ["deals"] });
     },
   });
 }
@@ -930,9 +1163,41 @@ export function useCreateNote(): UseMutationResult<RepairNoteDTO, ApiClientError
       const res = await apiClient.post<RepairNoteDTO>(`${BASE_PATH}/${orderId}/notes`, payload);
       return res.data;
     },
+    onSuccess: (data, variables) => {
+      void queryClient.invalidateQueries({ queryKey: repairKeys.notes(variables.orderId) });
+      void queryClient.invalidateQueries({ queryKey: repairKeys.detail(variables.orderId) });
+      if (data?.dealId) {
+        void queryClient.invalidateQueries({ queryKey: ["notes", "list", "deal", data.dealId] });
+      }
+      void queryClient.invalidateQueries({ queryKey: ["notes"] });
+    },
+  });
+}
+
+export const useCreateRepairNote = useCreateNote;
+
+export function useDeleteRepairNote(): UseMutationResult<
+  { id: string; deleted: boolean },
+  ApiClientError,
+  { orderId: string; noteId: string }
+> {
+  const queryClient = useQueryClient();
+
+  return useMutation<
+    { id: string; deleted: boolean },
+    ApiClientError,
+    { orderId: string; noteId: string }
+  >({
+    mutationFn: async ({ orderId, noteId }) => {
+      const res = await apiClient.delete<{ id: string; deleted: boolean }>(
+        `${BASE_PATH}/${orderId}/notes/${noteId}`,
+      );
+      return res.data;
+    },
     onSuccess: (_, variables) => {
       void queryClient.invalidateQueries({ queryKey: repairKeys.notes(variables.orderId) });
       void queryClient.invalidateQueries({ queryKey: repairKeys.detail(variables.orderId) });
+      void queryClient.invalidateQueries({ queryKey: ["notes"] });
     },
   });
 }
@@ -951,6 +1216,116 @@ export function useCreatePhoto(): UseMutationResult<RepairPhotoDTO, ApiClientErr
     },
   });
 }
+
+// ---------------------------------------------------------------------------
+// Batch Operations
+// ---------------------------------------------------------------------------
+
+export interface BatchUpdateStatusResult {
+  updated: number;
+  ids: string[];
+  errors: { id: string; error: string }[];
+}
+
+export type BatchRepairScopePayload = {
+  mode?: "ids" | "all";
+  ids?: string[];
+  excluded_ids?: string[];
+  filters?: Record<string, unknown>;
+};
+
+export function useBatchUpdateRepairStatus(): UseMutationResult<
+  BatchUpdateStatusResult,
+  ApiClientError,
+  BatchRepairScopePayload & { status: RepairStatus; comment?: string }
+> {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: async (payload) => {
+      const res = await apiClient.post<BatchUpdateStatusResult>(`${BASE_PATH}/batch-status`, payload);
+      return res.data;
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: repairKeys.all });
+      void queryClient.invalidateQueries({ queryKey: ["deals"] });
+    },
+  });
+}
+
+export function useBatchUpdateRepairPaymentStatus(): UseMutationResult<
+  { updated: number; ids: string[] },
+  ApiClientError,
+  BatchRepairScopePayload & { paymentStatus: RepairPaymentStatus }
+> {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: async ({ paymentStatus, ...scope }) => {
+      const res = await apiClient.post<{ updated: number; ids: string[] }>(`${BASE_PATH}/batch-payment-status`, {
+        ...scope,
+        payment_status: paymentStatus,
+      });
+      return res.data;
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: repairKeys.all });
+      void queryClient.invalidateQueries({ queryKey: ["deals"] });
+    },
+  });
+}
+
+export function useBatchDeleteRepairs(): UseMutationResult<
+  { count: number; ids: string[] },
+  ApiClientError,
+  BatchRepairScopePayload
+> {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: async (payload) => {
+      const res = await apiClient.post<{ count: number; ids: string[] }>(`${BASE_PATH}/batch-delete`, payload);
+      return res.data;
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: repairKeys.all });
+      void queryClient.invalidateQueries({ queryKey: ["deals"] });
+    },
+  });
+}
+
+export interface DealActDTO {
+  id: string;
+  ticketNumber: string;
+  dealId: string | null;
+  equipmentType: string;
+  equipmentBrand: string;
+  equipmentModel: string;
+  equipmentSerial: string;
+  customerName: string;
+  customerPhone: string;
+  status: string;
+  paymentStatus: string;
+  worksTotal: number;
+  partsTotal: number;
+  totalAmount: number;
+  isCurrent: boolean;
+  createdAt: string;
+}
+
+export function useDealActs(repairOrderId: string | null): UseQueryResult<DealActDTO[], ApiClientError> {
+  return useQuery<DealActDTO[], ApiClientError>({
+    queryKey: ["repairs", repairOrderId, "deal-acts"],
+    queryFn: async () => {
+      if (!repairOrderId) return [];
+      const res = await apiClient.get<DealActDTO[]>(`${BASE_PATH}/${repairOrderId}/deal-acts`);
+      return res.data;
+    },
+    enabled: Boolean(repairOrderId),
+  });
+}
+
+export { useCompanyInnLookup, type CompanyInnLookupResult } from "./use-companies";
 
 // ---------------------------------------------------------------------------
 // Helpers

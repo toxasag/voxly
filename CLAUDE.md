@@ -1,1 +1,1 @@
-/home/vibeforge/.claude/CLAUDE.md
+/home/vibecodetm/.claude/CLAUDE.md

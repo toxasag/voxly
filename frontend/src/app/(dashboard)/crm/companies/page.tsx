@@ -1,6 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import {
   AlertCircle,
   Building2,
@@ -18,6 +19,7 @@ import {
   Search,
   Trash2,
   User,
+  UserCheck,
   Users,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -39,13 +41,21 @@ import {
   ContactAvatarCell,
   CreatorCell,
   PillBadge,
+  formatDateTwenty,
 } from "@/components/crm/shared/twenty-table-helpers";
-import { cn, timeAgo } from "@/lib/utils";
+import { cn, formatDateTime, timeAgo } from "@/lib/utils";
+import { TableBulkBar } from "@/components/crm/shared/TableBulkBar";
+import {
+  WarehousePagination,
+  type WarehouseLimit,
+} from "@/components/warehouse/WarehousePagination";
+import { useTableSelection } from "@/lib/hooks/use-table-selection";
 import {
   useCompanies,
   useCompanyStats,
   useCreateCompany,
   useDeleteCompany,
+  useBulkDeleteCompanies,
   useUpdateCompany,
   toCompanyFormValues,
   type CompanyDTO,
@@ -59,10 +69,34 @@ const SEARCH_DEBOUNCE_MS = 300;
 const money = new Intl.NumberFormat("ru-RU", { style: "currency", currency: "RUB", maximumFractionDigits: 0 });
 
 function CompaniesContent() {
+  const searchParams = useSearchParams();
+  const router = useRouter();
+  const pathname = usePathname();
+
+  const sortColumn = searchParams.get("sort") || null;
+  const sortAsc = searchParams.get("order") === "asc";
+
   const [input, setInput] = useState("");
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(1);
+  const [limit, setLimit] = useState<WarehouseLimit>(PAGE_SIZE);
   const [createOpen, setCreateOpen] = useState(false);
+
+  const handleSortChange = useCallback(
+    (columnId: string | null, asc: boolean) => {
+      const next = new URLSearchParams(searchParams.toString());
+      if (columnId) {
+        next.set("sort", columnId);
+        next.set("order", asc ? "asc" : "desc");
+      } else {
+        next.delete("sort");
+        next.delete("order");
+      }
+      setPage(1);
+      router.replace(`${pathname}?${next.toString()}`, { scroll: false });
+    },
+    [pathname, router, searchParams],
+  );
   /**
    * Только идентификатор, а не снимок объекта: иначе правка поля на карточке
    * сохранялась на сервере, но на экране оставалось прежнее значение — тот же
@@ -78,7 +112,6 @@ function CompaniesContent() {
   /** Контакт, открытый из секции «Контакты» карточки компании. */
   const [contactDetailId, setContactDetailId] = useState<string | null>(null);
   const [edit, setEdit] = useState<CompanyDTO | null>(null);
-  const [selected, setSelected] = useState<Set<string>>(new Set());
   const [deleteTarget, setDeleteTarget] = useState<CompanyDTO | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
   const [bulkDeleteConfirmOpen, setBulkDeleteConfirmOpen] = useState(false);
@@ -87,17 +120,28 @@ function CompaniesContent() {
 
   useEffect(() => {
     const handle = setTimeout(() => {
-      setSearch(input.trim());
-      setPage(1);
-      setSelected(new Set());
+      const nextSearch = input.trim();
+      setSearch((prev) => {
+        if (prev !== nextSearch) {
+          setPage(1);
+        }
+        return nextSearch;
+      });
     }, SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(handle);
   }, [input]);
 
-  const query = useCompanies({ search: search || undefined, limit: PAGE_SIZE, offset: (page - 1) * PAGE_SIZE });
+  const query = useCompanies({
+    search: search || undefined,
+    limit,
+    offset: (page - 1) * limit,
+    sort: sortColumn ?? undefined,
+    order: sortColumn ? (sortAsc ? "asc" : "desc") : undefined,
+  });
   const create = useCreateCompany();
   const update = useUpdateCompany();
   const deleteCompany = useDeleteCompany();
+  const bulkDeleteCompanies = useBulkDeleteCompanies();
   const stats = useCompanyStats(detailId);
   const contactDetail = useContact(contactDetailId);
 
@@ -107,7 +151,17 @@ function CompaniesContent() {
     ? null
     : items.find((company) => company.id === detailId) ?? null;
   const total = query.data?.total ?? 0;
-  const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const pages = Math.max(1, Math.ceil(total / limit));
+
+  const pageCompanyIds = useMemo(() => items.map((c) => c.id), [items]);
+  const companiesFiltersPayload = useMemo(
+    () => ({ search: search || undefined }),
+    [search],
+  );
+  const selection = useTableSelection({
+    filterKey: JSON.stringify(companiesFiltersPayload),
+    totalCount: total,
+  });
 
   useEffect(() => {
     if (page > pages) setPage(pages);
@@ -147,27 +201,28 @@ function CompaniesContent() {
   const bulkDelete = useCallback(async () => {
     setBulkDeleteConfirmOpen(false);
     setIsBulkDeleting(true);
-    const ids = Array.from(selected);
-    let successCount = 0;
-    for (const id of ids) {
-      try {
-        await deleteCompany.mutateAsync(id);
-        successCount++;
-      } catch (error) {
-        toast.error(error instanceof Error ? error.message : "Не удалось удалить компанию");
-        break;
+    try {
+      const payload = selection.buildBulkPayload(companiesFiltersPayload);
+      const res = await bulkDeleteCompanies.mutateAsync(payload);
+      toast.success(`Удалено компаний: ${res.count}`);
+      if (detailId !== null && selection.isRowSelected(detailId)) {
+        closeDetail();
       }
-    }
-    setIsBulkDeleting(false);
-    setSelected(new Set());
-    if (detailId !== null && selected.has(detailId)) {
-      closeDetail();
-    }
-    if (successCount > 0) {
-      toast.success(`Удалено компаний: ${successCount}`);
+      selection.clear();
       void query.refetch();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Не удалось удалить компанию");
+    } finally {
+      setIsBulkDeleting(false);
     }
-  }, [selected, deleteCompany, detailId, closeDetail, query]);
+  }, [
+    selection,
+    companiesFiltersPayload,
+    bulkDeleteCompanies,
+    detailId,
+    closeDetail,
+    query,
+  ]);
 
   const commitCompany = useCallback(
     (company: CompanyDTO, payload: CreateCompanyPayload) => {
@@ -247,8 +302,8 @@ function CompaniesContent() {
     },
     {
       id: "created_by",
-      header: "Создано",
-      icon: Clock,
+      header: "Кем создано",
+      icon: UserCheck,
       width: 140,
       sortValue: (company) => company.createdByName ?? company.createdBy ?? "",
       render: (company) => (
@@ -278,15 +333,15 @@ function CompaniesContent() {
       id: "created",
       header: "Дата создания",
       icon: Calendar,
-      width: 140,
+      width: 160,
       sortValue: (company) => company.createdAt,
       render: (company) => (
         <RecordCellShell align="left">
           <span
-            title={new Intl.DateTimeFormat("ru-RU", { day: "2-digit", month: "long", year: "numeric" }).format(new Date(company.createdAt))}
-            className="text-[13px] text-[#111111]"
+            title={formatDateTime(company.createdAt)}
+            className="text-[13px] text-[#111111] whitespace-nowrap font-normal"
           >
-            {timeAgo(company.createdAt)}
+            {formatDateTwenty(company.createdAt)}
           </span>
         </RecordCellShell>
       ),
@@ -454,9 +509,13 @@ function CompaniesContent() {
           getRowId={(company) => company.id}
           columns={companyColumns}
           tableId="companies"
+          serverSort={true}
+          sortColumn={sortColumn}
+          sortAsc={sortAsc}
+          onSortChange={handleSortChange}
           selectable={true}
-          selectedIds={selected}
-          onSelectionChange={setSelected}
+          selectedIds={selection.getPageSelectedIds(pageCompanyIds)}
+          onSelectionChange={(next) => selection.onPageSelectionChange(next, pageCompanyIds)}
           onRowClick={editing === null ? (company) => setDetailId(company.id) : undefined}
           onCellEdit={(company, columnId) => setEditing({ rowId: company.id, columnId })}
           footerCells={{
@@ -468,27 +527,18 @@ function CompaniesContent() {
             ),
           }}
           bulkBar={
-            <div className="flex flex-wrap items-center gap-3 rounded-[8px] border border-[#e5e5e5] bg-white px-4 py-2.5 shadow-2xs">
-              <span className="text-xs font-medium text-[#111111]">
-                Выбрано: {selected.size}
-              </span>
-              <button
-                type="button"
-                onClick={() => setSelected(new Set())}
-                className="text-xs text-[#666666] hover:text-[#111111] transition-colors cursor-pointer"
-              >
-                Снять выделение
-              </button>
-              <button
-                type="button"
-                onClick={() => setBulkDeleteConfirmOpen(true)}
-                disabled={isBulkDeleting}
-                className="flex items-center gap-1.5 rounded-[8px] bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-50 cursor-pointer"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                Удалить
-              </button>
-            </div>
+            <TableBulkBar
+              selectedCount={selection.effectiveSelectedCount}
+              totalCount={total}
+              isAllSelected={selection.isAllSelected}
+              excludedCount={selection.excludedCount}
+              entityNamePlural="компаний"
+              pageItemCount={items.length}
+              onSelectAll={selection.selectAllAcrossPages}
+              onClearSelection={selection.clear}
+              onDelete={() => setBulkDeleteConfirmOpen(true)}
+              isDeleting={isBulkDeleting}
+            />
           }
           emptyState={
             <EmptyState
@@ -505,13 +555,19 @@ function CompaniesContent() {
             />
           }
           pagination={
-            pages > 1 ? (
-              <div className="flex justify-between border-t border-[#e5e5e5] px-4 py-3">
-                <button type="button" disabled={page <= 1} onClick={() => setPage((p) => p - 1)} className="text-xs text-[#666666] disabled:opacity-40">Назад</button>
-                <span className="text-xs text-[#666666]">Страница {page} из {pages}</span>
-                <button type="button" disabled={page >= pages} onClick={() => setPage((p) => p + 1)} className="text-xs text-[#666666] disabled:opacity-40">Вперёд</button>
-              </div>
-            ) : undefined
+            <WarehousePagination
+              total={total}
+              page={page}
+              pages={pages}
+              limit={limit}
+              entityLabel="компаний"
+              onPageChange={setPage}
+              onLimitChange={(newLimit) => {
+                setLimit(newLimit as WarehouseLimit);
+                setPage(1);
+              }}
+              disabled={query.isLoading}
+            />
           }
         />
       )}
@@ -576,8 +632,16 @@ function CompaniesContent() {
         open={bulkDeleteConfirmOpen}
         onClose={() => setBulkDeleteConfirmOpen(false)}
         onConfirm={bulkDelete}
-        title={`Удалить компании: ${selected.size}?`}
-        description="Компании будут перемещены в корзину (мягкое удаление). Связанные контакты и сделки останутся, но потеряют ссылку на компанию."
+        title={
+          selection.isAllSelected
+            ? `Удалить компании (${selection.effectiveSelectedCount})?`
+            : `Удалить компании: ${selection.effectiveSelectedCount}?`
+        }
+        description={
+          selection.isAllSelected
+            ? `Выбранные компании (${selection.effectiveSelectedCount} шт.), соответствующие текущим фильтрам, будут перемещены в корзину.`
+            : "Компании будут перемещены в корзину (мягкое удаление). Связанные контакты и сделки останутся, но потеряют ссылку на компанию."
+        }
         confirmLabel="Удалить"
         variant="destructive"
         isPending={isBulkDeleting}
@@ -589,7 +653,9 @@ function CompaniesContent() {
 export default function CompaniesPage() {
   return (
     <Guard requiredPermission="companies:read" fallback={<EmptyState icon={Building2} title="Нет доступа к компаниям" description="Запросите право companies:read у администратора." />}>
-      <CompaniesContent />
+      <Suspense fallback={<SkeletonTable rows={6} columns={5} />}>
+        <CompaniesContent />
+      </Suspense>
     </Guard>
   );
 }

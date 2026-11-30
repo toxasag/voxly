@@ -5,7 +5,12 @@ import {
   resolveTelegramHistorySyncer,
   type OutboundSendResult,
 } from "../../channels/outbound-registry.js";
-import type { CreateDealMessagePayload, DealMessageDTO } from "./deals.types.js";
+import {
+  toDealMessageDTO,
+  type CreateDealMessagePayload,
+  type DealMessageDTO,
+  type DealMessageRow,
+} from "./deals.types.js";
 import type { ContactSocialJson } from "../contacts/contacts.types.js";
 import {
   GatewayChatProvider,
@@ -13,6 +18,7 @@ import {
   type ChatMessage as LlmChatMessage,
 } from "../../../services/chat.service.js";
 import { KnowledgeBaseService } from "../../ai/knowledge.service.js";
+import { MaxBridgeService } from "../../channels/max-bridge.service.js";
 
 // ---------------------------------------------------------------------------
 // Отправка ответа менеджера в канал клиента.
@@ -60,42 +66,91 @@ export class DealMessagingService {
     private readonly log: Logger | null = null,
     private readonly chat: ChatProvider = new GatewayChatProvider(),
     private readonly knowledge: KnowledgeBaseService = new KnowledgeBaseService(),
+    private readonly maxBridge: MaxBridgeService = new MaxBridgeService(),
   ) {}
+
+  private isMaxBridgeAccount(acc: {
+    channel: string;
+    credentials?: Record<string, unknown> | null;
+  }): boolean {
+    if (acc.channel !== "max" && acc.channel !== "rumax") return false;
+    const provider = acc.credentials?.provider ?? acc.credentials?.adapter;
+    return (
+      provider !== "native-ts" &&
+      provider !== "ts" &&
+      provider !== "green-api" &&
+      provider !== "greenapi"
+    );
+  }
+
+  private isNativeTsMaxAccount(acc: {
+    channel: string;
+    credentials?: Record<string, unknown> | null;
+  }): boolean {
+    if (acc.channel !== "max" && acc.channel !== "rumax") return false;
+    const provider = acc.credentials?.provider ?? acc.credentials?.adapter;
+    return provider === "native-ts" || provider === "ts";
+  }
+
+  private async getLiveMaxBotIds(
+    accounts: Array<{ channel: string; credentials?: Record<string, unknown> | null }>,
+  ): Promise<Set<string> | null> {
+    if (!accounts.some((a) => this.isMaxBridgeAccount(a))) {
+      return null;
+    }
+    return this.maxBridge.getLiveBotIds();
+  }
 
   /**
    * Возвращает список доступных аккаунтов («Пишем от:») для сделки с учетом контактных данных клиента.
    */
   async getSendFromOptions(tenantId: string, dealId: string): Promise<SendFromOptionDTO[]> {
     const contactRows = await query<{
+      contact_id: string | null;
       telegram_chat_id: string | null;
       telegram_username: string | null;
       whatsapp: string | null;
       phone: string;
       socials?: ContactSocialJson[];
+      custom_fields?: Record<string, unknown> | null;
     }>(
-      `SELECT c.telegram_chat_id::text AS telegram_chat_id,
+      `SELECT d.contact_id,
+              c.telegram_chat_id::text AS telegram_chat_id,
               c.telegram_username,
               c.whatsapp,
               c.phone,
-              c.socials
+              c.socials,
+              c.custom_fields
        FROM deals d
        LEFT JOIN contacts c ON c.id = d.contact_id AND c.tenant_id = d.tenant_id AND c.deleted_at IS NULL
        WHERE d.tenant_id = $1 AND d.id = $2 AND d.deleted_at IS NULL`,
       [tenantId, dealId],
     );
 
+    const hasContact = Boolean(contactRows[0]?.contact_id);
     const contact = contactRows[0] ?? {
+      contact_id: null,
       telegram_chat_id: null,
       telegram_username: null,
       whatsapp: null,
       phone: "",
       socials: [],
+      custom_fields: null,
     };
 
-    const accounts = await query<{ id: string; channel: string; label?: string; name?: string }>(
-      `SELECT id, channel, label
+    const accounts = await query<{
+      id: string;
+      channel: string;
+      label?: string;
+      name?: string;
+      status?: string;
+      credentials?: Record<string, unknown> | null;
+    }>(
+      `SELECT id, channel, label, status, credentials
        FROM channel_accounts
-       WHERE tenant_id = $1 AND status = 'connected' AND deleted_at IS NULL
+       WHERE tenant_id = $1
+         AND deleted_at IS NULL
+         AND (status = 'connected' OR (channel = 'max' AND status = 'error'))
        ORDER BY created_at ASC`,
       [tenantId],
     );
@@ -103,41 +158,60 @@ export class DealMessagingService {
     const lastMsgAccountRow = await query<{ channel_account_id: string | null; channel: string }>(
       `SELECT channel_account_id, channel FROM deal_messages
        WHERE tenant_id = $1 AND deal_id = $2
+         AND channel != 'system'
        ORDER BY created_at DESC LIMIT 1`,
       [tenantId, dealId],
     );
     const lastAccId = lastMsgAccountRow[0]?.channel_account_id;
     const lastChannel = lastMsgAccountRow[0]?.channel;
 
-    const matchedByAccount = lastAccId ? accounts.find((a) => a.id === lastAccId) : undefined;
-    const matchedByChannel = lastChannel ? accounts.find((a) => a.channel === lastChannel) : undefined;
-    const defaultAccountId = matchedByAccount?.id ?? matchedByChannel?.id ?? accounts[0]?.id;
+    const liveMaxBotIds = await this.getLiveMaxBotIds(accounts);
 
-    return accounts.map((acc) => {
+    const options = accounts.map((acc) => {
       let available = false;
       let unavailableReason: string | undefined;
 
-      if (acc.channel === "telegram") {
-        if (contact.telegram_chat_id || contact.telegram_username || contact.phone) {
+      if (!hasContact) {
+        unavailableReason = "К сделке не привязан контакт";
+      } else if (acc.channel === "telegram") {
+        const systemBotId = process.env.TELEGRAM_AUTH_BOT_TOKEN?.split(":")[0]?.trim();
+        const hasValidTgChatId = contact.telegram_chat_id && contact.telegram_chat_id !== systemBotId;
+        if (hasValidTgChatId || contact.telegram_username || contact.phone) {
           available = true;
         } else {
-          unavailableReason = "У контакта не указан Telegram или номер телефона";
+          unavailableReason = "У контакта не указан Telegram (@username) или номер телефона";
         }
       } else if (acc.channel === "whatsapp") {
         if (contact.whatsapp || contact.phone) {
           available = true;
         } else {
-          unavailableReason = "У контакта не указан телефон для WhatsApp";
+          unavailableReason = "У контакта не указан номер телефона для WhatsApp";
         }
       } else if (acc.channel === "rumax" || acc.channel === "max") {
+        const hasMaxChatId = Boolean(
+          typeof contact.custom_fields?.max_chat_id === "string" &&
+          contact.custom_fields.max_chat_id.trim().length > 0
+        );
         const hasMaxSocial = contact.socials?.some((s) => s.kind === "max" && s.value);
-        if (contact.phone || hasMaxSocial) {
+        if (contact.phone || hasMaxSocial || hasMaxChatId) {
           available = true;
         } else {
-          unavailableReason = "У контакта не указан телефон для MAX";
+          unavailableReason = "У контакта не указан номер телефона для MAX";
         }
       } else {
         available = true;
+      }
+
+      if (available && this.isMaxBridgeAccount(acc)) {
+        const isSessionDead =
+          liveMaxBotIds !== null ? !liveMaxBotIds.has(acc.id) : acc.status === "error";
+        if (isSessionDead) {
+          available = false;
+          unavailableReason = "Сессия MAX истекла — переподключите по QR в «Интеграции → MAX»";
+        }
+      } else if (available && this.isNativeTsMaxAccount(acc) && acc.status === "error") {
+        available = false;
+        unavailableReason = "Сессия MAX истекла — переподключите в «Интеграции → MAX»";
       }
 
       let channelPrefix = acc.channel.toUpperCase();
@@ -158,9 +232,31 @@ export class DealMessagingService {
         accountName: accountLabel,
         available,
         unavailableReason,
-        isDefault: acc.id === defaultAccountId,
+        isDefault: false,
       };
     });
+
+    const matchedAvailableAccount = lastAccId
+      ? options.find((o) => o.channelAccountId === lastAccId && o.available)
+      : undefined;
+    const matchedAvailableChannel = lastChannel
+      ? options.find((o) => o.channel === lastChannel && o.available)
+      : undefined;
+    const firstAvailable = options.find((o) => o.available);
+    const fallbackAny =
+      (lastAccId ? options.find((o) => o.channelAccountId === lastAccId) : undefined) ??
+      (lastChannel ? options.find((o) => o.channel === lastChannel) : undefined) ??
+      options[0];
+    const defaultAccountId =
+      matchedAvailableAccount?.channelAccountId ??
+      matchedAvailableChannel?.channelAccountId ??
+      firstAvailable?.channelAccountId ??
+      fallbackAny?.channelAccountId;
+
+    return options.map((opt) => ({
+      ...opt,
+      isDefault: opt.channelAccountId === defaultAccountId,
+    }));
   }
 
   /**
@@ -192,14 +288,18 @@ export class DealMessagingService {
 
     if (!deliverable) return message;
 
-    // AI Handoff: ответ менеджера ставит AI-автопилот на паузу на 1 час (ручной перехват), если он не выключен
+    // AI Handoff: ответ менеджера ставит AI-автопилот на бессрочную паузу (ручной перехват), если он не выключен
     await query(
       `UPDATE deals
-       SET ai_paused_until = CASE
-         WHEN ai_paused_until IS NOT NULL AND ai_paused_until > '9000-01-01'::timestamptz THEN ai_paused_until
-         ELSE now() + interval '1 hour'
-       END
-       WHERE tenant_id = $1 AND id = $2`,
+       SET ai_paused_until = '9999-12-31 23:59:59+00'::timestamptz,
+       custom_fields = jsonb_set(
+         COALESCE(custom_fields, '{}'::jsonb),
+         '{ai_paused_reason}',
+         to_jsonb('manual_takeover'::text),
+         true
+       ),
+       updated_at = now()
+       WHERE tenant_id = $1 AND (id = $2 OR (contact_id = (SELECT contact_id FROM deals WHERE id = $2 AND tenant_id = $1) AND deleted_at IS NULL))`,
       [tenantId, dealId],
     ).catch(() => {});
 
@@ -248,7 +348,7 @@ export class DealMessagingService {
     if (route === null) {
       return {
         ok: false,
-        reason: "У сделки нет контакта с адресом в этом канале",
+        reason: "У сделки нет контакта или адрес в выбранном канале не указан",
       };
     }
 
@@ -310,7 +410,8 @@ export class DealMessagingService {
          c.telegram_username,
          c.whatsapp,
          c.phone,
-         c.socials
+         c.socials,
+         c.custom_fields
        FROM deals d
        LEFT JOIN contacts c
          ON c.id = d.contact_id
@@ -329,14 +430,45 @@ export class DealMessagingService {
         : row.channel_account_id;
 
     // Write-First fallback: если переписка ещё не велась, берём первый активный аккаунт этого канала
+    // Для MAX при нескольких подключённых аккаунтах предпочитаем аккаунт с живой сессией в max-bridge.
     if (!channelAccountId) {
-      const fallbackAccount = await query<{ id: string }>(
-        `SELECT id FROM channel_accounts
+      const fallbackAccounts = await query<{
+        id: string;
+        channel?: string;
+        credentials?: Record<string, unknown> | null;
+      }>(
+        `SELECT id, channel, credentials FROM channel_accounts
          WHERE tenant_id = $1 AND channel = $2 AND status = 'connected' AND deleted_at IS NULL
-         ORDER BY created_at ASC LIMIT 1`,
+         ORDER BY created_at ASC`,
         [tenantId, payload.channel],
       );
-      channelAccountId = fallbackAccount[0]?.id ?? null;
+      if (payload.channel === "max" && fallbackAccounts.length > 1) {
+        const liveMaxBotIds = await this.getLiveMaxBotIds(
+          fallbackAccounts.map((a) => ({ channel: a.channel ?? "max", credentials: a.credentials })),
+        );
+        let liveNativeIds: Set<string> = new Set();
+        if (
+          fallbackAccounts.some((a) =>
+            this.isNativeTsMaxAccount({ channel: a.channel ?? "max", credentials: a.credentials }),
+          )
+        ) {
+          const { messagingRegistry } = await import("../../messaging/messaging-registry.js");
+          liveNativeIds = messagingRegistry.getMaxTsAdapter().getLiveBotIds();
+        }
+        const healthy = fallbackAccounts.find((a) => {
+          const accObj = { channel: a.channel ?? "max", credentials: a.credentials };
+          if (this.isNativeTsMaxAccount(accObj)) {
+            return liveNativeIds.size === 0 || liveNativeIds.has(a.id);
+          }
+          if (this.isMaxBridgeAccount(accObj)) {
+            return liveMaxBotIds === null || liveMaxBotIds.has(a.id);
+          }
+          return true;
+        });
+        channelAccountId = healthy?.id ?? fallbackAccounts[0]?.id ?? null;
+      } else {
+        channelAccountId = fallbackAccounts[0]?.id ?? null;
+      }
     }
 
     if (channelAccountId === null || channelAccountId.length === 0) return null;
@@ -361,12 +493,16 @@ export class DealMessagingService {
       whatsapp: string | null;
       phone: string;
       socials?: ContactSocialJson[];
+      custom_fields?: Record<string, unknown> | null;
     },
   ): string | null {
-    if (channel === "telegram") {
-      // Числовой id, а не username: транспорт обращается к peer по нему, и
-      // username мог измениться после первого сообщения.
-      return contact.telegram_chat_id ?? contact.telegram_username ?? (contact.phone && contact.phone.length > 0 ? contact.phone : null);
+    if (channel === "telegram" || channel === "telegram_bot") {
+      const systemBotId = process.env.TELEGRAM_AUTH_BOT_TOKEN?.split(":")[0]?.trim();
+      const validChatId =
+        contact.telegram_chat_id && contact.telegram_chat_id !== systemBotId
+          ? contact.telegram_chat_id
+          : null;
+      return validChatId ?? contact.telegram_username ?? (contact.phone && contact.phone.length > 0 ? contact.phone : null);
     }
 
     if (channel === "whatsapp") {
@@ -375,6 +511,8 @@ export class DealMessagingService {
     }
 
     if (channel === "max" || channel === "rumax") {
+      const maxChatId = typeof contact.custom_fields?.max_chat_id === "string" ? contact.custom_fields.max_chat_id.trim() : undefined;
+      if (maxChatId && maxChatId.length > 0) return maxChatId;
       const maxSocial = contact.socials?.find((s) => s.kind === "max")?.value;
       if (maxSocial && maxSocial.length > 0) return maxSocial;
       return contact.phone && contact.phone.length > 0 ? contact.phone : null;
@@ -402,8 +540,8 @@ export class DealMessagingService {
     pausedReason: string | null;
     status: "enabled" | "paused" | "disabled";
   }> {
-    const row = await queryOne<{ ai_paused_until: string | null }>(
-      `SELECT ai_paused_until FROM deals WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL`,
+    const row = await queryOne<{ ai_paused_until: string | null; custom_fields: Record<string, unknown> | null }>(
+      `SELECT ai_paused_until, custom_fields FROM deals WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL`,
       [tenantId, dealId],
     );
     if (!row || !row.ai_paused_until) {
@@ -417,6 +555,19 @@ export class DealMessagingService {
     }
     const pausedUntilDate = new Date(row.ai_paused_until);
     const now = new Date();
+    const customReason = typeof row.custom_fields?.ai_paused_reason === "string" ? row.custom_fields.ai_paused_reason : null;
+
+    // Ручной перехват (из мессенджера или по кнопке паузы в CRM) — статус "paused"
+    if (customReason === "messenger_takeover" || customReason === "manual_takeover") {
+      return {
+        aiControl: "paused",
+        isPaused: true,
+        pausedUntil: pausedUntilDate.getFullYear() >= 2090 ? null : row.ai_paused_until,
+        pausedReason: customReason,
+        status: "paused",
+      };
+    }
+
     if (pausedUntilDate.getFullYear() >= 2090) {
       return {
         aiControl: "disabled",
@@ -431,7 +582,7 @@ export class DealMessagingService {
         aiControl: "paused",
         isPaused: true,
         pausedUntil: row.ai_paused_until,
-        pausedReason: "manual_takeover",
+        pausedReason: customReason || "manual_takeover",
         status: "paused",
       };
     }
@@ -445,7 +596,7 @@ export class DealMessagingService {
   }
 
   /**
-   * Переключает режим AI для сделки: включить, пауза на 1 час, выключить.
+   * Переключает режим AI для сделки: включить, пауза (бессрочная до снятия), выключить.
    */
   async setAiControl(
     tenantId: string,
@@ -464,21 +615,33 @@ export class DealMessagingService {
     );
 
     let targetDate: string | null = null;
+    let reason: string | null = null;
     if (action === "pause") {
-      targetDate = "now() + interval '1 hour'";
+      targetDate = "'9999-12-31 23:59:59+00'::timestamptz";
+      reason = "manual_takeover";
     } else if (action === "disable") {
       targetDate = "'9999-12-31 23:59:59+00'::timestamptz";
+      reason = null;
     }
 
     if (targetDate) {
       await query(
-        `UPDATE deals SET ai_paused_until = ${targetDate}
+        `UPDATE deals SET 
+           ai_paused_until = ${targetDate},
+           custom_fields = CASE
+             WHEN $4::text IS NOT NULL THEN jsonb_set(COALESCE(custom_fields, '{}'::jsonb), '{ai_paused_reason}', to_jsonb($4::text), true)
+             ELSE custom_fields - 'ai_paused_reason'
+           END,
+           updated_at = now()
          WHERE tenant_id = $1 AND (id = $2 OR ($3::uuid IS NOT NULL AND contact_id = $3::uuid AND deleted_at IS NULL))`,
-        [tenantId, dealId, deal?.contact_id ?? null],
+        [tenantId, dealId, deal?.contact_id ?? null, reason],
       );
     } else {
       await query(
-        `UPDATE deals SET ai_paused_until = NULL
+        `UPDATE deals SET 
+           ai_paused_until = NULL,
+           custom_fields = custom_fields - 'ai_paused_reason',
+           updated_at = now()
          WHERE tenant_id = $1 AND (id = $2 OR ($3::uuid IS NOT NULL AND contact_id = $3::uuid AND deleted_at IS NULL))`,
         [tenantId, dealId, deal?.contact_id ?? null],
       );
@@ -546,7 +709,7 @@ export class DealMessagingService {
     const promptMessages: LlmChatMessage[] = [
       {
         role: "system",
-        content: `Ты — AI-ассистент оператора CRM. Твоя задача — составить один профессиональный, лаконичный и доброжелательный черновик ответа клиенту от лица компании на русском языке. Пиши кратко (1-3 предложения), по существу, без вступительных фраз вида "Вот ответ:" и без кавычек.${knowledgeContext}`,
+        content: `Ты — AI-ассистент оператора CRM. Твоя задача — составить один профессиональный, лаконичный и доброжелательный черновик ответа клиенту от лица компании на языке клиента (Language Mirroring: если клиент пишет по-английски — отвечай по-английски, если по-русски — по-русски, на другом языке — на языке клиента). Пиши кратко (1-3 предложения), по существу, без вступительных фраз вида "Вот ответ:" и без кавычек.${knowledgeContext}`,
       },
       {
         role: "user",
@@ -571,35 +734,38 @@ export class DealMessagingService {
   }
 
   /**
-   * Возвращает хронологию сообщений для контакта по всем его сделкам.
+   * Возвращает хронологию сообщений для контакта по всем его сделкам
+   * (включая объединённые дубликаты контакта и архивные сделки).
    */
-  async listContactMessages(tenantId: string, contactId: string): Promise<DealMessageDTO[]> {
-    const rows = await query<any>(
-      `SELECT m.id, m.tenant_id, m.deal_id, m.channel_account_id, m.source, m.direction, m.sender_name, m.content, m.channel,
-              m.attachment, m.attachment_type, m.delivery_status, m.delivery_error, m.metadata, m.created_at
-       FROM deal_messages m
-       JOIN deals d ON d.id = m.deal_id AND d.tenant_id = m.tenant_id
-       WHERE m.tenant_id = $1 AND d.contact_id = $2 AND d.deleted_at IS NULL
-       ORDER BY m.created_at ASC`,
-      [tenantId, contactId],
+  async listContactMessages(
+    tenantId: string,
+    contactId: string,
+    options?: { limit?: number },
+  ): Promise<DealMessageDTO[]> {
+    const limit = Math.min(Math.max(options?.limit ?? 500, 1), 2000);
+    const rows = await query<DealMessageRow>(
+      `SELECT *
+       FROM (
+         SELECT m.id, m.tenant_id, m.deal_id, m.channel_account_id, m.source, m.direction, m.sender_name, m.content, m.channel,
+                m.attachment, m.attachment_type, m.delivery_status, m.delivery_error, m.metadata,
+                m.delivered_at, m.read_at, m.created_at
+         FROM deal_messages m
+         JOIN deals d ON d.id = m.deal_id AND d.tenant_id = m.tenant_id
+         WHERE m.tenant_id = $1
+           AND (
+             d.contact_id = $2
+             OR d.contact_id IN (
+               SELECT c2.id FROM contacts c2
+               WHERE c2.tenant_id = $1 AND c2.custom_fields->>'merged_into' = $2::text
+             )
+           )
+         ORDER BY m.created_at DESC
+         LIMIT $3
+       ) AS recent_contact_messages
+       ORDER BY created_at ASC`,
+      [tenantId, contactId, limit],
     );
-    return rows.map((r: any) => ({
-      id: r.id,
-      tenantId: r.tenant_id,
-      dealId: r.deal_id,
-      channelAccountId: r.channel_account_id,
-      source: r.source,
-      direction: r.direction,
-      senderName: r.sender_name,
-      content: r.content,
-      channel: r.channel,
-      attachment: r.attachment,
-      attachmentType: r.attachment_type,
-      deliveryStatus: r.delivery_status,
-      deliveryError: r.delivery_error,
-      metadata: r.metadata ?? {},
-      createdAt: r.created_at,
-    }));
+    return rows.map(toDealMessageDTO);
   }
 
   /**
@@ -631,10 +797,19 @@ export class DealMessagingService {
       socials: [],
     };
 
-    const accounts = await query<{ id: string; channel: string; label?: string; name?: string }>(
-      `SELECT id, channel, label
+    const accounts = await query<{
+      id: string;
+      channel: string;
+      label?: string;
+      name?: string;
+      status?: string;
+      credentials?: Record<string, unknown> | null;
+    }>(
+      `SELECT id, channel, label, status, credentials
        FROM channel_accounts
-       WHERE tenant_id = $1 AND status = 'connected' AND deleted_at IS NULL
+       WHERE tenant_id = $1
+         AND deleted_at IS NULL
+         AND (status = 'connected' OR (channel = 'max' AND status = 'error'))
        ORDER BY created_at ASC`,
       [tenantId],
     );
@@ -643,18 +818,23 @@ export class DealMessagingService {
       `SELECT dm.channel_account_id, dm.channel
        FROM deal_messages dm
        JOIN deals d ON d.id = dm.deal_id AND d.tenant_id = dm.tenant_id
-       WHERE dm.tenant_id = $1 AND d.contact_id = $2
+       WHERE dm.tenant_id = $1
+         AND (
+           d.contact_id = $2
+           OR d.contact_id IN (
+             SELECT c2.id FROM contacts c2
+             WHERE c2.tenant_id = $1 AND c2.custom_fields->>'merged_into' = $2::text
+           )
+         )
        ORDER BY dm.created_at DESC LIMIT 1`,
       [tenantId, contactId],
     );
     const lastAccId = lastMsgAccountRow[0]?.channel_account_id;
     const lastChannel = lastMsgAccountRow[0]?.channel;
 
-    const matchedByAccount = lastAccId ? accounts.find((a) => a.id === lastAccId) : undefined;
-    const matchedByChannel = lastChannel ? accounts.find((a) => a.channel === lastChannel) : undefined;
-    const defaultAccountId = matchedByAccount?.id ?? matchedByChannel?.id ?? accounts[0]?.id;
+    const liveMaxBotIds = await this.getLiveMaxBotIds(accounts);
 
-    return accounts.map((acc) => {
+    const options = accounts.map((acc) => {
       let available = false;
       let unavailableReason: string | undefined;
 
@@ -681,6 +861,18 @@ export class DealMessagingService {
         available = true;
       }
 
+      if (available && this.isMaxBridgeAccount(acc)) {
+        const isSessionDead =
+          liveMaxBotIds !== null ? !liveMaxBotIds.has(acc.id) : acc.status === "error";
+        if (isSessionDead) {
+          available = false;
+          unavailableReason = "Сессия MAX истекла — переподключите по QR в «Интеграции → MAX»";
+        }
+      } else if (available && this.isNativeTsMaxAccount(acc) && acc.status === "error") {
+        available = false;
+        unavailableReason = "Сессия MAX истекла — переподключите в «Интеграции → MAX»";
+      }
+
       let channelPrefix = acc.channel.toUpperCase();
       if (acc.channel === "max" || acc.channel === "rumax") channelPrefix = "MAX";
       else if (acc.channel === "telegram") channelPrefix = "Telegram";
@@ -699,9 +891,31 @@ export class DealMessagingService {
         accountName: accountLabel,
         available,
         unavailableReason,
-        isDefault: acc.id === defaultAccountId,
+        isDefault: false,
       };
     });
+
+    const matchedAvailableAccount = lastAccId
+      ? options.find((o) => o.channelAccountId === lastAccId && o.available)
+      : undefined;
+    const matchedAvailableChannel = lastChannel
+      ? options.find((o) => o.channel === lastChannel && o.available)
+      : undefined;
+    const firstAvailable = options.find((o) => o.available);
+    const fallbackAny =
+      (lastAccId ? options.find((o) => o.channelAccountId === lastAccId) : undefined) ??
+      (lastChannel ? options.find((o) => o.channel === lastChannel) : undefined) ??
+      options[0];
+    const defaultAccountId =
+      matchedAvailableAccount?.channelAccountId ??
+      matchedAvailableChannel?.channelAccountId ??
+      firstAvailable?.channelAccountId ??
+      fallbackAny?.channelAccountId;
+
+    return options.map((opt) => ({
+      ...opt,
+      isDefault: opt.channelAccountId === defaultAccountId,
+    }));
   }
 
   /**
@@ -718,7 +932,15 @@ export class DealMessagingService {
 
     let activeDeal = await queryOne<{ id: string }>(
       `SELECT id FROM deals
-       WHERE tenant_id = $1 AND contact_id = $2 AND deleted_at IS NULL AND closed_at IS NULL
+       WHERE tenant_id = $1
+         AND (
+           contact_id = $2
+           OR contact_id IN (
+             SELECT c2.id FROM contacts c2
+             WHERE c2.tenant_id = $1 AND c2.custom_fields->>'merged_into' = $2::text
+           )
+         )
+         AND deleted_at IS NULL AND closed_at IS NULL
        ORDER BY updated_at DESC LIMIT 1`,
       [tenantId, contactId],
     );
@@ -726,7 +948,15 @@ export class DealMessagingService {
     if (!activeDeal) {
       activeDeal = await queryOne<{ id: string }>(
         `SELECT id FROM deals
-         WHERE tenant_id = $1 AND contact_id = $2 AND deleted_at IS NULL
+         WHERE tenant_id = $1
+           AND (
+             contact_id = $2
+             OR contact_id IN (
+               SELECT c2.id FROM contacts c2
+               WHERE c2.tenant_id = $1 AND c2.custom_fields->>'merged_into' = $2::text
+             )
+           )
+           AND deleted_at IS NULL
          ORDER BY updated_at DESC LIMIT 1`,
         [tenantId, contactId],
       );
@@ -827,11 +1057,11 @@ export class DealMessagingService {
     pausedReason: string | null;
     status: "enabled" | "paused" | "disabled";
   }> {
-    let updateSql = `UPDATE deals SET ai_paused_until = NULL WHERE tenant_id = $1 AND contact_id = $2 AND deleted_at IS NULL`;
+    let updateSql = `UPDATE deals SET ai_paused_until = NULL, custom_fields = custom_fields - 'ai_paused_reason', updated_at = now() WHERE tenant_id = $1 AND contact_id = $2 AND deleted_at IS NULL`;
     if (action === "pause") {
-      updateSql = `UPDATE deals SET ai_paused_until = now() + interval '1 hour' WHERE tenant_id = $1 AND contact_id = $2 AND deleted_at IS NULL`;
+      updateSql = `UPDATE deals SET ai_paused_until = '9999-12-31 23:59:59+00'::timestamptz, custom_fields = jsonb_set(COALESCE(custom_fields, '{}'::jsonb), '{ai_paused_reason}', to_jsonb('manual_takeover'::text), true), updated_at = now() WHERE tenant_id = $1 AND contact_id = $2 AND deleted_at IS NULL`;
     } else if (action === "disable") {
-      updateSql = `UPDATE deals SET ai_paused_until = '9999-12-31 23:59:59+00' WHERE tenant_id = $1 AND contact_id = $2 AND deleted_at IS NULL`;
+      updateSql = `UPDATE deals SET ai_paused_until = '9999-12-31 23:59:59+00'::timestamptz, custom_fields = custom_fields - 'ai_paused_reason', updated_at = now() WHERE tenant_id = $1 AND contact_id = $2 AND deleted_at IS NULL`;
     }
     await query(updateSql, [tenantId, contactId]);
     return this.getContactAiStatus(tenantId, contactId);
@@ -873,22 +1103,23 @@ export class DealMessagingService {
 
     let totalSynced = 0;
 
-    // Синхронизация истории диалогов MAX
-    const maxAccount = await queryOne<{ id: string }>(
+    // Синхронизация истории диалогов по ВСЕМ подключённым аккаунтам MAX
+    const maxAccounts = await query<{ id: string }>(
       `SELECT id FROM channel_accounts
        WHERE tenant_id = $1 AND channel = 'max' AND status = 'connected' AND deleted_at IS NULL
-       LIMIT 1`,
+       ORDER BY created_at ASC`,
       [tenantId],
     );
 
-    if (maxAccount) {
+    if (maxAccounts.length > 0) {
       const contact = await queryOne<{
         first_name: string;
-        last_name: string;
+        last_name: string | null;
         phone: string;
         socials?: ContactSocialJson[];
+        custom_fields?: Record<string, unknown> | null;
       }>(
-        `SELECT first_name, last_name, phone, socials FROM contacts
+        `SELECT first_name, last_name, phone, socials, custom_fields FROM contacts
          WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL`,
         [tenantId, deal.contact_id],
       );
@@ -896,31 +1127,50 @@ export class DealMessagingService {
       if (contact) {
         const { syncMaxDialogHistory } = await import("../../channels/max-integration.routes.js");
         const maxSocial = contact.socials?.find((s) => s.kind === "max")?.value;
-        const count = await syncMaxDialogHistory({
-          tenantId,
-          dealId,
-          channelAccountId: maxAccount.id,
-          peerId: maxSocial || contact.phone,
-          peerPhone: contact.phone,
-          peerUserId: maxSocial,
-          senderName: `${contact.first_name} ${contact.last_name}`.trim(),
-        });
-        totalSynced += count;
+        const cf = contact.custom_fields ?? {};
+        const maxChatId = typeof cf.max_chat_id === "string" ? cf.max_chat_id.trim() : "";
+        const enrichment = cf.enrichment as { channels?: { max?: { userId?: unknown } } } | undefined;
+        const enrichedMaxUserId =
+          typeof enrichment?.channels?.max?.userId === "string"
+            ? enrichment.channels.max.userId.trim()
+            : "";
+        const peerUserId = enrichedMaxUserId || maxSocial || undefined;
+        const senderName = `${contact.first_name ?? ""} ${contact.last_name ?? ""}`.trim();
+
+        for (const maxAccount of maxAccounts) {
+          try {
+            const count = await syncMaxDialogHistory({
+              tenantId,
+              dealId,
+              channelAccountId: maxAccount.id,
+              peerId: maxChatId || peerUserId || contact.phone,
+              peerPhone: contact.phone,
+              peerUserId,
+              senderName,
+            });
+            totalSynced += count;
+          } catch (err) {
+            this.log?.warn(
+              { err, dealId, channelAccountId: maxAccount.id },
+              "MAX history sync failed for account — continuing with remaining accounts",
+            );
+          }
+        }
       }
     }
 
-    // Синхронизация истории диалогов Telegram
-    const telegramAccount = await queryOne<{ id: string }>(
+    // Синхронизация истории диалогов по ВСЕМ подключённым аккаунтам Telegram
+    const telegramAccounts = await query<{ id: string }>(
       `SELECT id FROM channel_accounts
        WHERE tenant_id = $1 AND channel = 'telegram' AND status = 'connected' AND deleted_at IS NULL
-       LIMIT 1`,
+       ORDER BY created_at ASC`,
       [tenantId],
     );
 
-    if (telegramAccount && deal.contact_id) {
+    if (telegramAccounts.length > 0 && deal.contact_id) {
       const contact = await queryOne<{
         first_name: string;
-        last_name: string;
+        last_name: string | null;
         phone: string;
         telegram_chat_id?: string | number | null;
         socials?: ContactSocialJson[];
@@ -939,33 +1189,42 @@ export class DealMessagingService {
         if (peer) {
           const syncer = resolveTelegramHistorySyncer();
           if (syncer) {
-            const count = await syncer({
-              tenantId,
-              dealId,
-              channelAccountId: telegramAccount.id,
-              peerId: peer,
-              username: tgSocial ?? undefined,
-              phone: contact.phone ?? undefined,
-              limit: 50,
-            });
-            totalSynced += count;
+            for (const telegramAccount of telegramAccounts) {
+              try {
+                const count = await syncer({
+                  tenantId,
+                  dealId,
+                  channelAccountId: telegramAccount.id,
+                  peerId: peer,
+                  username: tgSocial ?? undefined,
+                  phone: contact.phone ?? undefined,
+                  limit: 50,
+                });
+                totalSynced += count;
+              } catch (err) {
+                this.log?.warn(
+                  { err, dealId, channelAccountId: telegramAccount.id },
+                  "Telegram history sync failed for account",
+                );
+              }
+            }
           }
         }
       }
     }
 
-    // Синхронизация истории диалогов WhatsApp
-    const whatsappAccount = await queryOne<{ id: string }>(
+    // Синхронизация истории диалогов по ВСЕМ подключённым аккаунтам WhatsApp
+    const whatsappAccounts = await query<{ id: string }>(
       `SELECT id FROM channel_accounts
        WHERE tenant_id = $1 AND channel = 'whatsapp' AND status = 'connected' AND deleted_at IS NULL
-       LIMIT 1`,
+       ORDER BY created_at ASC`,
       [tenantId],
     );
 
-    if (whatsappAccount && deal.contact_id) {
+    if (whatsappAccounts.length > 0 && deal.contact_id) {
       const contact = await queryOne<{
         first_name: string;
-        last_name: string;
+        last_name: string | null;
         phone: string;
       }>(
         `SELECT first_name, last_name, phone FROM contacts
@@ -975,14 +1234,24 @@ export class DealMessagingService {
 
       if (contact && contact.phone) {
         const { syncWhatsappDialogHistory } = await import("../../channels/whatsapp-integration.routes.js");
-        const count = await syncWhatsappDialogHistory({
-          tenantId,
-          dealId,
-          channelAccountId: whatsappAccount.id,
-          phone: contact.phone,
-          senderName: `${contact.first_name} ${contact.last_name}`.trim(),
-        });
-        totalSynced += count;
+        const senderName = `${contact.first_name ?? ""} ${contact.last_name ?? ""}`.trim();
+        for (const whatsappAccount of whatsappAccounts) {
+          try {
+            const count = await syncWhatsappDialogHistory({
+              tenantId,
+              dealId,
+              channelAccountId: whatsappAccount.id,
+              phone: contact.phone,
+              senderName,
+            });
+            totalSynced += count;
+          } catch (err) {
+            this.log?.warn(
+              { err, dealId, channelAccountId: whatsappAccount.id },
+              "WhatsApp history sync failed for account",
+            );
+          }
+        }
       }
     }
 

@@ -5,6 +5,7 @@ import { CrmPipelineService } from "../crm/crm-pipeline.service.js";
 import { extractPhoneNumber, extractEmailAddress } from "../crm/channel-identity.js";
 import { extractNameFromText } from "../crm/identity-resolution.js";
 import { preChatModalService } from "../analytics/prechat-modal.service.js";
+import { GeoEnrichmentService } from "../../services/geo-enrichment.service.js";
 
 // ---------------------------------------------------------------------------
 // Сервис публичного онлайн-чата на сайте (WebChat).
@@ -32,8 +33,10 @@ export interface WebchatAccountInfo {
   botName: string;
   isAiEnabled: boolean;
   status: string;
+  locale?: "ru" | "en";
+  language?: "ru" | "en";
   accentColor?: string;
-  theme?: "dark" | "light";
+  theme?: "light";
   title?: string;
   greeting?: string;
   placeholder?: string;
@@ -106,12 +109,14 @@ export interface WebchatMessageInput {
   attachmentType?: string;
   pageUrl?: string;
   pageTitle?: string;
+  pathname?: string;
   referrer?: string;
   utmTags?: Record<string, string>;
   clickIds?: Record<string, string>;
   analytics?: Record<string, string | null>;
   deviceFingerprint?: string;
   deviceInfo?: Record<string, unknown>;
+  coords?: { latitude: number; longitude: number; accuracy?: number };
   clientIp?: string;
   userAgent?: string;
   ymUid?: string;
@@ -220,14 +225,15 @@ export class WebchatService {
   private static readonly sessionLocks = new Map<string, Promise<void>>();
   private readonly crm = new CrmPipelineService();
   private readonly agentPipeline: AgentPipelineService;
+  private readonly log: { info: (obj: object, msg: string) => void; warn: (obj: object, msg: string) => void; error: (obj: object, msg: string) => void };
 
   constructor(logger?: { info: (obj: object, msg: string) => void; warn: (obj: object, msg: string) => void; error: (obj: object, msg: string) => void }) {
-    const log = logger ?? {
+    this.log = logger ?? {
       info: () => undefined,
       warn: () => undefined,
       error: () => undefined,
     };
-    this.agentPipeline = new AgentPipelineService(log);
+    this.agentPipeline = new AgentPipelineService(this.log);
   }
 
   /**
@@ -421,10 +427,26 @@ export class WebchatService {
         : (typeof creds.proactiveDelaySeconds === "string" && parseInt(creds.proactiveDelaySeconds, 10) > 0
             ? parseInt(creds.proactiveDelaySeconds, 10)
             : 10);
+    const locale: "ru" | "en" =
+      creds.locale === "en" || creds.language === "en" ? "en" : "ru";
+
+    const defaultTitle = locale === "en" ? (tenant?.name ?? "Chat with us") : (tenant?.name ?? "Онлайн-консультант");
+    const defaultGreeting =
+      locale === "en"
+        ? "Hello! How can we help you today? Feel free to ask any question."
+        : "Здравствуйте! Чем я могу вам помочь? Напишите ваш вопрос, и я сразу отвечу.";
+    const defaultPlaceholder = locale === "en" ? "Type your message..." : "Введите ваш вопрос...";
+    const defaultStatusText = locale === "en" ? "Online" : "Онлайн";
+    const defaultBadgeText = locale === "en" ? "Ask a question" : "Задайте вопрос";
+    const defaultProactiveMessage =
+      locale === "en"
+        ? "Hello! I am online, feel free to ask any questions!"
+        : "Здравствуйте! Я онлайн, спрашивайте — готов вам помочь.";
+
     const proactiveMessage =
       typeof creds.proactiveMessage === "string" && creds.proactiveMessage.trim().length > 0
         ? creds.proactiveMessage.trim()
-        : "Здравствуйте! Я онлайн, спрашивайте — готов вам помочь.";
+        : defaultProactiveMessage;
 
     const badgeEnabled = creds.badgeEnabled !== undefined ? Boolean(creds.badgeEnabled) : true;
 
@@ -443,7 +465,7 @@ export class WebchatService {
     }
 
     if (badgeTexts.length === 0) {
-      badgeTexts = ["Задайте вопрос"];
+      badgeTexts = [defaultBadgeText];
     }
 
     const badgeRotateIntervalSec =
@@ -540,21 +562,23 @@ export class WebchatService {
       id: account.id,
       tenantId: account.tenant_id,
       label: account.label,
-      tenantName: tenant?.name ?? "Онлайн-консультант",
-      botName: agent?.name ?? "AI-ассистент",
+      locale,
+      language: locale,
+      tenantName: tenant?.name ?? (locale === "en" ? "Online Assistant" : "Онлайн-консультант"),
+      botName: agent?.name ?? (locale === "en" ? "AI Assistant" : "AI-ассистент"),
       isAiEnabled: agent !== null && agent.status === "active",
       status: account.status,
       accentColor: typeof creds.accentColor === "string" ? creds.accentColor : "#f59e0b",
-      theme: creds.theme === "light" ? "light" : "dark",
-      title: typeof creds.title === "string" && creds.title.trim().length > 0 ? creds.title.trim() : (tenant?.name ?? "Онлайн-консультант"),
-      greeting: typeof creds.greeting === "string" && creds.greeting.trim().length > 0 ? creds.greeting.trim() : "Здравствуйте! Чем я могу вам помочь? Напишите ваш вопрос, и я сразу отвечу.",
-      placeholder: typeof creds.placeholder === "string" ? creds.placeholder : "Введите ваш вопрос...",
+      theme: "light",
+      title: typeof creds.title === "string" && creds.title.trim().length > 0 ? creds.title.trim() : defaultTitle,
+      greeting: typeof creds.greeting === "string" && creds.greeting.trim().length > 0 ? creds.greeting.trim() : defaultGreeting,
+      placeholder: typeof creds.placeholder === "string" && creds.placeholder.trim().length > 0 ? creds.placeholder.trim() : defaultPlaceholder,
       position: creds.position === "bottom-left" ? "bottom-left" : "bottom-right",
       launcherStyle: creds.launcherStyle === "pill" ? "pill" : "circle",
       statusText:
         typeof creds.statusText === "string" && creds.statusText.trim().length > 0
           ? creds.statusText.trim()
-          : "Онлайн",
+          : defaultStatusText,
       showMessengerBanner,
       messengerBannerMode,
       singleTarget,
@@ -573,7 +597,7 @@ export class WebchatService {
       proactiveDelaySeconds,
       proactiveMessage,
       badgeEnabled,
-      badgeText: badgeTexts[0] || "Задайте вопрос",
+      badgeText: badgeTexts[0] || defaultBadgeText,
       badgeTexts,
       badgeRotateIntervalSec,
       badgeIntervalSeconds: badgeRotateIntervalSec,
@@ -606,10 +630,19 @@ export class WebchatService {
     WebchatService.sessionLocks.set(sessionKey, currentLock);
 
     // Ожидаем завершения предыдущего обращения по этой же сессии (с защитой от зависания и ошибок)
-    await Promise.race([
-      previousLock.catch(() => {}),
-      new Promise<void>((resolve) => setTimeout(resolve, 20000)),
-    ]);
+    let lockTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        previousLock.catch(() => {}),
+        new Promise<void>((resolve) => {
+          lockTimer = setTimeout(resolve, 20000);
+        }),
+      ]);
+    } finally {
+      if (lockTimer !== undefined) {
+        clearTimeout(lockTimer);
+      }
+    }
 
     try {
       return await this.executeProcessIncomingMessage(input);
@@ -688,6 +721,12 @@ export class WebchatService {
       }
     }
 
+    const geoService = new GeoEnrichmentService(this.log);
+    const geoData = await geoService.enrichLocation({
+      ip: input.clientIp,
+      coords: input.coords,
+    });
+
     const sourceMetadata: Record<string, unknown> = {
       device: {
         deviceType: (enrichedDeviceInfo.deviceType as string | undefined) || (parsedUa ? parsedUa.deviceType : "desktop"),
@@ -707,9 +746,13 @@ export class WebchatService {
       referrer: input.referrer || "",
       network: {
         ip: input.clientIp || (enrichedDeviceInfo.ip as string | undefined),
-        city: enrichedDeviceInfo.city as string | undefined,
-        country: enrichedDeviceInfo.country as string | undefined,
+        city: geoData?.city || (enrichedDeviceInfo.city as string | undefined),
+        country: geoData?.country || (enrichedDeviceInfo.country as string | undefined),
+        region: geoData?.region,
+        isp: geoData?.isp,
+        timezone: geoData?.timezone,
       },
+      geo: geoData || undefined,
       analytics: {
         yandexuid,
         ymUid,
@@ -768,6 +811,8 @@ export class WebchatService {
         visitCount: input.visitCount,
         utmTags: effectiveUtmTags,
         sourceMetadata,
+        geo: geoData || undefined,
+        isDraft: input.isDraft,
       }),
     );
 
@@ -823,16 +868,6 @@ export class WebchatService {
       };
     }
 
-    // Если это неотправленный черновик (lead salvage) — фиксируем в CRM, но не шлем автоответ клиенту
-    if (input.isDraft) {
-      return {
-        dealId: crmResult.dealId,
-        contactId: crmResult.contactId,
-        replies: [],
-        status: "queued",
-      };
-    }
-
     // 2. Проверяем AI Handoff (если оператор перехватил диалог, бот временно на паузе или выключен)
     if (crmResult.dealId || crmResult.contactId) {
       const isAiPaused = await runWithTenantContext(account.tenantId, async () => {
@@ -879,23 +914,54 @@ export class WebchatService {
       };
     }
 
-    // Передаем агенту чистый вопрос и контекст текущей страницы для релевантного ответа
-    const promptText = input.pageUrl ? `[Пользователь на странице: ${input.pageUrl}]\n${text}` : text;
-    const outcome = await runWithTenantContext(account.tenantId, () =>
+    // Передаем агенту чистый вопрос и структурированный контекст текущей страницы (URL, title, pathname)
+    let outcome = await runWithTenantContext(account.tenantId, () =>
       this.agentPipeline.prepareReply({
         tenantId: account.tenantId,
         channelAccountId: account.id,
         chatId: input.visitorId,
-        text: promptText,
+        text,
         channelType: "онлайн-чат на сайте",
         dealId: crmResult.dealId,
+        pageContext: {
+          pageUrl: input.pageUrl,
+          pageTitle: input.pageTitle,
+          pathname: input.pathname,
+          referrer: input.referrer,
+        },
       }),
     );
+
+    // При кратковременном отказе LLM (спайк 429 или секундная перегрузка) делаем одну повторную попытку
+    // через 2 секунды перед отправкой операторской заглушки, спасая лид от потери
+    if (outcome.kind === "llm_failed") {
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      outcome = await runWithTenantContext(account.tenantId, () =>
+        this.agentPipeline.prepareReply({
+          tenantId: account.tenantId,
+          channelAccountId: account.id,
+          chatId: input.visitorId,
+          text,
+          channelType: "онлайн-чат на сайте",
+          dealId: crmResult.dealId,
+          pageContext: {
+            pageUrl: input.pageUrl,
+            pageTitle: input.pageTitle,
+            pathname: input.pathname,
+            referrer: input.referrer,
+          },
+        }),
+      );
+    }
 
     const botSenderName = account.consultantName || account.botName || "Онлайн-консультант";
 
     // Если канал не привязан к агенту (no_agent) — передаем операторам без заглушки
     if (outcome.kind === "no_agent") {
+      this.log.info(
+        { channelAccountId: account.id, visitorId: input.visitorId },
+        "[WebchatService] No AI agent assigned to channel, routing to operator",
+      );
       return {
         dealId: crmResult.dealId,
         contactId: crmResult.contactId,
@@ -920,14 +986,39 @@ export class WebchatService {
       return {
         dealId: crmResult.dealId,
         contactId: crmResult.contactId,
-        replies: outcome.reply.messages,
+        replies: input.isDraft ? [] : outcome.reply.messages,
         status: "replied",
       };
     }
 
-    // 4. Если AI-агент не ответил (нет агента, агент на паузе, ошибка модели) —
+    // Если это неотправленный черновик (isDraft) и AI-агент не ответил — не отправляем шаблонный автоответ виджета,
+    // чтобы не засорять CRM лишними заглушками, оставляем диалог оператору.
+    if (input.isDraft) {
+      this.log.info(
+        { channelAccountId: account.id, visitorId: input.visitorId, outcomeKind: outcome.kind },
+        "[WebchatService] Salvaged draft: AI did not reply, skipping fallback auto-reply",
+      );
+      return {
+        dealId: crmResult.dealId,
+        contactId: crmResult.contactId,
+        replies: [],
+        status: "operator_needed",
+      };
+    }
+
+    // 5. Если AI-агент не ответил (нет агента, агент на паузе, ошибка модели, недостаточный баланс) —
     // отправляем автоответ виджета и ОБЯЗАТЕЛЬНО фиксируем его в CRM в deal_messages.
     if (crmResult.dealId) {
+      this.log.warn(
+        {
+          outcomeKind: outcome.kind,
+          tenantId: account.tenantId,
+          dealId: crmResult.dealId,
+          channelAccountId: account.id,
+          visitorId: input.visitorId,
+        },
+        `[WebchatService] AI agent did not reply (outcome: ${outcome.kind}), sending fallback auto-reply`,
+      );
       const hasRecentOutbound = await runWithTenantContext(account.tenantId, async () => {
         const row = await queryOne<{ id: string }>(
           `SELECT id FROM deal_messages
