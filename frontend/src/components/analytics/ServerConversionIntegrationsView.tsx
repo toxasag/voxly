@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   BarChart3,
   Check,
@@ -33,9 +33,17 @@ import {
   useTestAnalyticsIntegrationById,
   useReplayAnalyticsConversions,
   useAnalyticsConversionAttempts,
+  useAnalyticsOAuthStatus,
+  useStartAnalyticsOAuth,
+  useAnalyticsOAuthResources,
+  useConnectAnalyticsOAuth,
+  useGoogleAdsFeedUrl,
   type AnalyticsIntegrationDTO,
+  type AnalyticsOAuthProvider,
   type AnalyticsProvider,
   type CanonicalAnalyticsProvider,
+  type GoogleGa4StreamOptionDTO,
+  type YandexCounterOptionDTO,
   normalizeAnalyticsProvider,
 } from "@/lib/api/use-analytics-integrations";
 import { TagPill } from "@/components/ui/tag";
@@ -163,6 +171,143 @@ export function ServerConversionIntegrationsView() {
   const testMutation = useTestAnalyticsIntegrationById();
   const replayMutation = useReplayAnalyticsConversions();
   const { data: attempts = [] } = useAnalyticsConversionAttempts();
+  const { data: oauthStatus } = useAnalyticsOAuthStatus();
+  const startOAuthMutation = useStartAnalyticsOAuth();
+  const connectOAuthMutation = useConnectAnalyticsOAuth();
+  const { data: googleAdsFeed } = useGoogleAdsFeedUrl("GetVoxly Lead");
+
+  const [oauthProvider, setOauthProvider] = useState<AnalyticsOAuthProvider | null>(null);
+  const [oauthSessionId, setOauthSessionId] = useState<string | null>(null);
+  const [isOAuthSheetOpen, setIsOAuthSheetOpen] = useState(false);
+  const [selectedGoogleStreamId, setSelectedGoogleStreamId] = useState<string>("");
+  const [selectedYandexCounterId, setSelectedYandexCounterId] = useState<string>("");
+  const [oauthSiteName, setOauthSiteName] = useState<string>("");
+  const [oauthSiteUrl, setOauthSiteUrl] = useState<string>("");
+  const [oauthAutoSetupGoals, setOauthAutoSetupGoals] = useState<boolean>(true);
+
+  const {
+    data: oauthResources = [],
+    isLoading: isLoadingOAuthResources,
+    isError: isOAuthResourcesError,
+  } = useAnalyticsOAuthResources(oauthProvider, oauthSessionId);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const providerParam = params.get("oauth_provider");
+    const sessionParam = params.get("oauth_session");
+    const errorParam = params.get("oauth_error");
+
+    if (errorParam) {
+      toast.error(`Ошибка OAuth-авторизации: ${errorParam}`);
+      params.delete("oauth_error");
+      params.delete("oauth_provider");
+      window.history.replaceState({}, "", `${window.location.pathname}?${params.toString()}`);
+      return;
+    }
+
+    if (
+      (providerParam === "google" || providerParam === "yandex") &&
+      sessionParam
+    ) {
+      setOauthProvider(providerParam);
+      setOauthSessionId(sessionParam);
+      setIsOAuthSheetOpen(true);
+      params.delete("oauth_session");
+      params.delete("oauth_provider");
+      const nextSearch = params.toString();
+      window.history.replaceState(
+        {},
+        "",
+        nextSearch ? `${window.location.pathname}?${nextSearch}` : window.location.pathname,
+      );
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!oauthProvider || oauthResources.length === 0) return;
+    if (oauthProvider === "google") {
+      const streams = oauthResources as GoogleGa4StreamOptionDTO[];
+      const first = streams[0];
+      if (first && !selectedGoogleStreamId) {
+        setSelectedGoogleStreamId(first.streamId);
+        setOauthSiteName(first.streamName || first.propertyName);
+        setOauthSiteUrl(first.defaultUri || "");
+      }
+    } else {
+      const counters = oauthResources as YandexCounterOptionDTO[];
+      const first = counters[0];
+      if (first && !selectedYandexCounterId) {
+        setSelectedYandexCounterId(first.counterId);
+        setOauthSiteName(first.name);
+        setOauthSiteUrl(first.site ? (first.site.startsWith("http") ? first.site : `https://${first.site}`) : "");
+      }
+    }
+  }, [oauthProvider, oauthResources, selectedGoogleStreamId, selectedYandexCounterId]);
+
+  const handleStartOAuth = async (provider: AnalyticsOAuthProvider) => {
+    try {
+      const returnUrl = `${window.location.origin}${window.location.pathname}`;
+      const res = await startOAuthMutation.mutateAsync({ provider, returnUrl });
+      if (res?.url) {
+        window.location.href = res.url;
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      toast.error(msg);
+    }
+  };
+
+  const handleConfirmOAuthConnect = async () => {
+    if (!oauthProvider || !oauthSessionId) return;
+    const cleanName = oauthSiteName.trim() || "Основной сайт";
+
+    try {
+      if (oauthProvider === "google") {
+        const streams = oauthResources as GoogleGa4StreamOptionDTO[];
+        const selected = streams.find((s) => s.streamId === selectedGoogleStreamId);
+        if (!selected) {
+          toast.error("Выберите поток данных GA4");
+          return;
+        }
+        await connectOAuthMutation.mutateAsync({
+          provider: "google",
+          payload: {
+            sessionId: oauthSessionId,
+            propertyId: selected.propertyId,
+            streamId: selected.streamId,
+            measurementId: selected.measurementId,
+            siteName: cleanName,
+            siteUrl: oauthSiteUrl.trim() || null,
+            createKeyEvents: oauthAutoSetupGoals,
+          },
+        });
+        toast.success(`GA4 ${selected.measurementId} подключён, API Secret и ключевые события настроены!`);
+      } else {
+        const counters = oauthResources as YandexCounterOptionDTO[];
+        const selected = counters.find((c) => c.counterId === selectedYandexCounterId);
+        if (!selected) {
+          toast.error("Выберите счётчик Яндекс Метрики");
+          return;
+        }
+        await connectOAuthMutation.mutateAsync({
+          provider: "yandex",
+          payload: {
+            sessionId: oauthSessionId,
+            counterId: selected.counterId,
+            siteName: cleanName,
+            siteUrl: oauthSiteUrl.trim() || null,
+            createGoals: oauthAutoSetupGoals,
+          },
+        });
+        toast.success(`Счётчик Яндекс Метрики ${selected.counterId} подключён и цели настроены!`);
+      }
+      setIsOAuthSheetOpen(false);
+      setOauthSessionId(null);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      toast.error(`Ошибка подключения: ${msg}`);
+    }
+  };
 
   const handleReplayConversions = async () => {
     try {
@@ -473,6 +618,63 @@ export function ServerConversionIntegrationsView() {
 
   return (
     <div className="space-y-6">
+      {/* Быстрое подключение аналитики в 1 клик (OAuth + Google Ads Feed) */}
+      <div className="rounded-[8px] border border-[#e5e5e5] bg-white p-4">
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+          <div>
+            <div className="flex items-center gap-2">
+              <Sparkles className="h-4 w-4 text-[#4a38f5]" />
+              <h3 className="text-xs font-semibold text-[#111111]">
+                Подключение в 1 клик (без ручного копирования токенов)
+              </h3>
+            </div>
+            <p className="mt-1 text-[11px] text-[#666666]">
+              Авторизуйтесь в Google или Яндексе, выберите свой сайт — система сама создаст API Secret, цели и ключевые события.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={startOAuthMutation.isPending || !oauthStatus?.googleConfigured}
+              onClick={() => void handleStartOAuth("google")}
+              title={
+                oauthStatus?.googleConfigured
+                  ? "Авторизоваться через Google и выбрать поток GA4"
+                  : "Требуются GOOGLE_OAUTH_CLIENT_ID / GOOGLE_OAUTH_CLIENT_SECRET на сервере"
+              }
+              className="inline-flex items-center gap-1.5 rounded-[8px] border border-[#e5e5e5] bg-white px-3 py-1.5 text-xs font-medium text-[#111111] transition-colors hover:border-[#4a38f5] hover:text-[#4a38f5] disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <BarChart3 className="h-3.5 w-3.5 text-[#4a38f5]" />
+              <span>Подключить Google (GA4)</span>
+            </button>
+            <button
+              type="button"
+              disabled={startOAuthMutation.isPending || !oauthStatus?.yandexConfigured}
+              onClick={() => void handleStartOAuth("yandex")}
+              title={
+                oauthStatus?.yandexConfigured
+                  ? "Авторизоваться через Яндекс и выбрать счётчик Метрики"
+                  : "Требуются YANDEX_OAUTH_CLIENT_ID / YANDEX_OAUTH_CLIENT_SECRET на сервере"
+              }
+              className="inline-flex items-center gap-1.5 rounded-[8px] border border-[#e5e5e5] bg-white px-3 py-1.5 text-xs font-medium text-[#111111] transition-colors hover:border-[#4a38f5] hover:text-[#4a38f5] disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <Target className="h-3.5 w-3.5 text-[#4a38f5]" />
+              <span>Подключить Яндекс Метрику</span>
+            </button>
+            {googleAdsFeed?.feedUrl && (
+              <button
+                type="button"
+                onClick={() => copyToClipboard(googleAdsFeed.feedUrl, "Ссылка CSV-фида Google Ads")}
+                className="inline-flex items-center gap-1.5 rounded-[8px] bg-[#4a38f5]/8 px-3 py-1.5 text-xs font-medium text-[#4a38f5] transition-colors hover:bg-[#4a38f5]/15"
+              >
+                <Copy className="h-3.5 w-3.5" />
+                <span>CSV-фид для Google Ads</span>
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+
       {/* Верхний тулбар: сводка, фильтры сайтов, поиск и кнопка добавления */}
       <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between border-b border-[#e5e5e5] pb-4">
         <div className="flex flex-wrap items-center gap-2">
@@ -1079,7 +1281,7 @@ export function ServerConversionIntegrationsView() {
                           type="text"
                           value={sheetGa4MeasurementId}
                           onChange={(e) => setSheetGa4MeasurementId(e.target.value)}
-                          placeholder="G-6TJPQLGLF5"
+                          placeholder="G-XXXXXXXXXX"
                           className="h-7 w-full rounded-[6px] border border-[#e5e5e5] bg-white px-2 text-xs font-mono text-[#111111] placeholder:text-[#888888] focus:border-[#4a38f5] focus:outline-hidden"
                         />
                       </div>
@@ -1109,6 +1311,33 @@ export function ServerConversionIntegrationsView() {
                         className="h-7 w-full rounded-[6px] border border-[#e5e5e5] bg-white px-2 text-xs font-mono text-[#111111] placeholder:text-[#888888] focus:border-[#4a38f5] focus:outline-hidden"
                       />
                     </div>
+
+                    {googleAdsFeed?.feedUrl && (
+                      <div className="border-t border-[#f0f0f0] pt-2.5 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10.5px] font-semibold text-[#111111]">
+                            3. Автоматический HTTPS CSV-фид (без API-ключей):
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => copyToClipboard(googleAdsFeed.feedUrl, "Ссылка CSV-фида Google Ads")}
+                            className="inline-flex items-center gap-1 rounded-[5px] border border-[#e5e5e5] bg-white px-2 py-0.5 text-[10px] font-medium text-[#111111] hover:border-[#4a38f5] hover:text-[#4a38f5]"
+                          >
+                            <Copy className="h-2.5 w-2.5" />
+                            <span>Копировать URL</span>
+                          </button>
+                        </div>
+                        <input
+                          type="text"
+                          readOnly
+                          value={googleAdsFeed.feedUrl}
+                          className="h-7 w-full rounded-[6px] border border-[#e5e5e5] bg-white px-2 text-[10px] font-mono text-[#666666]"
+                        />
+                        <p className="text-[10px] text-[#888888]">
+                          В Google Рекламе: Цели → Загрузки → Расписания → HTTPS → вставьте эту ссылку. Конверсии с GCLID импортируются автоматически без дублей.
+                        </p>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -1279,6 +1508,176 @@ export function ServerConversionIntegrationsView() {
               <span>{editingItem ? "Сохранить изменения" : "Подключить счётчик"}</span>
             </button>
           </div>
+        </SheetContent>
+      </Sheet>
+
+      {/* Шторка выбора потока GA4 или счётчика Яндекс Метрики после OAuth */}
+      <Sheet open={isOAuthSheetOpen} onOpenChange={setIsOAuthSheetOpen}>
+        <SheetContent className="w-full max-w-[520px] space-y-5 overflow-y-auto bg-white">
+          <SheetHeader>
+            <h3 className="text-sm font-semibold text-[#111111]">
+              {oauthProvider === "google"
+                ? "Выберите поток Google Analytics 4"
+                : "Выберите счётчик Яндекс Метрики"}
+            </h3>
+            <p className="text-xs text-[#666666]">
+              Система автоматически создаст необходимые API-ключи и цели.
+            </p>
+          </SheetHeader>
+
+          {isLoadingOAuthResources && (
+            <div className="flex items-center gap-2 py-8 text-xs text-[#666666]">
+              <Loader2 className="h-4 w-4 animate-spin text-[#4a38f5]" />
+              <span>Загружаем доступные счётчики из вашего аккаунта...</span>
+            </div>
+          )}
+
+          {isOAuthResourcesError && (
+            <div className="rounded-[8px] border border-rose-200 bg-rose-50 p-3 text-xs text-rose-800">
+              Не удалось загрузить список ресурсов. Попробуйте повторить авторизацию.
+            </div>
+          )}
+
+          {!isLoadingOAuthResources && !isOAuthResourcesError && (
+            <div className="space-y-4">
+              <div className="space-y-2">
+                <label className="text-xs font-medium text-[#111111]">
+                  {oauthProvider === "google" ? "Поток данных GA4" : "Счётчик Метрики"}
+                </label>
+                {oauthResources.length === 0 ? (
+                  <p className="rounded-[8px] border border-[#e5e5e5] bg-[#fafafa] p-3 text-xs text-[#666666]">
+                    В выбранном аккаунте не найдено ни одного ресурса.
+                  </p>
+                ) : oauthProvider === "google" ? (
+                  <div className="space-y-1.5">
+                    {(oauthResources as GoogleGa4StreamOptionDTO[]).map((stream) => (
+                      <label
+                        key={stream.streamId}
+                        className={`flex cursor-pointer items-center justify-between rounded-[8px] border p-3 text-xs transition-colors ${
+                          selectedGoogleStreamId === stream.streamId
+                            ? "border-[#4a38f5] bg-[#4a38f5]/5"
+                            : "border-[#e5e5e5] bg-white hover:bg-[#fafafa]"
+                        }`}
+                      >
+                        <div>
+                          <div className="font-semibold text-[#111111]">
+                            {stream.streamName} ({stream.propertyName})
+                          </div>
+                          <div className="mt-0.5 font-mono text-[11px] text-[#666666]">
+                            {stream.measurementId}
+                            {stream.defaultUri ? ` · ${stream.defaultUri}` : ""}
+                          </div>
+                        </div>
+                        <input
+                          type="radio"
+                          name="oauth_google_stream"
+                          checked={selectedGoogleStreamId === stream.streamId}
+                          onChange={() => {
+                            setSelectedGoogleStreamId(stream.streamId);
+                            setOauthSiteName(stream.streamName || stream.propertyName);
+                            setOauthSiteUrl(stream.defaultUri || "");
+                          }}
+                          className="text-[#4a38f5]"
+                        />
+                      </label>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    {(oauthResources as YandexCounterOptionDTO[]).map((counter) => (
+                      <label
+                        key={counter.counterId}
+                        className={`flex cursor-pointer items-center justify-between rounded-[8px] border p-3 text-xs transition-colors ${
+                          selectedYandexCounterId === counter.counterId
+                            ? "border-[#4a38f5] bg-[#4a38f5]/5"
+                            : "border-[#e5e5e5] bg-white hover:bg-[#fafafa]"
+                        }`}
+                      >
+                        <div>
+                          <div className="font-semibold text-[#111111]">{counter.name}</div>
+                          <div className="mt-0.5 font-mono text-[11px] text-[#666666]">
+                            ID: {counter.counterId}
+                            {counter.site ? ` · ${counter.site}` : ""}
+                          </div>
+                        </div>
+                        <input
+                          type="radio"
+                          name="oauth_yandex_counter"
+                          checked={selectedYandexCounterId === counter.counterId}
+                          onChange={() => {
+                            setSelectedYandexCounterId(counter.counterId);
+                            setOauthSiteName(counter.name);
+                            setOauthSiteUrl(
+                              counter.site
+                                ? counter.site.startsWith("http")
+                                  ? counter.site
+                                  : `https://${counter.site}`
+                                : "",
+                            );
+                          }}
+                          className="text-[#4a38f5]"
+                        />
+                      </label>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-[#111111]">Название проекта / сайта</label>
+                <input
+                  type="text"
+                  value={oauthSiteName}
+                  onChange={(e) => setOauthSiteName(e.target.value)}
+                  className="h-8 w-full rounded-[8px] border border-[#e5e5e5] bg-white px-3 text-xs text-[#111111] focus:border-[#4a38f5] focus:outline-hidden"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-[#111111]">URL сайта</label>
+                <input
+                  type="text"
+                  value={oauthSiteUrl}
+                  onChange={(e) => setOauthSiteUrl(e.target.value)}
+                  placeholder="https://vertexsiam.com"
+                  className="h-8 w-full rounded-[8px] border border-[#e5e5e5] bg-white px-3 text-xs text-[#111111] focus:border-[#4a38f5] focus:outline-hidden"
+                />
+              </div>
+
+              <label className="flex cursor-pointer items-center gap-2 rounded-[8px] border border-[#e5e5e5] bg-[#fafafa] p-3 text-xs text-[#111111]">
+                <input
+                  type="checkbox"
+                  checked={oauthAutoSetupGoals}
+                  onChange={(e) => setOauthAutoSetupGoals(e.target.checked)}
+                  className="rounded-[4px] border-[#e5e5e5] text-[#4a38f5]"
+                />
+                <span>
+                  {oauthProvider === "google"
+                    ? "Автоматически отметить ключевые события (generate_lead, purchase, Chat, Telegram, WhatsApp, VK, MAX)"
+                    : "Автоматически создать JS-цели (lead, purchase, chat, telegram, whatsapp, vk, max)"}
+                </span>
+              </label>
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setIsOAuthSheetOpen(false)}
+                  className="rounded-[8px] border border-[#e5e5e5] bg-white px-3.5 py-2 text-xs font-medium text-[#666666] hover:bg-[#fafafa]"
+                >
+                  Отмена
+                </button>
+                <button
+                  type="button"
+                  disabled={connectOAuthMutation.isPending || oauthResources.length === 0}
+                  onClick={() => void handleConfirmOAuthConnect()}
+                  className="inline-flex items-center gap-1.5 rounded-[8px] bg-[#4a38f5] px-4 py-2 text-xs font-semibold text-white hover:bg-[#3d2ee0] disabled:opacity-50"
+                >
+                  {connectOAuthMutation.isPending && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  <span>Подключить и настроить</span>
+                </button>
+              </div>
+            </div>
+          )}
         </SheetContent>
       </Sheet>
     </div>

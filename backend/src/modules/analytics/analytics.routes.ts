@@ -2,6 +2,7 @@ import type { FastifyPluginAsync } from "fastify";
 import { z } from "zod";
 import { AnalyticsService } from "./analytics.service.js";
 import { analyticsIntegrationsService } from "./analytics-integrations.service.js";
+import { analyticsOAuthService } from "./analytics-oauth.service.js";
 import { attributionEngineService } from "./attribution-engine.service.js";
 import { preChatModalService } from "./prechat-modal.service.js";
 import { authenticatePlugin } from "../../plugins/authenticate.js";
@@ -219,6 +220,35 @@ export const analyticsRoutes: FastifyPluginAsync = async (app) => {
     return reply.status(200).send({ ok: true });
   });
 
+  /**
+   * Публичный OAuth callback для Google (GA4) и Яндекс Метрики
+   */
+  app.get("/oauth/:provider/callback", async (request, reply) => {
+    const { provider } = z.object({ provider: z.enum(["google", "yandex"]) }).parse(request.params);
+    const { code, state, error } = z
+      .object({
+        code: z.string().optional(),
+        state: z.string().optional(),
+        error: z.string().optional(),
+      })
+      .parse(request.query);
+
+    const redirectUrl = await analyticsOAuthService.handleCallback(provider, code, state, error);
+    return reply.redirect(redirectUrl);
+  });
+
+  /**
+   * Публичный HTTPS CSV-фид офлайн-конверсий для Google Ads Scheduled Uploads
+   */
+  app.get("/google-ads-feed/:token", async (request, reply) => {
+    const { token } = z.object({ token: z.string().min(10) }).parse(request.params);
+    const csv = await analyticsOAuthService.generateGoogleAdsCsv(token);
+    return reply
+      .header("Content-Type", "text/csv; charset=utf-8")
+      .header("Content-Disposition", 'inline; filename="getvoxly-google-ads-conversions.csv"')
+      .send(csv);
+  });
+
   // Остальные маршруты требуют авторизации
   await app.register(authenticatePlugin);
 
@@ -398,6 +428,96 @@ export const analyticsRoutes: FastifyPluginAsync = async (app) => {
   app.get("/pre-chat-stats", { onRequest: canRead }, async (request, reply) => {
     const tenantId = request.tenant_id;
     const data = await preChatModalService.getStats(tenantId);
+    return reply.send({ data });
+  });
+
+  /**
+   * Статус доступности OAuth-провайдеров (Google / Yandex) в env сервера
+   */
+  app.get("/oauth/status", { onRequest: canRead }, async (_request, reply) => {
+    return reply.send({ data: analyticsOAuthService.getStatus() });
+  });
+
+  /**
+   * Генерация ссылки OAuth-авторизации для подключения GA4 или Яндекс Метрики в 1 клик
+   */
+  app.post("/oauth/:provider/start", { onRequest: canAdmin }, async (request, reply) => {
+    const { provider } = z.object({ provider: z.enum(["google", "yandex"]) }).parse(request.params);
+    const { returnUrl } = z
+      .object({ returnUrl: z.string().optional() })
+      .parse(request.body ?? {});
+    const url = analyticsOAuthService.getAuthUrl(request.tenant_id, provider, returnUrl);
+    return reply.send({ data: { url } });
+  });
+
+  /**
+   * Список потоков GA4 или счётчиков Яндекс Метрики по временной OAuth-сессии
+   */
+  app.get("/oauth/:provider/resources", { onRequest: canAdmin }, async (request, reply) => {
+    const { provider } = z.object({ provider: z.enum(["google", "yandex"]) }).parse(request.params);
+    const { sessionId } = z.object({ sessionId: z.string().min(8) }).parse(request.query);
+
+    const data =
+      provider === "google"
+        ? await analyticsOAuthService.listGoogleStreams(request.tenant_id, sessionId)
+        : await analyticsOAuthService.listYandexCounters(request.tenant_id, sessionId);
+
+    return reply.send({ data });
+  });
+
+  /**
+   * Финальное подключение выбранного потока GA4 или счётчика Яндекс Метрики
+   */
+  app.post("/oauth/:provider/connect", { onRequest: canAdmin }, async (request, reply) => {
+    const { provider } = z.object({ provider: z.enum(["google", "yandex"]) }).parse(request.params);
+
+    if (provider === "google") {
+      const body = z
+        .object({
+          sessionId: z.string().min(8),
+          propertyId: z.string().min(1),
+          streamId: z.string().min(1),
+          measurementId: z.string().min(1),
+          siteName: z.string().min(1),
+          siteUrl: z.string().nullable().optional(),
+          createKeyEvents: z.boolean().optional(),
+        })
+        .parse(request.body);
+
+      const data = await analyticsOAuthService.connectGoogleStream(
+        request.tenant_id,
+        body.sessionId,
+        body,
+      );
+      return reply.send({ data });
+    }
+
+    const body = z
+      .object({
+        sessionId: z.string().min(8),
+        counterId: z.string().min(1),
+        siteName: z.string().min(1),
+        siteUrl: z.string().nullable().optional(),
+        createGoals: z.boolean().optional(),
+      })
+      .parse(request.body);
+
+    const data = await analyticsOAuthService.connectYandexCounter(
+      request.tenant_id,
+      body.sessionId,
+      body,
+    );
+    return reply.send({ data });
+  });
+
+  /**
+   * Подписанная HTTPS-ссылка CSV-фида офлайн-конверсий для Google Ads (Scheduled Uploads)
+   */
+  app.get("/google-ads-feed-url", { onRequest: canRead }, async (request, reply) => {
+    const { conversionName } = z
+      .object({ conversionName: z.string().optional() })
+      .parse(request.query);
+    const data = analyticsOAuthService.getGoogleAdsFeedUrl(request.tenant_id, conversionName);
     return reply.send({ data });
   });
 };

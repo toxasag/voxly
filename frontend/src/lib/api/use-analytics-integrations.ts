@@ -299,3 +299,100 @@ export function useAnalyticsConversionAttempts() {
     refetchInterval: 5000,
   });
 }
+
+export type AnalyticsOAuthProvider = "google" | "yandex";
+
+export interface AnalyticsOAuthStatusDTO {
+  googleConfigured: boolean;
+  yandexConfigured: boolean;
+}
+
+export interface GoogleGa4StreamOptionDTO {
+  propertyId: string;
+  propertyName: string;
+  streamId: string;
+  streamName: string;
+  measurementId: string;
+  defaultUri: string | null;
+}
+
+export interface YandexCounterOptionDTO {
+  counterId: string;
+  name: string;
+  site: string;
+  codeStatus: string;
+}
+
+export function useAnalyticsOAuthStatus() {
+  return useQuery({
+    queryKey: ["analytics", "oauthStatus"],
+    queryFn: async (): Promise<AnalyticsOAuthStatusDTO> => {
+      const res = await apiClient.get<AnalyticsOAuthStatusDTO>("/api/v1/analytics/oauth/status");
+      return res.data ?? { googleConfigured: false, yandexConfigured: false };
+    },
+    staleTime: 60_000,
+  });
+}
+
+export function useStartAnalyticsOAuth() {
+  return useMutation({
+    mutationFn: async (params: {
+      provider: AnalyticsOAuthProvider;
+      returnUrl?: string;
+    }): Promise<{ url: string }> => {
+      const res = await apiClient.post<{ url: string }>(
+        `/api/v1/analytics/oauth/${params.provider}/start`,
+        { returnUrl: params.returnUrl },
+      );
+      return res.data;
+    },
+  });
+}
+
+export function useAnalyticsOAuthResources(
+  provider: AnalyticsOAuthProvider | null,
+  sessionId: string | null,
+) {
+  return useQuery({
+    queryKey: ["analytics", "oauthResources", provider, sessionId],
+    enabled: Boolean(provider && sessionId),
+    queryFn: async (): Promise<GoogleGa4StreamOptionDTO[] | YandexCounterOptionDTO[]> => {
+      const res = await apiClient.get<GoogleGa4StreamOptionDTO[] | YandexCounterOptionDTO[]>(
+        `/api/v1/analytics/oauth/${provider}/resources?sessionId=${encodeURIComponent(sessionId || "")}`,
+      );
+      return res.data ?? [];
+    },
+  });
+}
+
+export function useConnectAnalyticsOAuth() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: {
+      provider: AnalyticsOAuthProvider;
+      payload: Record<string, unknown>;
+    }): Promise<unknown> => {
+      const res = await apiClient.post<unknown>(
+        `/api/v1/analytics/oauth/${params.provider}/connect`,
+        params.payload,
+      );
+      return res.data;
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: analyticsIntegrationsKeys.all });
+    },
+  });
+}
+
+export function useGoogleAdsFeedUrl(conversionName = "GetVoxly Lead") {
+  return useQuery({
+    queryKey: ["analytics", "googleAdsFeedUrl", conversionName],
+    queryFn: async (): Promise<{ feedUrl: string; conversionName: string }> => {
+      const res = await apiClient.get<{ feedUrl: string; conversionName: string }>(
+        `/api/v1/analytics/google-ads-feed-url?conversionName=${encodeURIComponent(conversionName)}`,
+      );
+      return res.data;
+    },
+    staleTime: 60_000,
+  });
+}

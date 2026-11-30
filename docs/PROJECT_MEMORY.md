@@ -2136,3 +2136,14 @@
   - `backend/src/modules/crm/crm-pipeline.service.ts`: при `result.isNewDeal` вызывается `handleFirstMessage` (событие канала) и `handleDealCreated` (отправит `Lead` только при контактах + этапе «Новый лид»), а в `attributionEngineService.handleIncomingMessage` передаётся `skipConversionDispatch: true`.
   - `backend/src/tests/analytics-conversion.test.ts`: добавлены unit-тесты на `channelToFirstMessageEvent`, `FIRST_MESSAGE_CHANNEL_EVENTS` и `hasLeadContactDetails`.
 - **Верификация:** в локальной worktree отсутствует `node_modules` (`tsc: not found`), поэтому typecheck/vitest требуют запуска в окружении с установленными зависимостями.
+
+### 2026-11-30 — OAuth-подключение GA4 / Яндекс Метрики в 1 клик и Google Ads HTTPS CSV-фид
+- **Контекст:** упрощение настройки аналитики (по референсам `iconverton.ru` и Google OAuth/Admin API) + добавление бесключевого импорта офлайн-конверсий Google Ads по HTTPS-расписанию.
+- **Что добавлено:**
+  - `backend/src/db/migrations/0144_google_ads_offline_feed.sql` + `backend/src/db/schema.sql`: таблица `google_ads_feed_exports` с RLS для учёта выгруженных GCLID-конверсий без дублей.
+  - `backend/src/modules/analytics/analytics-oauth.service.ts` + `analytics.routes.ts`:
+    - Google OAuth + GA4 Admin API v1beta (список потоков `accountSummaries`/`dataStreams`, автосоздание `Measurement Protocol API Secret` и ключевых событий `generate_lead`, `purchase`, `Chat`, `Telegram`, `WhatsApp`, `VK`, `MAX`).
+    - Yandex OAuth + Metrika Management API v1 (список счётчиков, автосоздание JS-целей `lead`, `purchase`, `chat`, `telegram`, `whatsapp`, `vk`, `max`).
+    - Подписанный HTTPS CSV-фид `/api/v1/analytics/google-ads-feed/:token.csv` для Google Ads Scheduled Uploads.
+  - `frontend/src/lib/api/use-analytics-integrations.ts`, `frontend/src/app/(dashboard)/analytics/page.tsx`, `frontend/src/components/analytics/ServerConversionIntegrationsView.tsx`: панель подключения в 1 клик, правая шторка выбора потока/счётчика, кнопка копирования HTTPS CSV-фида Google Ads, исправлен placeholder `G-6TJPQLGLF5` → `G-XXXXXXXXXX`.
+  - `.env.example`, `docker-compose.standalone.yml`: добавлены `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`, `YANDEX_OAUTH_CLIENT_ID`, `YANDEX_OAUTH_CLIENT_SECRET`.
