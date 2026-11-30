@@ -420,13 +420,19 @@ export default function PartnerPage() {
                                   <DropdownMenuItem
                                     icon={MessagesSquare}
                                     label="Диалоги с клиентами"
-                                    onSelect={() => setOpenMenuId(null)}
+                                    onSelect={() => {
+                                      setOpenMenuId(null);
+                                      void handleEnterPortal(client, "/inbox");
+                                    }}
                                     className="gap-2.5 px-2.5 py-2 text-[13px]"
                                   />
                                   <DropdownMenuItem
                                     icon={BarChart2}
                                     label="Просмотр аналитики"
-                                    onSelect={() => setOpenMenuId(null)}
+                                    onSelect={() => {
+                                      setOpenMenuId(null);
+                                      void handleEnterPortal(client, "/analytics");
+                                    }}
                                     className="gap-2.5 px-2.5 py-2 text-[13px]"
                                   />
 
