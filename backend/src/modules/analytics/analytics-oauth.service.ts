@@ -729,6 +729,7 @@ export class AnalyticsOAuthService {
       );
 
       const exported: Array<{
+        dealId: string;
         gclid: string;
         conversionName: string;
         conversionTime: string;
@@ -748,6 +749,7 @@ export class AnalyticsOAuthService {
 
         if (inserted.length > 0) {
           exported.push({
+            dealId: row.deal_id,
             gclid: row.gclid,
             conversionName: payload.conversionName,
             conversionTime: formatGoogleAdsCsvTime(row.created_at),
@@ -761,8 +763,7 @@ export class AnalyticsOAuthService {
     });
 
     const lines = [
-      "Parameters:TimeZone=+0000",
-      "Google Click ID,Conversion Name,Conversion Time,Conversion Value,Conversion Currency",
+      "Google Click ID,Conversion Name,Conversion Time,Conversion Value,Conversion Currency,Transaction ID",
       ...rows.map((r) =>
         [
           escapeCsvCell(r.gclid),
@@ -770,6 +771,7 @@ export class AnalyticsOAuthService {
           escapeCsvCell(r.conversionTime),
           escapeCsvCell(r.conversionValue),
           escapeCsvCell(r.currency),
+          escapeCsvCell(r.dealId),
         ].join(","),
       ),
     ];
