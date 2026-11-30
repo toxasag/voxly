@@ -54,7 +54,7 @@ export default function PartnerPage() {
     tenant?.is_partner === true ||
     user?.role === "partner";
 
-  const handleEnterPortal = async (child: PartnerChildTenantDTO) => {
+  const handleEnterPortal = async (child: PartnerChildTenantDTO, targetPath = "/dashboard") => {
     try {
       setImpersonatingId(child.id);
       const currentAccessToken = readAccessToken();
@@ -96,7 +96,7 @@ export default function PartnerPage() {
         if (access_token && refresh_token) {
           writeTokens({ accessToken: access_token, refreshToken: refresh_token });
         }
-        const targetUrl = tenantPortalUrl(child.slug, "/dashboard");
+        const targetUrl = tenantPortalUrl(child.slug, targetPath);
         const hashParams = new URLSearchParams();
         if (access_token) hashParams.set("tenant_token", access_token);
         if (backupData) hashParams.set("impersonator_backup", JSON.stringify(backupData));
@@ -386,8 +386,11 @@ export default function PartnerPage() {
                                   />
                                   <DropdownMenuItem
                                     icon={Settings}
-                                    label="Настройки виджета"
-                                    onSelect={() => setOpenMenuId(null)}
+                                    label="Настройка онлайн-виджета"
+                                    onSelect={() => {
+                                      setOpenMenuId(null);
+                                      void handleEnterPortal(client, "/integrations/webchat");
+                                    }}
                                     className="gap-2.5 px-2.5 py-2 text-[13px]"
                                   />
                                   <DropdownMenuItem
