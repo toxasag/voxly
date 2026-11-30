@@ -17,6 +17,7 @@ import { deleteKeysByPattern, getRedisClient, isRedisAvailable } from "../../inf
 import { PartnerService } from "./partner.service.js";
 import {
   createPartnerTenantSchema,
+  scanWebsiteSchema,
   updateAuthSettingsSchema,
 } from "./partner.types.js";
 
@@ -53,6 +54,16 @@ export const partnerRoutes: FastifyPluginAsync = async (app) => {
     if (!isPartner) {
       throw new PermissionDeniedError("Доступ к партнерскому модулю разрешен только партнерам и администраторам платформы");
     }
+  });
+
+  /**
+   * POST /api/v1/partner/scan-website
+   * Сканирование сайта компании для автозаполнения названия и поддомена
+   */
+  app.post("/scan-website", async (request, reply) => {
+    const body = scanWebsiteSchema.parse(request.body);
+    const result = await service.scanCompanyWebsite(body.url);
+    return reply.status(200).send({ data: result });
   });
 
   /**

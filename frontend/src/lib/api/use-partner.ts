@@ -50,7 +50,14 @@ export interface CreatePartnerTenantPayload {
   price_override?: number | null;
   is_complimentary?: boolean;
   auth_settings?: AuthSettings;
+  website?: string;
   custom_pricing?: Record<string, unknown>;
+}
+
+export interface ScanWebsiteResultDTO {
+  url: string;
+  name: string;
+  slug: string;
 }
 
 export interface CreatePartnerTenantResponse {
@@ -125,6 +132,25 @@ export function useUpdateTenantAuthSettings(): UseMutationResult<
     },
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: partnerKeys.tenants() });
+    },
+  });
+}
+
+/**
+ * Сканирование сайта компании для автозаполнения названия и поддомена
+ */
+export function useScanPartnerWebsite(): UseMutationResult<
+  ScanWebsiteResultDTO,
+  ApiClientError,
+  { url: string }
+> {
+  return useMutation({
+    mutationFn: async (payload: { url: string }) => {
+      const res = await apiClient.post<ScanWebsiteResultDTO>(
+        "/api/v1/partner/scan-website",
+        payload,
+      );
+      return res.data;
     },
   });
 }

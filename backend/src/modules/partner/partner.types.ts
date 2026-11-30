@@ -31,8 +31,19 @@ export const createPartnerTenantSchema = z.object({
     require_telegram_auth: false,
     allow_password_auth: true,
   }),
+  website: z.string().trim().max(500).optional(),
   custom_pricing: z.record(z.unknown()).optional(),
 });
+
+export const scanWebsiteSchema = z.object({
+  url: z.string().trim().min(1, "Укажите адрес сайта").max(500),
+});
+
+export interface ScanWebsiteResultDTO {
+  url: string;
+  name: string;
+  slug: string;
+}
 
 export type CreatePartnerTenantInput = z.infer<typeof createPartnerTenantSchema>;
 
