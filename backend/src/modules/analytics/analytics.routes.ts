@@ -249,8 +249,10 @@ export const analyticsRoutes: FastifyPluginAsync = async (app) => {
       .send(csv);
   });
 
-  // Остальные маршруты требуют авторизации
-  await app.register(authenticatePlugin);
+  // Остальные маршруты требуют авторизации (изолированный Fastify scope, чтобы не затрагивать публичные маршруты выше)
+  await app.register(async (protectedApp) => {
+    const app = protectedApp;
+    await app.register(authenticatePlugin);
 
   const canRead = app.requirePermission("deals:read");
   const canAdmin = app.requirePermission("tenant:admin");
@@ -519,5 +521,6 @@ export const analyticsRoutes: FastifyPluginAsync = async (app) => {
       .parse(request.query);
     const data = analyticsOAuthService.getGoogleAdsFeedUrl(request.tenant_id, conversionName);
     return reply.send({ data });
+  });
   });
 };

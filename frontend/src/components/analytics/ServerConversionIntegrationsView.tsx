@@ -1512,18 +1512,18 @@ export function ServerConversionIntegrationsView() {
       </Sheet>
 
       {/* Шторка выбора потока GA4 или счётчика Яндекс Метрики после OAuth */}
-      <Sheet open={isOAuthSheetOpen} onOpenChange={setIsOAuthSheetOpen}>
-        <SheetContent className="w-full max-w-[520px] space-y-5 overflow-y-auto bg-white">
-          <SheetHeader>
-            <h3 className="text-sm font-semibold text-[#111111]">
-              {oauthProvider === "google"
-                ? "Выберите поток Google Analytics 4"
-                : "Выберите счётчик Яндекс Метрики"}
-            </h3>
-            <p className="text-xs text-[#666666]">
-              Система автоматически создаст необходимые API-ключи и цели.
-            </p>
-          </SheetHeader>
+      <Sheet open={isOAuthSheetOpen} onClose={() => setIsOAuthSheetOpen(false)} width="w-[520px]">
+        <SheetHeader onClose={() => setIsOAuthSheetOpen(false)}>
+          <h3 className="text-sm font-semibold text-[#111111]">
+            {oauthProvider === "google"
+              ? "Выберите поток Google Analytics 4"
+              : "Выберите счётчик Яндекс Метрики"}
+          </h3>
+        </SheetHeader>
+        <SheetContent className="p-6 space-y-5">
+          <p className="text-xs text-[#666666]">
+            Система автоматически создаст необходимые API-ключи и цели.
+          </p>
 
           {isLoadingOAuthResources && (
             <div className="flex items-center gap-2 py-8 text-xs text-[#666666]">
