@@ -4,10 +4,13 @@ import { AppError } from "../../plugins/errorHandler.js";
 import { OWNER_PERMISSIONS } from "../../config/permissions.js";
 import { ensureTenantDefaults } from "../tenant/tenant-defaults.js";
 import { tenantProvisioningQueue } from "../tenant/tenant-provisioning.queue.js";
-import type {
-  CreatePartnerTenantInput,
-  AuthSettings,
-  PartnerChildTenantDTO,
+import { validateUrl, htmlToText } from "../ai/site-crawler.js";
+import {
+  SLUG_REGEX,
+  type CreatePartnerTenantInput,
+  type AuthSettings,
+  type PartnerChildTenantDTO,
+  type ScanWebsiteResultDTO,
 } from "./partner.types.js";
 
 interface TenantRow {
@@ -92,6 +95,7 @@ export class PartnerService {
       monthly_price_rubles: priceRubles,
       base_plan: input.plan ?? "pro",
       partner_tenant_id: parentTenantId,
+      ...(input.website ? { website: input.website.trim() } : {}),
       ...(input.custom_pricing || {}),
     };
 
@@ -370,4 +374,140 @@ export class PartnerService {
       updated_at: new Date(updated.updated_at).toISOString(),
     };
   }
+
+  /**
+   * Сканирует указанный сайт компании и предлагает название портала и свободный поддомен.
+   */
+  async scanCompanyWebsite(rawUrl: string): Promise<ScanWebsiteResultDTO> {
+    const trimmed = rawUrl.trim();
+    const withProtocol = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+
+    let parsed: URL;
+    try {
+      parsed = validateUrl(withProtocol);
+    } catch (err) {
+      throw new AppError(
+        400,
+        "INVALID_WEBSITE_URL",
+        err instanceof Error ? err.message : "Некорректный адрес сайта",
+      );
+    }
+
+    let html = "";
+    try {
+      const response = await fetch(parsed.toString(), {
+        signal: AbortSignal.timeout(10_000),
+        redirect: "follow",
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36 GETVOXLY-Bot/1.0",
+          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
+        },
+      });
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+      const contentType = response.headers.get("content-type") ?? "";
+      if (!contentType.includes("html") && !contentType.includes("text") && contentType !== "") {
+        throw new Error("Страница не является HTML-документом");
+      }
+      html = await response.text();
+    } catch (err) {
+      throw new AppError(
+        422,
+        "WEBSITE_UNREACHABLE",
+        `Не удалось просканировать сайт: ${err instanceof Error ? err.message : "сайт недоступен"}`,
+      );
+    }
+
+    const ogSiteName = extractMetaContent(html, "property", "og:site_name");
+    const ogTitle = extractMetaContent(html, "property", "og:title");
+    const { title: parsedTitle } = htmlToText(html);
+
+    const domainLabel = parsed.hostname.replace(/^www\./i, "").split(".")[0] || "company";
+    const fallbackName = domainLabel.charAt(0).toUpperCase() + domainLabel.slice(1);
+
+    const rawCandidate = ogSiteName || ogTitle || parsedTitle || fallbackName;
+    const companyName = cleanCompanyTitle(rawCandidate, fallbackName);
+
+    const slugBase = normalizeSlugBase(domainLabel) || normalizeSlugBase(companyName) || "company";
+    const slug = await this.findAvailableSlug(slugBase);
+
+    return {
+      url: parsed.toString(),
+      name: companyName,
+      slug,
+    };
+  }
+
+  private async findAvailableSlug(base: string): Promise<string> {
+    let candidate = base.slice(0, 58);
+    if (candidate.length < 3) {
+      candidate = `${candidate}-crm`.slice(0, 58);
+    }
+
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const probe = attempt === 0 ? candidate : `${candidate}-${attempt + 1}`;
+      if (!SLUG_REGEX.test(probe)) continue;
+
+      const reserved = await queryOne<{ slug: string }>(
+        `SELECT slug FROM reserved_slugs WHERE slug = $1`,
+        [probe],
+      );
+      if (reserved !== null) continue;
+
+      const taken = await queryOne<{ id: string }>(
+        `SELECT id FROM tenants WHERE slug = $1`,
+        [probe],
+      );
+      if (taken === null) return probe;
+    }
+
+    return `${candidate}-${Date.now().toString().slice(-4)}`.slice(0, 63);
+  }
+}
+
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/&amp;/gi, "&")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&laquo;/gi, "«")
+    .replace(/&raquo;/gi, "»")
+    .replace(/&mdash;/gi, "—")
+    .replace(/&ndash;/gi, "–")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function extractMetaContent(html: string, attr: string, value: string): string {
+  const escaped = value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re1 = new RegExp(`<meta\\b[^>]*${attr}=["']${escaped}["'][^>]*content=["']([^"']*)["']`, "i");
+  const re2 = new RegExp(`<meta\\b[^>]*content=["']([^"']*)["'][^>]*${attr}=["']${escaped}["']`, "i");
+  const match = html.match(re1) ?? html.match(re2);
+  return match?.[1] ? decodeHtmlEntities(match[1]) : "";
+}
+
+function cleanCompanyTitle(raw: string, fallback: string): string {
+  const decoded = decodeHtmlEntities(raw);
+  const firstSegment = decoded.split(/\s+[|\u2014\u2013:]\s+|\s+-\s+/)[0]?.trim() || decoded;
+  const cleaned = firstSegment
+    .replace(/^(главная|официальный сайт)\s*[-—:]?\s*/i, "")
+    .replace(/\s*[-—:]?\s*(главная страница|официальный сайт)$/i, "")
+    .trim();
+  const result = cleaned.length >= 2 ? cleaned : decoded;
+  return (result || fallback).slice(0, 100);
+}
+
+function normalizeSlugBase(raw: string): string {
+  const slug = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return slug;
 }

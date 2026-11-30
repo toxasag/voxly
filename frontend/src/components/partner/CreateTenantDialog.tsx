@@ -14,11 +14,13 @@ import {
   EyeOff,
   Globe,
   KeyRound,
+  Loader2,
   Lock,
   LogIn,
   Mail,
   Phone,
   RefreshCw,
+  Search,
   Send,
   Shield,
   ShieldAlert,
@@ -31,6 +33,7 @@ import { cn } from "@/lib/utils";
 import { useOverlay } from "@/lib/utils/use-scroll-lock";
 import {
   useCreatePartnerTenant,
+  useScanPartnerWebsite,
   type CreatePartnerTenantResponse,
 } from "@/lib/api/use-partner";
 import { useAuth, type AuthTokensDTO } from "@/lib/auth/use-auth";
@@ -42,6 +45,7 @@ import { tenantPortalUrl } from "@/lib/auth/tenant-host";
 const SLUG_REGEX = /^[a-z0-9]([a-z0-9-]{1,61}[a-z0-9])?$/;
 
 const formSchema = z.object({
+  website: z.string().trim().max(500).optional(),
   name: z.string().trim().min(2, "Название компании должно быть не менее 2 символов").max(100),
   slug: z
     .string()
@@ -112,12 +116,15 @@ export function CreateTenantDialog({ open, onClose }: CreateTenantDialogProps) {
   } | null>(null);
 
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [scanError, setScanError] = useState<string | null>(null);
 
   const createMutation = useCreatePartnerTenant();
+  const scanWebsiteMutation = useScanPartnerWebsite();
 
   const form = useForm<FormValues>({
     resolver: zodResolver(formSchema),
     defaultValues: {
+      website: "",
       name: "",
       slug: "",
       admin_email: "",
@@ -169,6 +176,82 @@ export function CreateTenantDialog({ open, onClose }: CreateTenantDialogProps) {
     toast.info("Сгенерирован надежный пароль");
   };
 
+  const handleScanWebsite = async () => {
+    const rawUrl = (form.getValues("website") || "").trim();
+    if (!rawUrl) {
+      setScanError("Укажите адрес сайта для сканирования");
+      return;
+    }
+
+    setScanError(null);
+    try {
+      const scanned = await scanWebsiteMutation.mutateAsync({ url: rawUrl });
+      form.setValue("website", scanned.url, { shouldValidate: true });
+      form.setValue("name", scanned.name, { shouldValidate: true });
+      form.setValue("slug", scanned.slug, { shouldValidate: true });
+      toast.success("Данные с сайта подставлены");
+    } catch (err: unknown) {
+      const message =
+        err instanceof Error ? err.message : "Не удалось просканировать сайт";
+      setScanError(message);
+      toast.error(message);
+    }
+  };
+
+  const enterCreatedPortal = async (
+    created: CreatePartnerTenantResponse,
+    targetPath = "/settings",
+  ) => {
+    const currentAccessToken = readAccessToken();
+    const currentRefreshToken = readRefreshToken();
+    const child = created.tenant;
+
+    let backupData: ImpersonationBackup | null = null;
+    if (currentAccessToken) {
+      backupData = {
+        accessToken: currentAccessToken,
+        refreshToken: currentRefreshToken || currentAccessToken,
+        adminUserEmail: user?.email ?? "",
+        adminUserName: user?.name ?? "",
+        adminOriginHost: typeof window !== "undefined" ? window.location.host : "",
+        adminOriginPath: "/partner",
+        isPartner: true,
+        isPlatformOwner: user?.platform_role === "platform_owner",
+        impersonatedTenantSlug: child.slug,
+        impersonatedTenantName: child.name,
+        impersonatedUserEmail: created.admin.email,
+        enteredAt: new Date().toISOString(),
+      };
+      writeImpersonationBackup(backupData);
+    }
+
+    let tokenRes: { data: AuthTokensDTO | null } = { data: null };
+    try {
+      tokenRes = await apiClient.post<AuthTokensDTO>("/api/v1/partner/switch-tenant", {
+        target_tenant_id: child.id,
+      });
+    } catch {
+      tokenRes = await apiClient.post<AuthTokensDTO>("/api/v1/auth/impersonate", {
+        slug: child.slug,
+      });
+    }
+
+    if (tokenRes.data) {
+      const { access_token, refresh_token } = tokenRes.data;
+      if (access_token && refresh_token) {
+        writeTokens({ accessToken: access_token, refreshToken: refresh_token });
+      }
+      const targetUrl = tenantPortalUrl(child.slug, targetPath);
+      const hashParams = new URLSearchParams();
+      if (access_token) hashParams.set("tenant_token", access_token);
+      if (backupData) hashParams.set("impersonator_backup", JSON.stringify(backupData));
+
+      window.location.href = targetUrl.includes("://")
+        ? `${targetUrl}#${hashParams.toString()}`
+        : targetUrl;
+    }
+  };
+
   const onSubmit = async (values: FormValues) => {
     try {
       const priceNum = values.is_complimentary
@@ -188,18 +271,25 @@ export function CreateTenantDialog({ open, onClose }: CreateTenantDialogProps) {
         plan: values.plan,
         price_override: priceNum,
         is_complimentary: values.is_complimentary,
+        website: values.website?.trim() || undefined,
         auth_settings: {
           require_telegram_auth: values.require_telegram_auth,
           allow_password_auth: true,
         },
       });
 
-      setCreatedResult({
-        result: res,
-        pass: values.admin_password,
-      });
-
-      toast.success("Портал компании успешно создан!");
+      toast.success("Портал создан, данные отправлены на почту. Переходим в настройки...");
+      try {
+        setIsEntering(true);
+        await enterCreatedPortal(res, "/settings");
+      } catch (enterErr) {
+        console.error("Ошибка автоматического входа в созданный портал:", enterErr);
+        setIsEntering(false);
+        setCreatedResult({
+          result: res,
+          pass: values.admin_password,
+        });
+      }
     } catch (err: unknown) {
       const message =
         err instanceof Error ? err.message : "Не удалось создать компанию";
@@ -462,6 +552,65 @@ export function CreateTenantDialog({ open, onClose }: CreateTenantDialogProps) {
             </div>
           ) : (
             <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-6">
+              {/* СЕКЦИЯ 0: Сайт компании */}
+              <div className="space-y-3">
+                <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#666666] border-b border-[#f0f0f0] pb-1.5">
+                  <Globe className="h-3.5 w-3.5 text-[#4a38f5]" />
+                  <span>Сайт компании</span>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-[#111111] mb-1">
+                    Адрес сайта (необязательно)
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <div className="relative flex-1">
+                      <Globe className="absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[#888888]" />
+                      <input
+                        type="text"
+                        placeholder="https://company.ru"
+                        {...form.register("website", {
+                          onChange: () => {
+                            if (scanError) setScanError(null);
+                          },
+                        })}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && (form.getValues("website") || "").trim().length > 0) {
+                            e.preventDefault();
+                            void handleScanWebsite();
+                          }
+                        }}
+                        className={cn(
+                          "w-full rounded-[8px] border bg-white pl-8 pr-3 py-2 text-[13px] text-[#111111] placeholder:text-[#888888] transition-colors",
+                          "focus:border-[#4a38f5] focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/20",
+                          scanError ? "border-rose-400" : "border-[#e5e5e5]",
+                        )}
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      disabled={scanWebsiteMutation.isPending || isSubmitting}
+                      onClick={() => void handleScanWebsite()}
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-[8px] border border-[#e5e5e5] bg-[#fafafa] px-3 py-2 text-[13px] font-medium text-[#111111] transition-colors hover:bg-[#f0f0f0] disabled:opacity-50 cursor-pointer"
+                    >
+                      {scanWebsiteMutation.isPending ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-[#4a38f5]" />
+                      ) : (
+                        <Search className="h-3.5 w-3.5 text-[#4a38f5]" />
+                      )}
+                      <span>{scanWebsiteMutation.isPending ? "Сканирую..." : "Сканировать"}</span>
+                    </button>
+                  </div>
+                  {scanError ? (
+                    <p className="mt-1 text-xs text-rose-600">{scanError}</p>
+                  ) : (
+                    <p className="mt-1 text-[11px] text-[#888888]">
+                      Если сайт указан, система автоматически подставит название компании и поддомен.
+                    </p>
+                  )}
+                </div>
+              </div>
+
               {/* СЕКЦИЯ 1: Данные компании */}
               <div className="space-y-3">
                 <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#666666] border-b border-[#f0f0f0] pb-1.5">
