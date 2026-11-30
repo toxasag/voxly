@@ -123,11 +123,7 @@ function sanitizeReturnUrl(raw?: string | null): string {
 function formatGoogleAdsCsvTime(dateInput: Date | string): string {
   const d = new Date(dateInput);
   const valid = Number.isNaN(d.getTime()) ? new Date() : d;
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return (
-    `${valid.getUTCFullYear()}-${pad(valid.getUTCMonth() + 1)}-${pad(valid.getUTCDate())} ` +
-    `${pad(valid.getUTCHours())}:${pad(valid.getUTCMinutes())}:${pad(valid.getUTCSeconds())}+0000`
-  );
+  return valid.toISOString();
 }
 
 function escapeCsvCell(value: string): string {
@@ -762,9 +758,24 @@ export class AnalyticsOAuthService {
       return exported;
     });
 
+    // Менеджер данных Google Рекламы требует хотя бы 1 строку данных для определения схемы и типов колонок.
+    const effectiveRows =
+      rows.length > 0
+        ? rows
+        : [
+            {
+              dealId: "schema-sample-0001",
+              gclid: "EAIaIQobChMI00000000000000000000000000",
+              conversionName: payload.conversionName,
+              conversionTime: new Date().toISOString(),
+              conversionValue: "0",
+              currency: "USD",
+            },
+          ];
+
     const lines = [
       "Google Click ID,Conversion Name,Conversion Time,Conversion Value,Conversion Currency,Transaction ID",
-      ...rows.map((r) =>
+      ...effectiveRows.map((r) =>
         [
           escapeCsvCell(r.gclid),
           escapeCsvCell(r.conversionName),
