@@ -16,7 +16,6 @@ import {
   Building2,
   ListChecks,
   BarChart3,
-  PlusCircle,
   Check,
   Loader2,
   Briefcase,
@@ -29,7 +28,6 @@ import { useTenantModules } from "@/lib/api/use-tenant-modules";
 import { useProfile } from "@/lib/api/use-profile";
 import { userInitials } from "@/lib/api/use-tenant-users";
 import { ConfirmDialog } from "@/components/shared/ConfirmDialog";
-import { CreateTenantDialog } from "@/components/partner/CreateTenantDialog";
 import { Logo } from "@/components/brand";
 import { useWorkspaces, switchWorkspace } from "@/lib/api/use-workspaces";
 import {
@@ -113,7 +111,6 @@ export function Sidebar({
   const [tenantMenuOpen, setTenantMenuOpen] = useState(false);
   const [logoutOpen, setLogoutOpen] = useState(false);
   const [isLoggingOut, setIsLoggingOut] = useState(false);
-  const [createTenantOpen, setCreateTenantOpen] = useState(false);
   const [switchingSlug, setSwitchingSlug] = useState<string | null>(null);
 
   useEffect(() => {
@@ -161,10 +158,6 @@ export function Sidebar({
     () => workspaces.find((ws) => ws.is_parent) ?? null,
     [workspaces],
   );
-  const childWorkspaces = useMemo(
-    () => workspaces.filter((ws) => !ws.is_current && !ws.is_parent),
-    [workspaces],
-  );
 
   const handleSwitchWorkspace = async (targetSlug: string, isTargetParent?: boolean) => {
     if (targetSlug === displayTenant.slug) {
@@ -208,8 +201,6 @@ export function Sidebar({
     user?.role === "partner" ||
     isPlatformOwner;
 
-  const canCreateTenant = isPartner;
-
   const backup = typeof window !== "undefined" ? readImpersonationBackup() : null;
   const isImpersonatingClient = Boolean(
     impersonator ||
@@ -246,13 +237,13 @@ export function Sidebar({
   // Core Twenty workspace items
   const workspaceItems: NavItem[] = [
     { label: "Главная", href: "/dashboard", icon: LayoutDashboard, always: true },
+    ...(isPartner ? [{ label: "Кабинет партнёра", href: "/partner", icon: Briefcase, always: true }] : []),
     { label: "Входящие", href: "/inbox", icon: MessageSquare, always: true },
     { label: "Сделки", href: "/crm/deals", icon: Handshake, always: true },
     { label: "Контакты", href: "/crm/contacts", icon: Users, always: true },
     { label: "Компании", href: "/crm/companies", icon: Building2, always: true },
     { label: "Задачи", href: "/crm/tasks", icon: ListChecks, always: true },
     { label: "Аналитика", href: "/analytics", icon: BarChart3, always: true },
-    ...(isPartner ? [{ label: "Партнёрам", href: "/partner", icon: Briefcase, always: true }] : []),
   ];
 
   return (
@@ -399,55 +390,6 @@ export function Sidebar({
                 </div>
               )}
 
-              {/* Клиентские порталы партнера */}
-              {childWorkspaces.length > 0 && (
-                <div className="border-t border-[#f0f0f0]">
-                  <div className="flex items-center justify-between bg-[#fafafa]/80 px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-[#888888]">
-                    <span>Клиентские порталы</span>
-                    <span className="font-mono text-[10px] text-[#888888]">{childWorkspaces.length}</span>
-                  </div>
-                  <div className="max-h-48 overflow-y-auto divide-y divide-[#f7f7f7]">
-                    {childWorkspaces.map((ws) => (
-                      <button
-                        key={ws.id}
-                        type="button"
-                        disabled={switchingSlug !== null}
-                        onClick={() => handleSwitchWorkspace(ws.slug)}
-                        className="flex w-full items-center justify-between gap-2.5 px-3 py-2 text-left text-[13px] transition-colors hover:bg-black/[0.03]"
-                      >
-                        <div className="flex min-w-0 items-center gap-2">
-                          <div className="flex h-5 w-5 shrink-0 items-center justify-center rounded bg-black/[0.07] text-[11px] font-semibold text-[#111111]">
-                            {ws.name.charAt(0)}
-                          </div>
-                          <div className="min-w-0 truncate">
-                            <span className="block truncate text-[13px] font-medium text-[#333333]">
-                              {ws.name}
-                            </span>
-                            <span className="block truncate text-[10px] text-[#888888]">
-                              {ws.slug}.getvoxly.ru
-                            </span>
-                          </div>
-                        </div>
-
-                        <div className="flex shrink-0 items-center gap-1.5">
-                          {switchingSlug === ws.slug ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin text-[#4a38f5]" />
-                          ) : ws.is_partner ? (
-                            <span className="rounded-[4px] border border-[#4a38f5]/20 bg-[#4a38f5]/10 px-1.5 py-0.2 text-[10px] font-medium text-[#4a38f5]">
-                              Партнёр
-                            </span>
-                          ) : (
-                            <span className="rounded-[4px] border border-emerald-200 bg-emerald-50 px-1.5 py-0.2 text-[10px] font-medium text-emerald-700">
-                              {ws.status === "active" ? "активен" : ws.status}
-                            </span>
-                          )}
-                        </div>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-
               <div className="border-t border-[#f0f0f0]">
                 <p className="px-3 py-2 text-[11px] font-semibold uppercase tracking-wider text-[#888888]">
                   Компания
@@ -472,34 +414,6 @@ export function Sidebar({
                   </Link>
                 ))}
               </div>
-
-              {canCreateTenant && (
-                <>
-                  <div className="my-1 border-t border-[#f0f0f0]" />
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setTenantMenuOpen(false);
-                      setCreateTenantOpen(true);
-                    }}
-                    className="flex w-full items-start gap-2.5 px-3 py-2 text-left text-[13px] transition-colors hover:bg-black/[0.03]"
-                  >
-                    <PlusCircle className="mt-0.5 h-4 w-4 shrink-0 text-[#4a38f5]" />
-                    <span className="min-w-0 flex-1">
-                      <span className="flex items-center gap-1.5 font-medium text-[#111111]">
-                        Создать компанию
-                        <span className="rounded-[4px] bg-[#4a38f5]/10 px-1.5 py-0.2 text-[10px] font-semibold text-[#4a38f5]">
-                          Партнёр
-                        </span>
-                      </span>
-                      <span className="block truncate text-[11px] text-[#888888]">
-                        Новый клиентский портал
-                      </span>
-                    </span>
-                  </button>
-                </>
-              )}
             </div>
           </>
         )}
@@ -737,11 +651,6 @@ export function Sidebar({
         confirmLabel={isImpersonatingClient ? "Вернуться в админку" : "Выйти"}
         variant={isImpersonatingClient ? "default" : "destructive"}
         isPending={isLoggingOut}
-      />
-
-      <CreateTenantDialog
-        open={createTenantOpen}
-        onClose={() => setCreateTenantOpen(false)}
       />
 
       {/* Collapse Toggle */}

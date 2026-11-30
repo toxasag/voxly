@@ -6,13 +6,28 @@ import {
   Plus,
   ExternalLink,
   LogIn,
-  Users,
-  ShieldCheck,
   Search,
   CheckCircle2,
   Lock,
   Loader2,
+  MoreVertical,
+  X,
+  UserCog,
+  Settings,
+  Database,
+  MessageCircle,
+  MessagesSquare,
+  BarChart2,
+  SlidersHorizontal,
 } from "lucide-react";
+import {
+  DropdownMenu,
+  DropdownMenuTrigger,
+  DropdownMenuPortal,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+} from "@/components/ui/dropdown-menu";
 import { useAuth } from "@/lib/auth/use-auth";
 import { usePartnerChildTenants, type PartnerChildTenantDTO } from "@/lib/api/use-partner";
 import { CreateTenantDialog } from "@/components/partner/CreateTenantDialog";
@@ -28,6 +43,7 @@ export default function PartnerPage() {
   const [search, setSearch] = useState("");
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
   const [impersonatingId, setImpersonatingId] = useState<string | null>(null);
+  const [openMenuId, setOpenMenuId] = useState<string | null>(null);
 
   const { data: childTenants, isLoading, error } = usePartnerChildTenants();
 
@@ -38,7 +54,7 @@ export default function PartnerPage() {
     tenant?.is_partner === true ||
     user?.role === "partner";
 
-  const handleEnterPortal = async (child: PartnerChildTenantDTO) => {
+  const handleEnterPortal = async (child: PartnerChildTenantDTO, targetPath = "/dashboard") => {
     try {
       setImpersonatingId(child.id);
       const currentAccessToken = readAccessToken();
@@ -80,7 +96,7 @@ export default function PartnerPage() {
         if (access_token && refresh_token) {
           writeTokens({ accessToken: access_token, refreshToken: refresh_token });
         }
-        const targetUrl = tenantPortalUrl(child.slug, "/dashboard");
+        const targetUrl = tenantPortalUrl(child.slug, targetPath);
         const hashParams = new URLSearchParams();
         if (access_token) hashParams.set("tenant_token", access_token);
         if (backupData) hashParams.set("impersonator_backup", JSON.stringify(backupData));
@@ -259,6 +275,9 @@ export default function PartnerPage() {
                     <th className="px-4 py-2.5">Тариф</th>
                     <th className="px-4 py-2.5">Статус</th>
                     <th className="px-4 py-2.5">Создан</th>
+                    <th className="w-12 px-2 py-2.5 text-center">
+                      <span className="sr-only">Меню</span>
+                    </th>
                     <th className="px-4 py-2.5 text-right">Действия</th>
                   </tr>
                 </thead>
@@ -318,6 +337,117 @@ export default function PartnerPage() {
 
                         <td className="px-4 py-3 text-xs text-[#666666] font-mono">
                           {new Date(client.created_at).toLocaleDateString("ru-RU")}
+                        </td>
+
+                        <td className="px-2 py-3 text-center">
+                          <DropdownMenu
+                            open={openMenuId === client.id}
+                            onOpenChange={(isOpen) => setOpenMenuId(isOpen ? client.id : null)}
+                          >
+                            <DropdownMenuTrigger>
+                              <button
+                                type="button"
+                                aria-label={`Меню клиента ${client.name}`}
+                                className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-[#e5e5e5] bg-white text-[#666666] transition-colors hover:border-[#d4d4d4] hover:bg-[#fafafa] hover:text-[#111111] cursor-pointer"
+                              >
+                                <MoreVertical className="h-4 w-4" />
+                              </button>
+                            </DropdownMenuTrigger>
+                            <DropdownMenuPortal>
+                              <DropdownMenuContent
+                                align="end"
+                                className="w-64 p-0 overflow-hidden"
+                              >
+                                <div className="flex items-start justify-between gap-2 border-b border-[#f0f0f0] px-3 py-2.5">
+                                  <div className="min-w-0">
+                                    <div className="truncate text-[13px] font-semibold text-[#111111]">
+                                      {client.name}
+                                    </div>
+                                    <div className="truncate font-mono text-[11px] text-[#888888]">
+                                      {client.slug}.getvoxly.ru
+                                    </div>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => setOpenMenuId(null)}
+                                    aria-label="Закрыть меню"
+                                    className="rounded p-0.5 text-[#888888] transition-colors hover:bg-black/[0.04] hover:text-[#111111] cursor-pointer"
+                                  >
+                                    <X className="h-3.5 w-3.5" />
+                                  </button>
+                                </div>
+
+                                <div className="p-1">
+                                  <DropdownMenuItem
+                                    icon={UserCog}
+                                    label="Редактировать профиль"
+                                    onSelect={() => setOpenMenuId(null)}
+                                    className="gap-2.5 px-2.5 py-2 text-[13px]"
+                                  />
+                                  <DropdownMenuItem
+                                    icon={Settings}
+                                    label="Настройка онлайн-виджета"
+                                    onSelect={() => {
+                                      setOpenMenuId(null);
+                                      void handleEnterPortal(client, "/integrations/webchat");
+                                    }}
+                                    className="gap-2.5 px-2.5 py-2 text-[13px]"
+                                  />
+                                  <DropdownMenuItem
+                                    icon={Database}
+                                    label="Данные сканирования"
+                                    onSelect={() => setOpenMenuId(null)}
+                                    className="gap-2.5 px-2.5 py-2 text-[13px]"
+                                  />
+                                  <DropdownMenuItem
+                                    icon={Building2}
+                                    label="Сведения о компании"
+                                    onSelect={() => setOpenMenuId(null)}
+                                    className="gap-2.5 px-2.5 py-2 text-[13px]"
+                                  />
+
+                                  <DropdownMenuSeparator className="my-1 bg-[#f0f0f0]" />
+
+                                  <DropdownMenuItem
+                                    icon={MessageCircle}
+                                    label="Демо-чат"
+                                    onSelect={() => setOpenMenuId(null)}
+                                    className="gap-2.5 px-2.5 py-2 text-[13px]"
+                                  />
+
+                                  <DropdownMenuSeparator className="my-1 bg-[#f0f0f0]" />
+
+                                  <DropdownMenuItem
+                                    icon={MessagesSquare}
+                                    label="Диалоги с клиентами"
+                                    onSelect={() => {
+                                      setOpenMenuId(null);
+                                      void handleEnterPortal(client, "/inbox");
+                                    }}
+                                    className="gap-2.5 px-2.5 py-2 text-[13px]"
+                                  />
+                                  <DropdownMenuItem
+                                    icon={BarChart2}
+                                    label="Просмотр аналитики"
+                                    onSelect={() => {
+                                      setOpenMenuId(null);
+                                      void handleEnterPortal(client, "/analytics");
+                                    }}
+                                    className="gap-2.5 px-2.5 py-2 text-[13px]"
+                                  />
+
+                                  <DropdownMenuSeparator className="my-1 bg-[#f0f0f0]" />
+
+                                  <DropdownMenuItem
+                                    icon={SlidersHorizontal}
+                                    label="Действия с клиентом"
+                                    onSelect={() => setOpenMenuId(null)}
+                                    className="gap-2.5 px-2.5 py-2 text-[13px]"
+                                  />
+                                </div>
+                              </DropdownMenuContent>
+                            </DropdownMenuPortal>
+                          </DropdownMenu>
                         </td>
 
                         <td className="px-4 py-3 text-right">
