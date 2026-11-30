@@ -23,6 +23,47 @@ import { GoogleAdsConversionProvider } from "./providers/google-ads-conversion.p
 
 const QUEUE_NAME = "conversion-events";
 
+export const FIRST_MESSAGE_CHANNEL_EVENTS: ReadonlySet<string> = new Set([
+  "Chat",
+  "Telegram",
+  "WhatsApp",
+  "VK",
+  "MAX",
+  "chat_message_sent",
+]);
+
+/**
+ * Преобразует канал входящего обращения в имя события первого сообщения.
+ */
+export function channelToFirstMessageEvent(channel?: string | null): string {
+  switch ((channel || "").toLowerCase()) {
+    case "telegram":
+      return "Telegram";
+    case "whatsapp":
+      return "WhatsApp";
+    case "vk":
+      return "VK";
+    case "max":
+      return "MAX";
+    case "webchat":
+    default:
+      return "Chat";
+  }
+}
+
+/**
+ * Проверяет, предоставлены ли реальные контакты клиента (телефон или email).
+ */
+export function hasLeadContactDetails(contact: {
+  email?: string | null;
+  phone?: string | null;
+}): boolean {
+  return Boolean(
+    (contact.phone && contact.phone.trim().length > 0) ||
+      (contact.email && contact.email.trim().length > 0),
+  );
+}
+
 function safeDecrypt(val: unknown): string {
   if (typeof val !== "string" || !val) return "";
   if (val.startsWith("v1:")) {
@@ -444,10 +485,42 @@ export class ConversionDispatcherService {
   }
 
   /**
-   * Отправка серверной конверсии «Лид» при создании новой сделки
+   * Отправка серверной конверсии «Лид» при создании новой сделки:
+   * срабатывает только когда предоставлены контакты и сделка на этапе «Новый лид» (или сразу выиграна).
    */
   async handleDealCreated(payload: { tenantId: string; dealId: string }): Promise<void> {
-    const eventPayload = await this.buildDealEventPayload(payload.tenantId, payload.dealId, undefined, "Lead");
+    const eventPayload = await this.buildDealEventPayload(payload.tenantId, payload.dealId);
+    if (!eventPayload) return;
+
+    if (eventPayload.eventName === "Lead") {
+      if (!hasLeadContactDetails(eventPayload)) {
+        return;
+      }
+      await this.enqueueEvent(eventPayload);
+      return;
+    }
+
+    if (eventPayload.isWon) {
+      await this.enqueueEvent(eventPayload);
+    }
+  }
+
+  /**
+   * Отправка серверной конверсии первого сообщения по каналу
+   * (Chat для webchat, Telegram/WhatsApp/VK/MAX для мессенджеров).
+   */
+  async handleFirstMessage(payload: {
+    tenantId: string;
+    dealId: string;
+    channel?: string | null;
+  }): Promise<void> {
+    const eventName = channelToFirstMessageEvent(payload.channel);
+    const eventPayload = await this.buildDealEventPayload(
+      payload.tenantId,
+      payload.dealId,
+      undefined,
+      eventName,
+    );
     if (eventPayload) {
       await this.enqueueEvent(eventPayload);
     }
@@ -468,9 +541,13 @@ export class ConversionDispatcherService {
     stageId: string;
   }): Promise<void> {
     const eventPayload = await this.buildDealEventPayload(payload.tenantId, payload.dealId, payload.stageId);
-    if (eventPayload) {
-      await this.enqueueEvent(eventPayload);
+    if (!eventPayload) return;
+
+    if (eventPayload.eventName === "Lead" && !hasLeadContactDetails(eventPayload)) {
+      return;
     }
+
+    await this.enqueueEvent(eventPayload);
   }
 
   private async drainInMemoryQueue(): Promise<void> {
@@ -614,7 +691,7 @@ export class ConversionDispatcherService {
         if (payload.eventName === "Lead" && eventRules.onLeadCreated === false) {
           continue;
         }
-        if (payload.eventName === "Chat" && eventRules.onFirstMessage === false) {
+        if (FIRST_MESSAGE_CHANNEL_EVENTS.has(payload.eventName || "") && eventRules.onFirstMessage === false) {
           continue;
         }
 

@@ -1,6 +1,9 @@
 import { randomBytes } from "node:crypto";
 import { query, queryOne } from "../../db/client.js";
-import { conversionDispatcher } from "./conversion-dispatcher.service.js";
+import {
+  channelToFirstMessageEvent,
+  conversionDispatcher,
+} from "./conversion-dispatcher.service.js";
 import { yandexChatUploadService } from "./yandex-chat-upload.service.js";
 import type {
   CreateAnalyticsClickPayload,
@@ -166,6 +169,7 @@ export class AttributionEngineService {
       username?: string | null;
       chatId?: string | null;
       tokenFromText?: string | null;
+      skipConversionDispatch?: boolean;
     },
   ): Promise<boolean> {
     // 1. Извлекаем токен ref_... из текста
@@ -259,14 +263,17 @@ export class AttributionEngineService {
     }
 
     // Ставим задачу отправки серверных конверсий
-    await this.dispatchConversionForSession(session);
+    await this.dispatchConversionForSession(session, extraMeta?.skipConversionDispatch);
     return true;
   }
 
   /**
    * Отправка серверных конверсий в рекламные системы по сессии.
    */
-  private async dispatchConversionForSession(session: AnalyticsSessionRow): Promise<void> {
+  private async dispatchConversionForSession(
+    session: AnalyticsSessionRow,
+    skipConversionDispatch = false,
+  ): Promise<void> {
     const tenantId = session.tenant_id;
 
     // 1. Яндекс.Метрика: ищем подходящий счётчик
@@ -308,21 +315,24 @@ export class AttributionEngineService {
       }
     }
 
-    // 2. Отправка в GA4 / Meta / VK через conversionDispatcher
-    await conversionDispatcher.enqueueEvent({
-      tenantId,
-      dealTitle: `Чат из ${session.messenger_type}`,
-      stageName: "Первое сообщение",
-      budget: 0,
-      currency: "RUB",
-      clientId: session.ga_client_id,
-      ymUid: session.ym_client_id,
-      yandexuid: session.yandexuid,
-      gaId: session.ga_client_id,
-      fbId: session.fbclid,
-      eventName: "chat_message_sent",
-      sourceUrl: session.page_url,
-    });
+    // 2. Отправка в GA4 / Meta / VK через conversionDispatcher (если не делегировано в crm-pipeline)
+    if (!skipConversionDispatch) {
+      await conversionDispatcher.enqueueEvent({
+        tenantId,
+        dealTitle: `Чат из ${session.messenger_type}`,
+        stageName: "Первое сообщение",
+        budget: 0,
+        currency: "RUB",
+        clientId: session.ga_client_id,
+        ymUid: session.ym_client_id,
+        yandexuid: session.yandexuid,
+        gaId: session.ga_client_id,
+        gclid: session.gclid,
+        fbId: session.fbclid,
+        eventName: channelToFirstMessageEvent(session.messenger_type),
+        sourceUrl: session.page_url,
+      });
+    }
   }
 
   /**
