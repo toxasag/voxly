@@ -377,72 +377,64 @@ export default function PartnerPage() {
                                   </button>
                                 </div>
 
-                                <div className="py-1">
+                                <div className="p-1">
                                   <DropdownMenuItem
+                                    icon={UserCog}
+                                    label="Редактировать профиль"
                                     onSelect={() => setOpenMenuId(null)}
-                                    className="gap-2.5 px-3 py-2 text-[13px]"
-                                  >
-                                    <UserCog className="h-4 w-4 shrink-0 text-[#666666]" />
-                                    <span>Редактировать профиль</span>
-                                  </DropdownMenuItem>
+                                    className="gap-2.5 px-2.5 py-2 text-[13px]"
+                                  />
                                   <DropdownMenuItem
+                                    icon={Settings}
+                                    label="Настройки виджета"
                                     onSelect={() => setOpenMenuId(null)}
-                                    className="gap-2.5 px-3 py-2 text-[13px]"
-                                  >
-                                    <Settings className="h-4 w-4 shrink-0 text-[#666666]" />
-                                    <span>Настройки виджета</span>
-                                  </DropdownMenuItem>
+                                    className="gap-2.5 px-2.5 py-2 text-[13px]"
+                                  />
                                   <DropdownMenuItem
+                                    icon={Database}
+                                    label="Данные сканирования"
                                     onSelect={() => setOpenMenuId(null)}
-                                    className="gap-2.5 px-3 py-2 text-[13px]"
-                                  >
-                                    <Database className="h-4 w-4 shrink-0 text-emerald-600" />
-                                    <span>Данные сканирования</span>
-                                  </DropdownMenuItem>
+                                    className="gap-2.5 px-2.5 py-2 text-[13px]"
+                                  />
                                   <DropdownMenuItem
+                                    icon={Building2}
+                                    label="Сведения о компании"
                                     onSelect={() => setOpenMenuId(null)}
-                                    className="gap-2.5 px-3 py-2 text-[13px]"
-                                  >
-                                    <Building2 className="h-4 w-4 shrink-0 text-[#666666]" />
-                                    <span>Сведения о компании</span>
-                                  </DropdownMenuItem>
+                                    className="gap-2.5 px-2.5 py-2 text-[13px]"
+                                  />
 
                                   <DropdownMenuSeparator className="my-1 bg-[#f0f0f0]" />
 
                                   <DropdownMenuItem
+                                    icon={MessageCircle}
+                                    label="Демо-чат"
                                     onSelect={() => setOpenMenuId(null)}
-                                    className="gap-2.5 px-3 py-2 text-[13px]"
-                                  >
-                                    <MessageCircle className="h-4 w-4 shrink-0 text-[#666666]" />
-                                    <span>Демо-чат</span>
-                                  </DropdownMenuItem>
+                                    className="gap-2.5 px-2.5 py-2 text-[13px]"
+                                  />
 
                                   <DropdownMenuSeparator className="my-1 bg-[#f0f0f0]" />
 
                                   <DropdownMenuItem
+                                    icon={MessagesSquare}
+                                    label="Диалоги с клиентами"
                                     onSelect={() => setOpenMenuId(null)}
-                                    className="gap-2.5 px-3 py-2 text-[13px]"
-                                  >
-                                    <MessagesSquare className="h-4 w-4 shrink-0 text-[#666666]" />
-                                    <span>Диалоги с клиентами</span>
-                                  </DropdownMenuItem>
+                                    className="gap-2.5 px-2.5 py-2 text-[13px]"
+                                  />
                                   <DropdownMenuItem
+                                    icon={BarChart2}
+                                    label="Просмотр аналитики"
                                     onSelect={() => setOpenMenuId(null)}
-                                    className="gap-2.5 px-3 py-2 text-[13px]"
-                                  >
-                                    <BarChart2 className="h-4 w-4 shrink-0 text-[#666666]" />
-                                    <span>Просмотр аналитики</span>
-                                  </DropdownMenuItem>
+                                    className="gap-2.5 px-2.5 py-2 text-[13px]"
+                                  />
 
                                   <DropdownMenuSeparator className="my-1 bg-[#f0f0f0]" />
 
                                   <DropdownMenuItem
+                                    icon={SlidersHorizontal}
+                                    label="Действия с клиентом"
                                     onSelect={() => setOpenMenuId(null)}
-                                    className="gap-2.5 px-3 py-2 text-[13px]"
-                                  >
-                                    <SlidersHorizontal className="h-4 w-4 shrink-0 text-[#666666]" />
-                                    <span>Действия с клиентом</span>
-                                  </DropdownMenuItem>
+                                    className="gap-2.5 px-2.5 py-2 text-[13px]"
+                                  />
                                 </div>
                               </DropdownMenuContent>
                             </DropdownMenuPortal>
