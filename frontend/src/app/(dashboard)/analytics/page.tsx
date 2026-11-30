@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { RefreshCw, BarChart2, Radio, MessageSquareText, Split } from "lucide-react";
 import { KpiCards } from "@/components/analytics/KpiCards";
 import { PnlChart } from "@/components/analytics/PnlChart";
@@ -13,6 +13,16 @@ import { Skeleton } from "@/components/shared/Skeleton";
 
 export default function AnalyticsPage() {
   const [activeTab, setActiveTab] = useState<"overview" | "conversions" | "webchat" | "prechat">("overview");
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const tab = params.get("tab");
+    if (tab === "conversions" || tab === "webchat" || tab === "prechat" || tab === "overview") {
+      setActiveTab(tab);
+    } else if (params.get("oauth_session") || params.get("oauth_error")) {
+      setActiveTab("conversions");
+    }
+  }, []);
   const { data, isLoading, isError, error, refetch, isFetching } = useAnalyticsOverview();
 
   return (
