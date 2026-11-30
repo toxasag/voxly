@@ -1,0 +1,240 @@
+# =============================================================================
+# GETVOXLY — автономный Docker Compose для развёртывания на новом VPS с нуля.
+# Не зависит от внешней сети automation_automation_net и automation-redis-1.
+#
+# Использование:
+#   sh scripts/bootstrap-vps.sh
+# или вручную:
+#   docker compose -f docker-compose.standalone.yml up -d --build
+# =============================================================================
+
+services:
+  db:
+    build:
+      context: .
+      dockerfile: docker/postgres-pgvector.Dockerfile
+    image: getvoxly-postgres-pgvector:16-0.8.0
+    restart: unless-stopped
+    mem_limit: 1536m
+    cpus: "2.0"
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_buffers=256MB"
+      - "-c"
+      - "work_mem=8MB"
+      - "-c"
+      - "effective_cache_size=768MB"
+      - "-c"
+      - "max_connections=100"
+    environment:
+      POSTGRES_USER: getvoxly
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: getvoxly
+    volumes:
+      - getvoxly_pg_data:/var/lib/postgresql/data
+      - ./backend/src/db/02-seed.sql:/docker-entrypoint-initdb.d/02-seed.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U getvoxly -d getvoxly"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - getvoxly_net
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    mem_limit: 256m
+    cpus: "0.5"
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - getvoxly_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - getvoxly_net
+
+  backend:
+    build: ./backend
+    restart: unless-stopped
+    mem_limit: 1024m
+    cpus: "2.0"
+    ports:
+      - "127.0.0.1:4000:4000"
+    environment:
+      NODE_ENV: production
+      NODE_OPTIONS: "--max-old-space-size=768"
+      HOST: 0.0.0.0
+      PORT: 4000
+      DATABASE_URL: postgresql://app_user:${APP_DB_PASSWORD:?APP_DB_PASSWORD is required}@db:5432/getvoxly
+      MIGRATION_DATABASE_URL: postgresql://getvoxly:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@db:5432/getvoxly
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
+      ACCESS_TOKEN_TTL: 15m
+      REFRESH_TOKEN_TTL_DAYS: 30
+      OTP_TTL_MINUTES: 5
+      OTP_MAX_ATTEMPTS: 5
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000}
+      PUBLIC_API_URL: ${PUBLIC_API_URL:-http://localhost:4000}
+      PUBLIC_APP_URL: ${PUBLIC_APP_URL:-http://localhost:3000}
+      TELEGRAM_AUTH_BOT_TOKEN: ${TELEGRAM_AUTH_BOT_TOKEN:-}
+      TELEGRAM_AUTH_BOT_USERNAME: ${TELEGRAM_AUTH_BOT_USERNAME:-GetVoxlybot}
+      TELEGRAM_WEBHOOK_SECRET: ${TELEGRAM_WEBHOOK_SECRET:-}
+      TELEGRAM_API_ID: ${TELEGRAM_API_ID:-}
+      TELEGRAM_API_HASH: ${TELEGRAM_API_HASH:-}
+      CREDENTIALS_ENCRYPTION_KEY: ${CREDENTIALS_ENCRYPTION_KEY:-}
+      MAX_BOT_TOKEN: ${MAX_BOT_TOKEN:-}
+      MAX_BOT_USERNAME: ${MAX_BOT_USERNAME:-id505030516451_bot}
+      MAX_WEBHOOK_SECRET: ${MAX_WEBHOOK_SECRET:-}
+      EVOLUTION_API_URL: ${EVOLUTION_API_URL:-http://evolution-api:8080}
+      EVOLUTION_API_KEY: ${EVOLUTION_API_KEY:-}
+      EVOLUTION_WEBHOOK_SECRET: ${EVOLUTION_WEBHOOK_SECRET:-}
+      MAX_BRIDGE_URL: ${MAX_BRIDGE_URL:-http://max-bridge:3010}
+      VOXLY_SERVICE_TOKEN: ${VOXLY_SERVICE_TOKEN:-}
+      REDIS_URL: redis://redis:6379/1
+      LLM_API_BASE_URL: ${LLM_API_BASE_URL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_EMBEDDING_MODEL: ${LLM_EMBEDDING_MODEL:-openrouter/openai/text-embedding-3-small}
+      GEMINI_API_KEYS: ${GEMINI_API_KEYS:-}
+      OPENAI_API_KEYS: ${OPENAI_API_KEYS:-}
+      DEEPSEEK_API_KEYS: ${DEEPSEEK_API_KEYS:-}
+      NODE_EXTRA_CA_CERTS: /usr/local/share/ca-certificates/russian_trusted_root_ca_pem.crt
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-465}
+      SMTP_SECURE: ${SMTP_SECURE:-true}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_FROM: ${SMTP_FROM:-"Voxly" <admin@getvoxly.ru>}
+      ROBOKASSA_MERCHANT_LOGIN: ${ROBOKASSA_MERCHANT_LOGIN:-}
+      ROBOKASSA_PASSWORD_1: ${ROBOKASSA_PASSWORD_1:-}
+      ROBOKASSA_PASSWORD_2: ${ROBOKASSA_PASSWORD_2:-}
+      ROBOKASSA_IS_TEST: ${ROBOKASSA_IS_TEST:-true}
+      ROBOKASSA_HASH_ALGO: ${ROBOKASSA_HASH_ALGO:-SHA256}
+      ROBOKASSA_TAX: ${ROBOKASSA_TAX:-none}
+    volumes:
+      - uploads-data:/app/uploads
+      - /tmp:/tmp
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:4000/health >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks:
+      - getvoxly_net
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:4000}
+    restart: unless-stopped
+    mem_limit: 768m
+    cpus: "1.5"
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      NODE_ENV: production
+      NODE_OPTIONS: "--max-old-space-size=512"
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:4000}
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/ >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - getvoxly_net
+
+  evolution-api:
+    image: ${EVOLUTION_API_IMAGE:-evoapicloud/evolution-api:v2.3.7}
+    restart: unless-stopped
+    mem_limit: 1024m
+    cpus: "1.0"
+    environment:
+      SERVER_URL: ${EVOLUTION_SERVER_URL:-http://evolution-api:8080}
+      AUTHENTICATION_API_KEY: ${EVOLUTION_API_KEY:?EVOLUTION_API_KEY is required}
+      AUTHENTICATION_EXPOSE_IN_FETCH_INSTANCES: "true"
+      DATABASE_ENABLED: "true"
+      DATABASE_PROVIDER: postgresql
+      DATABASE_CONNECTION_URI: postgresql://getvoxly:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@db:5432/evolution
+      DATABASE_CONNECTION_CLIENT_NAME: evolution_getvoxly
+      CACHE_REDIS_ENABLED: "true"
+      CACHE_REDIS_URI: redis://redis:6379/6
+      CACHE_REDIS_PREFIX_KEY: evolution
+      LOG_LEVEL: ERROR,WARN,INFO
+      DEL_INSTANCE: "false"
+      CONFIG_SESSION_PHONE_CLIENT: Voxly
+      CONFIG_SESSION_PHONE_NAME: Chrome
+      CONFIG_SESSION_PHONE_VERSION: 2.3000.1043705293
+      QRCODE_LIMIT: 30
+    volumes:
+      - evolution-instances:/evolution/instances
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/ >/dev/null 2>&1 || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - getvoxly_net
+
+  max-bridge:
+    build:
+      context: .
+      dockerfile: apps/max-bridge/Dockerfile
+    image: voxly-max-bridge:latest
+    restart: unless-stopped
+    mem_limit: 512m
+    cpus: "1.0"
+    environment:
+      VOXLY_SERVICE_TOKEN: ${VOXLY_SERVICE_TOKEN:-}
+      SAAS_API_URL: http://backend:4000
+      MAX_BRIDGE_PORT: 3010
+      MAX_SESSION_DIR: /data/max-sessions
+    volumes:
+      - max-sessions-data:/data/max-sessions
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3010/health', timeout=3)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks:
+      - getvoxly_net
+
+volumes:
+  getvoxly_pg_data:
+  getvoxly_redis_data:
+  evolution-instances:
+  max-sessions-data:
+  uploads-data:
+
+networks:
+  getvoxly_net:
+    driver: bridge

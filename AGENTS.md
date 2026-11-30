@@ -91,6 +91,7 @@
 - **Перед правкой:** проверь `docs/ARCHITECTURE_MAP.md` (раздел Blast Radius) и `.vibecodetm-memory/IMPORTED_BY.md`; при изменении таблицы/миграции проверь максимальный номер миграции и синхронизируй `backend/src/db/schema.sql`.
 - **Перед `git push`:** `npm run typecheck` (`tsc --noEmit`) и `npm test` в `backend/` и `frontend/`, отсутствие `: any` / `@ts-ignore` / `@ts-expect-error` (блокируется `.github/workflows/security.yml`).
 - **Перед деплоем (`scripts/deploy.sh` / `/usr/local/bin/vf-deploy`):** подтверждены `GETVOXLY_RELEASE_APPROVED=yes` и `GETVOXLY_RESTORE_VERIFIED`, проверена совместимость новых env-переменных с `/opt/getvoxly/.env` на VPS и отработаны health-гейты (`https://api.getvoxly.ru/health`, `https://getvoxly.ru/login`).
+- **Паритет с новым VPS и GitHub (ОБЯЗАТЕЛЬНО):** любые доработки прода нужно коммитить и пушить в GitHub (`master`), не оставляя ручных правок только на VPS в `/opt/getvoxly`; при добавлении новых переменных окружения обязательно обновлять `.env.example` и `docker-compose.standalone.yml`, чтобы сервис в любой момент разворачивался с GitHub на новый VPS и полностью работал.
 
 ## 4. SPEC-DRIVEN DEVELOPMENT & DOCS DISCIPLINE
 

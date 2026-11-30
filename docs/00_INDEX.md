@@ -87,6 +87,7 @@
 ├── 05_02_DEPLOY.md              ← Деплой по ключу, ControlMaster, отсоединённая сборка и health gates
 ├── 05_03_SAFE_RELEASE.md        ← Approval gates, backup artifacts и безопасный rollback
 └── 05_04_RUNTIME_TOPOLOGY.md    ← Release manifest, Docker/NPM topology, Redis/BullMQ, auth path, DB snapshot
+└── 05_05_NEW_VPS_INSTALL.md     ← Установка GETVOXLY на новый VPS из GitHub (docker-compose.standalone.yml)
 ```
 
 > Читается в момент аварии: команды даны копипастой, без отсылок к другим документам.
