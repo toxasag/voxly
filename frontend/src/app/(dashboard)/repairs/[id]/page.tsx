@@ -920,7 +920,7 @@ export default function RepairDetailPage() {
                           variant={
                             ticket.deal_payment_status === "paid"
                               ? "success"
-                              : ticket.deal_payment_status === "invoiced"
+                              : ticket.deal_payment_status === "partial" || ticket.deal_payment_status === "invoiced"
                                 ? "warning"
                                 : "neutral"
                           }
@@ -929,9 +929,11 @@ export default function RepairDetailPage() {
                         >
                           {ticket.deal_payment_status === "paid"
                             ? "Оплачен"
-                            : ticket.deal_payment_status === "invoiced"
-                              ? "Выставлен счет"
-                              : "Не оплачен"}
+                            : ticket.deal_payment_status === "partial"
+                              ? "Частично оплачена"
+                              : ticket.deal_payment_status === "invoiced"
+                                ? "Выставлен счет"
+                                : "Не оплачен"}
                         </StatusBadge>
                       </div>
                     </div>
@@ -1437,7 +1439,7 @@ export default function RepairDetailPage() {
                                 variant={
                                   ticket.deal_payment_status === "paid"
                                     ? "success"
-                                    : ticket.deal_payment_status === "invoiced"
+                                    : ticket.deal_payment_status === "partial" || ticket.deal_payment_status === "invoiced"
                                       ? "warning"
                                       : "neutral"
                                 }
@@ -1446,9 +1448,11 @@ export default function RepairDetailPage() {
                               >
                                 {ticket.deal_payment_status === "paid"
                                   ? "Оплачен"
-                                  : ticket.deal_payment_status === "invoiced"
-                                    ? "Выставлен счет"
-                                    : "Не оплачен"}
+                                  : ticket.deal_payment_status === "partial"
+                                    ? "Частично оплачена"
+                                    : ticket.deal_payment_status === "invoiced"
+                                      ? "Выставлен счет"
+                                      : "Не оплачен"}
                               </StatusBadge>
                             </div>
                           </div>

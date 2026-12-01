@@ -229,9 +229,12 @@ export const FinancialSummary = memo(function FinancialSummary({
     [createTransaction, refetchEconomics, onRefresh],
   );
 
-  // Заказ или вся сделка полностью оплачены
+  // Заказ полностью оплачен только если статус самого наряда `paid` (и нет непокрытых допов)
   const isFullyPaid = useMemo(() => {
-    if (paymentStatus === "paid" || dealPaymentStatus === "paid") {
+    if (paymentStatus === "partial") {
+      return false;
+    }
+    if (paymentStatus === "paid") {
       return true;
     }
     const paidInvoicesTotal = invoices
@@ -242,12 +245,8 @@ export const FinancialSummary = memo(function FinancialSummary({
       return true;
     }
 
-    if (invoices.length > 0 && invoices.every((i) => i.status === "paid" || i.status === "cancelled")) {
-      return true;
-    }
-
     return false;
-  }, [paymentStatus, dealPaymentStatus, invoices, summary.totalClient]);
+  }, [paymentStatus, invoices, summary.totalClient]);
 
   const handleDownloadPdf = useCallback(async (inv: InvoiceDTO) => {
     try {
@@ -386,6 +385,8 @@ export const FinancialSummary = memo(function FinancialSummary({
           <div>
             {isFullyPaid || paymentStatus === "paid" ? (
               <TagPill color="emerald">Оплачен</TagPill>
+            ) : paymentStatus === "partial" ? (
+              <TagPill color="amber">Частично оплачен</TagPill>
             ) : paymentStatus === "invoiced" ? (
               <TagPill color="sky">Счёт выставлен</TagPill>
             ) : (

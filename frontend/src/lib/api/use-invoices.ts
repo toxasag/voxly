@@ -792,6 +792,7 @@ export function useDeleteInvoice(): UseMutationResult<{ success: boolean; id: st
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["invoices"] });
       void queryClient.invalidateQueries({ queryKey: ["repairs"] });
+      void queryClient.invalidateQueries({ queryKey: ["deals"] });
       void queryClient.invalidateQueries({ queryKey: financeKeys.all });
     },
   });
@@ -832,6 +833,7 @@ export function useBulkUpdateInvoices(): UseMutationResult<
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["invoices"] });
       void queryClient.invalidateQueries({ queryKey: ["repairs"] });
+      void queryClient.invalidateQueries({ queryKey: ["deals"] });
       void queryClient.invalidateQueries({ queryKey: financeKeys.all });
     },
   });
@@ -860,6 +862,7 @@ export function useBulkDeleteInvoices(): UseMutationResult<
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["invoices"] });
       void queryClient.invalidateQueries({ queryKey: ["repairs"] });
+      void queryClient.invalidateQueries({ queryKey: ["deals"] });
       void queryClient.invalidateQueries({ queryKey: financeKeys.all });
     },
   });
@@ -898,6 +901,7 @@ export interface CreateInvoiceFromActsPayload {
   currency?: string;
   notes?: string;
   sync_to_elba?: boolean;
+  only_unpaid?: boolean;
 }
 
 export interface BatchPaymentPayload {
@@ -941,6 +945,7 @@ export function useCreateInvoiceFromActs(): UseMutationResult<
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["invoices"] });
       void queryClient.invalidateQueries({ queryKey: ["repairs"] });
+      void queryClient.invalidateQueries({ queryKey: ["deals"] });
       void queryClient.invalidateQueries({ queryKey: financeKeys.all });
     },
   });

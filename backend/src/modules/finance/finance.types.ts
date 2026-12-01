@@ -178,6 +178,7 @@ export const createInvoiceFromActsSchema = z.object({
   currency: z.string().length(3).default("RUB"),
   notes: z.string().max(2000).optional().or(z.literal("")),
   sync_to_elba: z.boolean().optional(),
+  only_unpaid: z.boolean().default(true),
 });
 
 export const sendInvoiceSchema = z.object({

@@ -296,6 +296,8 @@ export const BatchPaymentModal = memo(function BatchPaymentModal({
                                 </span>
                               ) : isPaid ? (
                                 <TagPill color="emerald">Оплачен</TagPill>
+                              ) : act.paymentStatus === "partial" ? (
+                                <TagPill color="amber">Частично оплачен</TagPill>
                               ) : act.paymentStatus === "invoiced" ? (
                                 <TagPill color="sky">Выставлен счёт</TagPill>
                               ) : (

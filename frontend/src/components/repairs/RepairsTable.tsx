@@ -971,6 +971,7 @@ export const RepairsTable = memo(function RepairsTable({
                 <option value="all">Все</option>
                 <option value="unpaid">Не оплачен</option>
                 <option value="invoiced">Счет выставлен</option>
+                <option value="partial">Частично оплачен</option>
                 <option value="paid">Оплачен</option>
               </select>
             </div>
