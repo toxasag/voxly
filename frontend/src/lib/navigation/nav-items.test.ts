@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   CORE_NAV,
+  MARKETING_NAV,
   MARKETPLACE_NAV,
   MODULE_NAV,
   CHANNEL_NAV,
@@ -10,6 +11,7 @@ import {
   isNavItemVisible,
   visibleChannelNav,
   visibleMainNav,
+  visibleMarketingNav,
   type NavItem,
 } from "@/lib/navigation/nav-items";
 import type { Permission } from "@/types";
@@ -171,5 +173,27 @@ describe("visibleMainNav / visibleChannelNav", () => {
 
     expect(none.map((item) => item.label)).toEqual(["Сайты"]);
     expect(one.map((item) => item.label)).toEqual(["Сайты", "Telegram"]);
+  });
+
+  it("блок модулей идёт в порядке Сервисный центр → Услуги/Товары → Финансы", () => {
+    expect(MODULE_NAV.map((item) => item.label)).toEqual([
+      "Сервисный центр",
+      "Услуги/Товары",
+      "Финансы",
+    ]);
+  });
+
+  it("AI-боты перенесены в блок Маркетинг и фильтруются по модулю и праву", () => {
+    expect(MARKETING_NAV.map((item) => item.label)).toEqual([
+      "Сторис",
+      "Автоворонки",
+      "AI-боты",
+    ]);
+
+    const withoutAiBots = visibleMarketingNav(new Set(), permissionSet("tenant:admin"));
+    const withAiBots = visibleMarketingNav(new Set(["ai_bots"]), permissionSet("ai_bots:read"));
+
+    expect(withoutAiBots.map((item) => item.label)).toEqual(["Сторис", "Автоворонки"]);
+    expect(withAiBots.map((item) => item.label)).toEqual(["Сторис", "Автоворонки", "AI-боты"]);
   });
 });
