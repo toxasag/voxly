@@ -1,4 +1,5 @@
 import { nullIfBlank } from "../../lib/string.utils.js";
+import { recalculateRepairPaymentStatus } from "../finance/invoice-allocations.service.js";
 import {
   appendExcludedIdsCondition,
   buildSortOrderBy,
@@ -107,6 +108,41 @@ export interface ListRepairsOptions {
   sortBy?: string;
   sortDir?: SortDirection;
 }
+
+const DEAL_PAYMENT_STATUS_EXPR = `
+  CASE
+    WHEN d.id IS NULL THEN ro.payment_status
+    WHEN EXISTS (
+      SELECT 1 FROM repair_orders ro2
+      WHERE ro2.deal_id = d.id AND ro2.tenant_id = ro.tenant_id AND ro2.deleted_at IS NULL AND ro2.payment_status = 'partial'
+    ) OR (
+      (
+        EXISTS (SELECT 1 FROM transactions t WHERE t.deal_id = d.id AND t.tenant_id = ro.tenant_id AND t.direction = 'income')
+        OR EXISTS (SELECT 1 FROM invoices i WHERE i.deal_id = d.id AND i.tenant_id = ro.tenant_id AND i.deleted_at IS NULL AND i.status = 'paid')
+        OR EXISTS (SELECT 1 FROM repair_orders ro2 WHERE ro2.deal_id = d.id AND ro2.tenant_id = ro.tenant_id AND ro2.deleted_at IS NULL AND ro2.payment_status = 'paid')
+      )
+      AND EXISTS (
+        SELECT 1 FROM repair_orders ro3
+        WHERE ro3.deal_id = d.id AND ro3.tenant_id = ro.tenant_id AND ro3.deleted_at IS NULL AND ro3.payment_status != 'paid'
+      )
+    ) THEN 'partial'
+    WHEN EXISTS (
+      SELECT 1 FROM repair_orders ro2 WHERE ro2.deal_id = d.id AND ro2.tenant_id = ro.tenant_id AND ro2.deleted_at IS NULL AND ro2.payment_status = 'paid'
+    ) AND NOT EXISTS (
+      SELECT 1 FROM repair_orders ro3 WHERE ro3.deal_id = d.id AND ro3.tenant_id = ro.tenant_id AND ro3.deleted_at IS NULL AND ro3.payment_status != 'paid'
+    ) THEN 'paid'
+    WHEN EXISTS (
+      SELECT 1 FROM transactions t WHERE t.deal_id = d.id AND t.tenant_id = ro.tenant_id AND t.direction = 'income'
+    ) OR EXISTS (
+      SELECT 1 FROM invoices i WHERE i.deal_id = d.id AND i.tenant_id = ro.tenant_id AND i.deleted_at IS NULL AND i.status = 'paid'
+    ) THEN 'paid'
+    WHEN EXISTS (
+      SELECT 1 FROM invoices i WHERE i.deal_id = d.id AND i.tenant_id = ro.tenant_id AND i.deleted_at IS NULL AND i.status IN ('sent', 'draft', 'overdue')
+    ) OR EXISTS (
+      SELECT 1 FROM repair_orders ro2 WHERE ro2.deal_id = d.id AND ro2.tenant_id = ro.tenant_id AND ro2.deleted_at IS NULL AND ro2.payment_status = 'invoiced'
+    ) THEN 'invoiced'
+    ELSE 'unpaid'
+  END AS deal_payment_status`;
 
 export class RepairsService {
   private buildRepairsWhereClause(
@@ -428,27 +464,7 @@ export class RepairsService {
          d.title AS deal_title,
          d.budget AS deal_budget,
          st.name AS deal_stage_name,
-         CASE
-           WHEN d.id IS NULL THEN ro.payment_status
-           WHEN EXISTS (
-             SELECT 1 FROM transactions t
-             WHERE t.deal_id = d.id AND t.tenant_id = ro.tenant_id AND t.direction = 'income'
-           ) OR EXISTS (
-             SELECT 1 FROM invoices i
-             WHERE i.deal_id = d.id AND i.tenant_id = ro.tenant_id AND i.status = 'paid'
-           ) OR (
-             EXISTS (SELECT 1 FROM repair_orders ro2 WHERE ro2.deal_id = d.id AND ro2.tenant_id = ro.tenant_id AND ro2.deleted_at IS NULL AND ro2.payment_status = 'paid')
-             AND NOT EXISTS (SELECT 1 FROM repair_orders ro3 WHERE ro3.deal_id = d.id AND ro3.tenant_id = ro.tenant_id AND ro3.deleted_at IS NULL AND ro3.payment_status != 'paid')
-           ) THEN 'paid'
-           WHEN EXISTS (
-             SELECT 1 FROM invoices i
-             WHERE i.deal_id = d.id AND i.tenant_id = ro.tenant_id AND i.status IN ('sent', 'draft', 'overdue')
-           ) OR EXISTS (
-             SELECT 1 FROM repair_orders ro2
-             WHERE ro2.deal_id = d.id AND ro2.tenant_id = ro.tenant_id AND ro2.deleted_at IS NULL AND ro2.payment_status = 'invoiced'
-           ) THEN 'invoiced'
-           ELSE 'unpaid'
-         END AS deal_payment_status,
+         ${DEAL_PAYMENT_STATUS_EXPR},
          COALESCE((SELECT body FROM notes WHERE deal_id = d.id AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1), '') AS deal_notes,
          c.id AS company_id,
          c.name AS company_name,
@@ -537,6 +553,7 @@ export class RepairsService {
        WHERE tenant_id = $1 AND id = $2 AND (final_cost IS NULL OR final_cost = 0)`,
       [tenantId, orderId, total],
     );
+    await recalculateRepairPaymentStatus(tenantId, orderId);
     return total;
   }
 
@@ -549,6 +566,7 @@ export class RepairsService {
   }
 
   async get(tenantId: string, id: string): Promise<RepairOrderDTO | null> {
+    await recalculateRepairPaymentStatus(tenantId, id);
     const row = await queryOne<RepairOrderRow>(
       `SELECT
          ro.id, ro.tenant_id, ro.ticket_number, ro.deal_id, ro.customer_id, ro.customer_name, ro.customer_phone,
@@ -569,27 +587,7 @@ export class RepairsService {
          d.title AS deal_title,
          d.budget AS deal_budget,
          st.name AS deal_stage_name,
-         CASE
-           WHEN d.id IS NULL THEN ro.payment_status
-           WHEN EXISTS (
-             SELECT 1 FROM transactions t
-             WHERE t.deal_id = d.id AND t.tenant_id = ro.tenant_id AND t.direction = 'income'
-           ) OR EXISTS (
-             SELECT 1 FROM invoices i
-             WHERE i.deal_id = d.id AND i.tenant_id = ro.tenant_id AND i.status = 'paid'
-           ) OR (
-             EXISTS (SELECT 1 FROM repair_orders ro2 WHERE ro2.deal_id = d.id AND ro2.tenant_id = ro.tenant_id AND ro2.deleted_at IS NULL AND ro2.payment_status = 'paid')
-             AND NOT EXISTS (SELECT 1 FROM repair_orders ro3 WHERE ro3.deal_id = d.id AND ro3.tenant_id = ro.tenant_id AND ro3.deleted_at IS NULL AND ro3.payment_status != 'paid')
-           ) THEN 'paid'
-           WHEN EXISTS (
-             SELECT 1 FROM invoices i
-             WHERE i.deal_id = d.id AND i.tenant_id = ro.tenant_id AND i.status IN ('sent', 'draft', 'overdue')
-           ) OR EXISTS (
-             SELECT 1 FROM repair_orders ro2
-             WHERE ro2.deal_id = d.id AND ro2.tenant_id = ro.tenant_id AND ro2.deleted_at IS NULL AND ro2.payment_status = 'invoiced'
-           ) THEN 'invoiced'
-           ELSE 'unpaid'
-         END AS deal_payment_status,
+         ${DEAL_PAYMENT_STATUS_EXPR},
          COALESCE((SELECT body FROM notes WHERE deal_id = d.id AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1), '') AS deal_notes,
          c.id AS company_id,
          c.name AS company_name,

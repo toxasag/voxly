@@ -220,6 +220,7 @@ export const GenerateInvoiceModal = memo(function GenerateInvoiceModal({
         vat_rate: vatRate,
         notes: notes.trim() || undefined,
         sync_to_elba: canElbaSync ? syncToElba : false,
+        only_unpaid: true,
       });
 
       if (inv.elbaBillId) {
@@ -387,6 +388,8 @@ export const GenerateInvoiceModal = memo(function GenerateInvoiceModal({
                                 </span>
                               ) : isPaid ? (
                                 <TagPill color="emerald">Оплачен</TagPill>
+                              ) : act.paymentStatus === "partial" ? (
+                                <TagPill color="amber">Частично оплачен</TagPill>
                               ) : act.paymentStatus === "invoiced" ? (
                                 <TagPill color="sky">Выставлен счёт</TagPill>
                               ) : (

@@ -25,7 +25,7 @@ export const repairStatusSchema = z.enum([
 ]);
 
 export const repairPrioritySchema = z.enum(["low", "normal", "high", "urgent"]);
-export const repairPaymentStatusSchema = z.enum(["unpaid", "invoiced", "paid"]);
+export const repairPaymentStatusSchema = z.enum(["unpaid", "invoiced", "partial", "paid"]);
 
 export type RepairStatus = z.infer<typeof repairStatusSchema>;
 export type RepairPriority = z.infer<typeof repairPrioritySchema>;
