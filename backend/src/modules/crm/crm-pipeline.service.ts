@@ -259,6 +259,7 @@ export class CrmPipelineService {
               username: baseInput.profile?.username ?? null,
               chatId: baseInput.chatId,
               tokenFromText: sessionToken,
+              skipConversionDispatch: true,
             },
           )
           .catch(() => {});
@@ -1357,7 +1358,13 @@ export class CrmPipelineService {
           tenantId: input.tenantId,
           dealId: result.dealId,
         });
-        void ConversionDispatcherService.getInstance().handleDealCreated({
+        const dispatcher = ConversionDispatcherService.getInstance();
+        void dispatcher.handleFirstMessage({
+          tenantId: input.tenantId,
+          dealId: result.dealId,
+          channel: input.channel,
+        });
+        void dispatcher.handleDealCreated({
           tenantId: input.tenantId,
           dealId: result.dealId,
         });

@@ -7,6 +7,7 @@ import {
   ChevronRight,
   CreditCard,
   Gift,
+  Globe,
   PhoneCall,
   UserCircle,
   Users,
@@ -69,6 +70,13 @@ const SECTIONS: SettingsLink[] = [
     description: "Email, Telegram и WhatsApp для входящих заявок",
     href: "/settings/notifications",
     icon: Bell,
+    permission: "tenant:admin",
+  },
+  {
+    label: "Данные сканирования сайта",
+    description: "Статистика страниц, индексация и пересканирование сайтов",
+    href: "/settings/website-scan",
+    icon: Globe,
     permission: "tenant:admin",
   },
   {

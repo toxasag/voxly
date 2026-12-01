@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useRef, useMemo } from "react";
+import { useState, useRef } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
@@ -10,8 +10,6 @@ import {
   Wrench,
   Bot,
   Building2,
-  ArrowUpRight,
-  Loader2,
   type LucideIcon,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -22,7 +20,6 @@ import type { ModuleSlug } from "@/types";
 import { CommandMenu } from "@/components/shared/CommandMenu";
 import { NotificationDropdown } from "@/components/layout/NotificationDropdown";
 import { UserNavDropdown } from "@/components/layout/UserNavDropdown";
-import { useWorkspaces, switchWorkspace } from "@/lib/api/use-workspaces";
 import { Logo } from "@/components/brand";
 
 interface QuickAction {
@@ -45,55 +42,12 @@ const QUICK_ACTIONS: QuickAction[] = [
 
 export function Header() {
   const pathname = usePathname();
-  const { user, tenant, impersonator } = useAuth();
+  const { tenant, impersonator } = useAuth();
   const displayTenant = tenant ?? { tenantName: "", slug: "", plan: "", is_partner: false, installedModules: [] };
-  const { data: workspacesData } = useWorkspaces();
   const [quickActionOpen, setQuickActionOpen] = useState(false);
   const [commandOpen, setCommandOpen] = useState(false);
-  const [isReturning, setIsReturning] = useState(false);
 
   const quickActionRef = useRef<HTMLDivElement>(null);
-
-  const parentWorkspace = useMemo(
-    () => workspacesData?.find((ws) => ws.is_parent) ?? null,
-    [workspacesData],
-  );
-
-  const isPlatformOwner = user?.platform_role === "platform_owner";
-  const isPartner =
-    Boolean(user?.is_partner) ||
-    Boolean(tenant?.is_partner) ||
-    Boolean(displayTenant.is_partner) ||
-    user?.role === "partner" ||
-    isPlatformOwner ||
-    Boolean(impersonator?.is_partner);
-
-  const isPrivilegedUser =
-    isPlatformOwner ||
-    isPartner ||
-    user?.role === "owner" ||
-    user?.role === "admin" ||
-    user?.role === "manager" ||
-    Boolean(impersonator);
-
-  const handleReturnToPartner = async () => {
-    if (!parentWorkspace || isReturning) return;
-    setIsReturning(true);
-    try {
-      await switchWorkspace(
-        parentWorkspace.slug,
-        displayTenant.slug || "",
-        user?.email,
-        user?.name,
-        isPartner,
-        isPlatformOwner,
-        true,
-      );
-    } catch (err) {
-      console.error("Не удалось вернуться в кабинет партнёра:", err);
-      setIsReturning(false);
-    }
-  };
 
   const visibleActions = QUICK_ACTIONS.filter((action) => {
     if (!action.moduleSlug) return true;
@@ -132,27 +86,8 @@ export function Header() {
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5 ml-auto">
-          {/* CRM RETURN BRIDGE: Прямая кнопка возврата в кабинет партнёра (десктоп и мобильный) */}
-          {parentWorkspace && isPrivilegedUser && (
-            <button
-              type="button"
-              onClick={handleReturnToPartner}
-              disabled={isReturning}
-              className="flex h-7 items-center gap-1.5 rounded-lg border border-[#4a38f5]/25 bg-[#4a38f5]/10 px-2.5 text-[12px] font-semibold text-[#4a38f5] shadow-2xs transition-colors hover:bg-[#4a38f5]/15 focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/30 cursor-pointer"
-              title={`Вернуться в кабинет партнёра (${parentWorkspace.name})`}
-            >
-              {isReturning ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Building2 className="h-3.5 w-3.5 text-[#4a38f5]" />
-              )}
-              <span className="hidden sm:inline">Кабинет партнёра</span>
-              <ArrowUpRight className="h-3 w-3 text-[#4a38f5]/70" />
-            </button>
-          )}
-
           {/* Быстрый переключатель между партнерским кабинетом и CRM-панелью для партнера */}
-          {isPartnerPortal && !parentWorkspace && (
+          {isPartnerPortal && !impersonator && (
             isPartnerRoute ? (
               <Link
                 href="/crm/deals"

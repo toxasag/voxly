@@ -11,6 +11,13 @@ export interface CrawledPage {
   path: string;
   title: string;
   text: string;
+  imageCount?: number;
+  hasPdfLinks?: boolean;
+}
+
+export interface CrawlWebsiteDetailedResult {
+  pages: CrawledPage[];
+  totalDiscovered: number;
 }
 
 export interface CrawlWebsiteOptions {
@@ -345,18 +352,31 @@ export async function crawlWebsite(
   rawUrl: string,
   options: CrawlWebsiteOptions = {},
 ): Promise<CrawledPage[]> {
+  const { pages } = await crawlWebsiteDetailed(rawUrl, options);
+  return pages;
+}
+
+/**
+ * Сканирование страниц сайта с возвратом метаданных обхода (число найденных ссылок, картинки, PDF).
+ */
+export async function crawlWebsiteDetailed(
+  rawUrl: string,
+  options: CrawlWebsiteOptions = {},
+): Promise<CrawlWebsiteDetailedResult> {
   const startUrl = validateUrl(rawUrl);
   const maxPages = options.maxPages ?? DEFAULT_MAX_PAGES;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
   const queue: string[] = [];
   const visited = new Set<string>();
+  const discovered = new Set<string>();
   const results: CrawledPage[] = [];
 
   // 1. Пытаемся найти ссылки через sitemap.xml
   const sitemapLinks = await fetchSitemapUrls(startUrl, timeoutMs);
   if (sitemapLinks.length > 0) {
     for (const link of sitemapLinks) {
+      discovered.add(link);
       if (queue.length < maxPages * 3) {
         queue.push(link);
       }
@@ -365,6 +385,7 @@ export async function crawlWebsite(
 
   // Стартовую страницу всегда ставим первой
   startUrl.hash = "";
+  discovered.add(startUrl.href);
   if (!queue.includes(startUrl.href)) {
     queue.unshift(startUrl.href);
   }
@@ -415,12 +436,16 @@ export async function crawlWebsite(
         const displayTitle =
           title ||
           `${currentUrl.hostname}${currentUrl.pathname !== "/" ? currentUrl.pathname : ""}`;
+        const imageCount = (html.match(/<img\b/gi) ?? []).length;
+        const hasPdfLinks = /\.pdf(?:["'\s?#]|$)/i.test(html);
 
         results.push({
           url: currentHref,
           path: currentUrl.pathname,
           title: displayTitle,
           text: text.slice(0, 60_000), // разумный максимум на одну страницу
+          imageCount,
+          hasPdfLinks,
         });
       }
 
@@ -428,6 +453,7 @@ export async function crawlWebsite(
       if (results.length < maxPages) {
         const pageLinks = extractInternalLinks(html, currentUrl);
         for (const link of pageLinks) {
+          discovered.add(link);
           try {
             const u = new URL(link);
             const lKey = `${u.origin}${u.pathname.replace(/\/+$/, "") || "/"}`;
@@ -452,5 +478,8 @@ export async function crawlWebsite(
     }
   }
 
-  return results;
+  return {
+    pages: results,
+    totalDiscovered: Math.max(discovered.size, visited.size, results.length),
+  };
 }

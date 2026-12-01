@@ -2159,8 +2159,70 @@ CREATE INDEX IF NOT EXISTS idx_warehouse_items_brand_trgm
 CREATE INDEX IF NOT EXISTS idx_equipment_models_name_trgm
   ON equipment_models USING gin (name gin_trgm_ops);
 
+CREATE TABLE IF NOT EXISTS google_ads_feed_exports (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  deal_id UUID NOT NULL REFERENCES deals(id) ON DELETE CASCADE,
+  event_name VARCHAR(80) NOT NULL,
+  conversion_name VARCHAR(120) NOT NULL,
+  exported_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT uq_google_ads_feed_exports_deal_event UNIQUE (tenant_id, deal_id, event_name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_google_ads_feed_exports_tenant
+  ON google_ads_feed_exports (tenant_id, exported_at DESC);
+
+ALTER TABLE google_ads_feed_exports ENABLE ROW LEVEL SECURITY;
+ALTER TABLE google_ads_feed_exports FORCE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS google_ads_feed_exports_tenant_isolation ON google_ads_feed_exports;
+CREATE POLICY google_ads_feed_exports_tenant_isolation ON google_ads_feed_exports
+  USING (tenant_id = current_setting('app.current_tenant_id', true)::uuid)
+  WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true)::uuid);
 
 
 
 
 
+
+
+-- =============================================================================
+-- Данные сканирования сайтов тенанта (миграция 0144)
+-- =============================================================================
+CREATE TABLE IF NOT EXISTS tenant_website_scans (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  url TEXT NOT NULL,
+  domain TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'idle'
+    CHECK (status IN ('idle', 'scanning', 'ready', 'failed')),
+  error_message TEXT NOT NULL DEFAULT '',
+  total_discovered INT NOT NULL DEFAULT 0,
+  pages_scanned INT NOT NULL DEFAULT 0,
+  pages_with_content INT NOT NULL DEFAULT 0,
+  pages_indexed INT NOT NULL DEFAULT 0,
+  service_pages INT NOT NULL DEFAULT 0,
+  pricing_pages INT NOT NULL DEFAULT 0,
+  contact_pages INT NOT NULL DEFAULT 0,
+  about_pages INT NOT NULL DEFAULT 0,
+  avg_images_per_page NUMERIC(6,2) NOT NULL DEFAULT 0,
+  pdf_pages INT NOT NULL DEFAULT 0,
+  recent_pages JSONB NOT NULL DEFAULT '[]'::jsonb,
+  scan_history JSONB NOT NULL DEFAULT '[]'::jsonb,
+  last_scanned_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT uq_tenant_website_scans_domain UNIQUE (tenant_id, domain)
+);
+
+CREATE INDEX IF NOT EXISTS idx_tenant_website_scans_tenant
+  ON tenant_website_scans(tenant_id, created_at ASC);
+
+ALTER TABLE tenant_website_scans ENABLE ROW LEVEL SECURITY;
+ALTER TABLE tenant_website_scans FORCE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS tenant_website_scans_isolation ON tenant_website_scans;
+CREATE POLICY tenant_website_scans_isolation ON tenant_website_scans
+  FOR ALL
+  USING (tenant_id = current_tenant_id() OR platform_scope())
+  WITH CHECK (tenant_id = current_tenant_id() OR platform_scope());
