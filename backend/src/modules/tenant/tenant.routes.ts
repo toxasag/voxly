@@ -6,6 +6,7 @@ import { query, queryOne, type SqlParam } from "../../db/client.js";
 import { authenticatePlugin } from "../../plugins/authenticate.js";
 import { TenantService } from "./tenant.service.js";
 import { TeamService } from "./team.service.js";
+import { WebsiteScanService } from "./website-scan.service.js";
 import { ensureTenantDefaults } from "./tenant-defaults.js";
 import { quotaService } from "../quotas/quota.service.js";
 import { recordClientErrorAction } from "../../lib/audit-log.service.js";
@@ -58,6 +59,7 @@ export default async function tenantRoutes(app: FastifyInstance): Promise<void> 
 
   const service = new TenantService();
   const team = new TeamService();
+  const websiteScans = new WebsiteScanService();
 
   // GET /tenant/users — catalog for assignee/manager pickers.
   // Any authenticated tenant member may read it; no extra permission gate,
@@ -525,5 +527,43 @@ export default async function tenantRoutes(app: FastifyInstance): Promise<void> 
     });
 
     return reply.status(201).send({ data: { logged: true } });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Данные сканирования сайтов компании (/settings/website-scan)
+  // ---------------------------------------------------------------------------
+  const startScanBody = z.object({
+    url: z.string().trim().min(1, "Укажите адрес сайта").max(500),
+    mode: z.enum(["standard", "full"]).default("standard"),
+  });
+
+  const rescanBody = z
+    .object({
+      mode: z.enum(["standard", "full"]).default("standard"),
+    })
+    .default({});
+
+  app.get("/website-scans", { onRequest: admin }, async (request, reply) => {
+    const items = await websiteScans.listSites(request.tenant_id);
+    return reply.send({ data: items });
+  });
+
+  app.post("/website-scans", { onRequest: admin }, async (request, reply) => {
+    const body = startScanBody.parse(request.body);
+    const item = await websiteScans.startScan(request.tenant_id, body.url, body.mode);
+    return reply.status(201).send({ data: item });
+  });
+
+  app.post("/website-scans/:id/rescan", { onRequest: admin }, async (request, reply) => {
+    const { id } = userParams.parse(request.params);
+    const body = rescanBody.parse(request.body ?? {});
+    const item = await websiteScans.rescan(request.tenant_id, id, body.mode);
+    return reply.send({ data: item });
+  });
+
+  app.delete("/website-scans/:id", { onRequest: admin }, async (request, reply) => {
+    const { id } = userParams.parse(request.params);
+    await websiteScans.deleteScan(request.tenant_id, id);
+    return reply.status(204).send();
   });
 }
