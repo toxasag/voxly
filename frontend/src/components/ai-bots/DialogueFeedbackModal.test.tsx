@@ -213,4 +213,55 @@ describe("DialogueFeedbackModal", () => {
       expect(handleClose).toHaveBeenCalled();
     });
   });
+
+  it("цитирует только выделенный фрагмент сообщения, а не весь текст", () => {
+    render(
+      <QueryClientProvider client={queryClient}>
+        <DialogueFeedbackModal
+          open={true}
+          onClose={vi.fn()}
+          dealId="deal-101"
+          messages={[
+            {
+              id: "msg-ai-1",
+              channelAccountId: null,
+              direction: "outbound",
+              source: "ai",
+              senderName: "Екатерина",
+              content: "Отличная сумма для прохождения процедуры и списания долгов.",
+              channel: "webchat",
+              attachment: null,
+              attachmentType: null,
+              deliveryStatus: "sent",
+              deliveryError: null,
+              createdAt: "2026-12-01T10:00:00.000Z",
+            },
+          ]}
+        />
+      </QueryClientProvider>,
+    );
+
+    const msgTextNode = screen.getByText(
+      "Отличная сумма для прохождения процедуры и списания долгов.",
+    ).firstChild;
+    expect(msgTextNode).not.toBeNull();
+
+    const getSelectionSpy = vi.spyOn(window, "getSelection").mockReturnValue({
+      isCollapsed: false,
+      anchorNode: msgTextNode,
+      toString: () => "Отличная сумма",
+      removeAllRanges: vi.fn(),
+    } as unknown as Selection);
+
+    const quoteBtn = screen.getByRole("button", { name: /^Цитировать$/i });
+    fireEvent.click(quoteBtn);
+
+    const textarea = screen.getByPlaceholderText(
+      /Что именно агент сформулировал некорректно/i,
+    ) as HTMLTextAreaElement;
+    expect(textarea.value).toContain('"Отличная сумма"');
+    expect(textarea.value).not.toContain("для прохождения процедуры");
+
+    getSelectionSpy.mockRestore();
+  });
 });
