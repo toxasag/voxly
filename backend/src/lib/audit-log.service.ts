@@ -1,5 +1,5 @@
 import type { FastifyReply, FastifyRequest } from "fastify";
-import { query } from "../db/client.js";
+import { withTenant } from "../db/client.js";
 
 export interface AuditErrorInfo {
   code: string;
@@ -170,11 +170,13 @@ export function recordHttpUserAction(request: FastifyRequest, reply: FastifyRepl
     details.payload = redactValue(request.body);
   }
 
-  void query(
-    `INSERT INTO tenant_audit_log (tenant_id, actor_user_id, action, entity_type, entity_id, details)
-     VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
-    [tenantId, actorUserId, finalAction, entityType, entityId, JSON.stringify(details)],
-  ).catch((err: unknown) => {
+  void withTenant(tenantId, async (tx) => {
+    await tx.query(
+      `INSERT INTO tenant_audit_log (tenant_id, actor_user_id, action, entity_type, entity_id, details)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
+      [tenantId, actorUserId, finalAction, entityType, entityId, JSON.stringify(details)],
+    );
+  }).catch((err: unknown) => {
     request.log.warn({ err, action: finalAction }, "Failed to persist tenant_audit_log entry");
   });
 }
@@ -201,9 +203,11 @@ export async function recordClientErrorAction(params: {
     ip: params.ip,
   };
 
-  await query(
-    `INSERT INTO tenant_audit_log (tenant_id, actor_user_id, action, entity_type, entity_id, details)
-     VALUES ($1, $2, 'client.api_error', 'frontend', NULL, $3::jsonb)`,
-    [params.tenantId, params.actorUserId, JSON.stringify(details)],
-  );
+  await withTenant(params.tenantId, async (tx) => {
+    await tx.query(
+      `INSERT INTO tenant_audit_log (tenant_id, actor_user_id, action, entity_type, entity_id, details)
+       VALUES ($1, $2, 'client.api_error', 'frontend', NULL, $3::jsonb)`,
+      [params.tenantId, params.actorUserId, JSON.stringify(details)],
+    );
+  });
 }

@@ -101,6 +101,50 @@ describe("BillingService", () => {
       expect(result.paymentUrl).toContain("Shp_tenant_id=t-1");
       expect(result.paymentUrl).toContain("Email=ceo%40voxly.ru");
     });
+
+    it("ignores client amount_rubles for subscriptions and computes price from DB", async () => {
+      mockTxQueryOne
+        .mockResolvedValueOnce({ plan: "starter", custom_price_rubles: null })
+        .mockResolvedValueOnce({ count: "3" });
+      mockTxQuery.mockResolvedValueOnce([
+        {
+          billing_kind: "per_seat",
+          base_price: 600,
+          unit_price: 200,
+          included_units: 10,
+          quantity: 1,
+          trial_ends_at: null,
+        },
+        {
+          billing_kind: "flat",
+          base_price: 500,
+          unit_price: 0,
+          included_units: 0,
+          quantity: 1,
+          trial_ends_at: null,
+        },
+      ]);
+      mockQueryOne.mockResolvedValueOnce({ inv_id: 100056 });
+      mockTxQueryOneOrThrow.mockResolvedValueOnce({
+        id: "pay-uuid-2",
+        tenant_id: "t-1",
+        robokassa_inv_id: 100056,
+        amount: "1100.00",
+        status: "pending",
+        product_code: "subscription_monthly",
+      } as BillingPaymentRow);
+
+      const result = await service.createCheckout({
+        tenantId: "t-1",
+        payload: {
+          amount_rubles: 1,
+          product_code: "subscription_monthly",
+        },
+      });
+
+      expect(result.amountRubles).toBe(1100);
+      expect(result.paymentUrl).toContain("OutSum=1100.00");
+    });
   });
 
   describe("handleResultWebhook", () => {
