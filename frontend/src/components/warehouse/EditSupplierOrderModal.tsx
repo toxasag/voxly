@@ -12,12 +12,17 @@ import {
   Check,
   Search,
   CheckCircle2,
+  Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
 import {
   useUpdateSupplierOrder,
+  useWarehouseItems,
   type SupplierOrderDTO,
+  type WarehouseItemDTO,
 } from "@/lib/api/use-warehouse";
+import { CreateItemModal } from "@/components/warehouse/CreateItemModal";
+import { useOverlay } from "@/lib/utils/use-scroll-lock";
 import {
   useCompanies,
   useCompanyInnLookup,
@@ -35,6 +40,7 @@ interface EditSupplierOrderModalProps {
 }
 
 interface FormItemState {
+  key: string;
   id?: string;
   itemId?: string | null;
   itemName: string;
@@ -43,9 +49,16 @@ interface FormItemState {
   requestedQuantity: number;
   quantity: number;
   price: number;
+  repairOrderId?: string | null;
   repairOrders?: string;
   purchaseRequestId?: string | null;
   purchaseRequestIds?: string[];
+  isNew?: boolean;
+}
+
+interface CreateItemModalTarget {
+  rowIdx: number;
+  initialName: string;
 }
 
 import { formatRub } from "@/lib/utils/format";
@@ -70,6 +83,10 @@ export function EditSupplierOrderModal({
 
   const [notes, setNotes] = useState("");
   const [items, setItems] = useState<FormItemState[]>([]);
+  const [openItemDropdownIdx, setOpenItemDropdownIdx] = useState<number | null>(null);
+  const [createItemTarget, setCreateItemTarget] = useState<CreateItemModalTarget | null>(null);
+
+  useOverlay(open, { onEscape: onClose });
 
   const { data: companiesData, isLoading: isCompaniesLoading } = useCompanies({
     search: supplierInput.trim() || undefined,
@@ -77,6 +94,7 @@ export function EditSupplierOrderModal({
   });
   const cleanNewInn = newCompanyInn.replace(/\D/g, "").trim();
   const innLookupQuery = useCompanyInnLookup(isCreatingCompany ? cleanNewInn : "");
+  const { data: allWarehouseItems = [] } = useWarehouseItems();
   const createCompanyMutation = useCreateCompany();
   const updateOrderMutation = useUpdateSupplierOrder();
 
@@ -93,7 +111,11 @@ export function EditSupplierOrderModal({
     setNewCompanyLegalAddress("");
     lastAutoAppliedInnRef.current = "";
 
-    const initialItems: FormItemState[] = (order.items || []).map((it) => ({
+    setOpenItemDropdownIdx(null);
+    setCreateItemTarget(null);
+
+    const initialItems: FormItemState[] = (order.items || []).map((it, idx) => ({
+      key: it.id || `init_${idx}`,
       id: it.id,
       itemId: it.itemId,
       itemName: it.itemName,
@@ -102,9 +124,11 @@ export function EditSupplierOrderModal({
       requestedQuantity: it.requestedQuantity ?? 0,
       quantity: it.quantity,
       price: it.price,
+      repairOrderId: it.repairOrderId ?? null,
       repairOrders: it.repairOrders,
       purchaseRequestId: it.purchaseRequestId,
       purchaseRequestIds: it.purchaseRequestIds,
+      isNew: false,
     }));
     setItems(initialItems);
   }, [open, order]);
@@ -147,6 +171,94 @@ export function EditSupplierOrderModal({
       const cleanVal = Math.max(0, isNaN(val) ? 0 : val);
       copy[idx] = { ...cur, price: cleanVal };
       return copy;
+    });
+  };
+
+  const handleAddItem = () => {
+    setItems((prev) => {
+      const nextIdx = prev.length;
+      setOpenItemDropdownIdx(nextIdx);
+      return [
+        ...prev,
+        {
+          key: `item_${Date.now()}_${nextIdx}`,
+          itemId: null,
+          itemName: "",
+          sku: "",
+          unit: "шт",
+          requestedQuantity: 0,
+          quantity: 1,
+          price: 0,
+          repairOrderId: null,
+          repairOrders: undefined,
+          purchaseRequestId: null,
+          purchaseRequestIds: [],
+          isNew: true,
+        },
+      ];
+    });
+  };
+
+  const handleRemoveItem = (idx: number) => {
+    if (openItemDropdownIdx === idx) setOpenItemDropdownIdx(null);
+    if (createItemTarget?.rowIdx === idx) setCreateItemTarget(null);
+    setItems((prev) => prev.filter((_, i) => i !== idx));
+  };
+
+  const handleSelectWarehouseItem = (idx: number, matched: WarehouseItemDTO) => {
+    setItems((prev) => {
+      const copy = [...prev];
+      const cur = copy[idx];
+      if (!cur) return prev;
+      copy[idx] = {
+        ...cur,
+        itemName: matched.name,
+        itemId: matched.id,
+        sku: matched.sku || cur.sku,
+        unit: matched.unit || cur.unit || "шт",
+        price: Number(matched.costPrice || matched.price || matched.retailPrice || cur.price || 0),
+      };
+      return copy;
+    });
+    setOpenItemDropdownIdx(null);
+    if (createItemTarget?.rowIdx === idx) setCreateItemTarget(null);
+  };
+
+  const handleItemNameChange = (idx: number, val: string) => {
+    setItems((prev) => {
+      const copy = [...prev];
+      const cur = copy[idx];
+      if (!cur) return prev;
+      const matched = allWarehouseItems.find(
+        (it) => it.name.trim().toLowerCase() === val.trim().toLowerCase(),
+      );
+      if (matched) {
+        copy[idx] = {
+          ...cur,
+          itemName: matched.name,
+          itemId: matched.id,
+          sku: matched.sku || cur.sku,
+          unit: matched.unit || cur.unit || "шт",
+          price: Number(matched.costPrice || matched.price || matched.retailPrice || cur.price || 0),
+        };
+      } else {
+        copy[idx] = {
+          ...cur,
+          itemName: val,
+          itemId: null,
+        };
+      }
+      return copy;
+    });
+    setOpenItemDropdownIdx(idx);
+  };
+
+  const handleOpenQuickCreateItem = (idx: number) => {
+    const row = items[idx];
+    setOpenItemDropdownIdx(null);
+    setCreateItemTarget({
+      rowIdx: idx,
+      initialName: row?.itemName.trim() || "",
     });
   };
 
@@ -234,6 +346,18 @@ export function EditSupplierOrderModal({
 
     const isItemsLocked = order.status === "received" || order.status === "partially_received";
 
+    if (!isItemsLocked) {
+      if (items.length === 0) {
+        toast.error("В заказе должна быть хотя бы одна позиция");
+        return;
+      }
+      const emptyIdx = items.findIndex((it) => !it.itemName.trim());
+      if (emptyIdx !== -1) {
+        toast.error(`Укажите наименование товара для позиции №${emptyIdx + 1}`);
+        return;
+      }
+    }
+
     const payloadItems = items.map((it) => {
       const reqQty = it.requestedQuantity;
       const totalQty = it.quantity;
@@ -243,13 +367,14 @@ export function EditSupplierOrderModal({
         purchase_request_id: it.purchaseRequestId ?? null,
         purchase_request_ids: it.purchaseRequestIds,
         item_id: it.itemId ?? null,
-        item_name: it.itemName,
+        item_name: it.itemName.trim(),
         sku: it.sku,
         requested_quantity: reqQty,
         extra_quantity: extraQty,
         quantity: totalQty,
         unit: it.unit,
         price: it.price,
+        repair_order_id: it.repairOrderId ?? null,
         repair_orders: it.repairOrders,
       };
     });
@@ -280,7 +405,10 @@ export function EditSupplierOrderModal({
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 backdrop-blur-xs animate-in fade-in-0 duration-150">
       <div
         className="w-full max-w-2xl rounded-2xl border border-[#e5e5e5] bg-white shadow-xl max-h-[92vh] flex flex-col overflow-hidden"
-        onClick={() => setIsCompanyDropdownOpen(false)}
+        onClick={() => {
+          setIsCompanyDropdownOpen(false);
+          setOpenItemDropdownIdx(null);
+        }}
       >
         {/* Header */}
         <div className="flex items-center justify-between px-6 py-4 border-b border-[#e5e5e5] bg-white shrink-0">
@@ -472,12 +600,24 @@ export function EditSupplierOrderModal({
           </div>
 
           {/* Таблица позиций */}
-          <div className="flex-1 flex flex-col overflow-hidden rounded-[8px] border border-[#e5e5e5] bg-white">
+          <div className="flex-1 flex flex-col overflow-hidden rounded-[8px] border border-[#e5e5e5] bg-white min-h-[210px]">
             <div className="flex items-center justify-between border-b border-[#e5e5e5] bg-[#fafafa] px-4 py-2 text-[11px] font-semibold text-[#666666] uppercase tracking-wider">
               <span>Позиции заказа ({items.length} поз.)</span>
-              <span>
-                {isItemsLocked ? "Состав зафиксирован после приёмки" : "Количество и сумма"}
-              </span>
+              <div className="flex items-center gap-3">
+                <span>
+                  {isItemsLocked ? "Состав зафиксирован после приёмки" : "Количество и сумма"}
+                </span>
+                {!isItemsLocked && (
+                  <button
+                    type="button"
+                    onClick={handleAddItem}
+                    className="inline-flex items-center gap-1 rounded-[6px] border border-[#4a38f5]/25 bg-white px-2.5 py-1 text-[11px] font-medium normal-case tracking-normal text-[#4a38f5] hover:bg-[#4a38f5]/5 transition-colors cursor-pointer"
+                  >
+                    <Plus className="h-3 w-3" />
+                    Добавить товар
+                  </button>
+                )}
+              </div>
             </div>
 
             <div className="flex-1 overflow-y-auto divide-y divide-[#f0f0f0] p-1">
@@ -486,28 +626,157 @@ export function EditSupplierOrderModal({
                 const totalQty = it.quantity;
                 const extraQty = Math.max(0, totalQty - reqQty);
                 const itemTotal = totalQty * it.price;
+                const isEditableName = !isItemsLocked && Boolean(it.isNew || (!it.id && reqQty === 0));
+                const searchTerm = it.itemName.trim().toLowerCase();
+                const filteredCatalog =
+                  openItemDropdownIdx === idx
+                    ? allWarehouseItems
+                        .filter((wi) => {
+                          if (!searchTerm) return true;
+                          return (
+                            wi.name.toLowerCase().includes(searchTerm) ||
+                            (wi.sku && wi.sku.toLowerCase().includes(searchTerm))
+                          );
+                        })
+                        .slice(0, 20)
+                    : [];
+                const hasExactMatch = Boolean(
+                  it.itemId ||
+                    (searchTerm &&
+                      allWarehouseItems.some((wi) => wi.name.trim().toLowerCase() === searchTerm)),
+                );
 
                 return (
-                  <div key={it.id || idx} className="p-3 hover:bg-[#fbfbfb] transition-colors space-y-2">
+                  <div key={it.key} className="p-3 hover:bg-[#fbfbfb] transition-colors space-y-2">
                     <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0 flex-1">
-                        <div className="font-medium text-[13px] text-[#111111] truncate">
-                          {it.itemName}
-                        </div>
-                        <div className="flex items-center gap-2 text-[11px] text-[#666666] mt-0.5">
-                          {it.sku && <span className="font-mono">{it.sku}</span>}
-                          {it.repairOrders && (
-                            <span className="font-medium text-sky-700">
-                              Наряды: {it.repairOrders}
-                            </span>
-                          )}
-                        </div>
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        {isEditableName ? (
+                          <div className="relative" onClick={(e) => e.stopPropagation()}>
+                            <div className="relative flex items-center">
+                              <input
+                                type="text"
+                                required
+                                value={it.itemName}
+                                onFocus={() => setOpenItemDropdownIdx(idx)}
+                                onChange={(e) => handleItemNameChange(idx, e.target.value)}
+                                placeholder="Начните вводить название товара или артикул..."
+                                aria-label={`Наименование позиции ${idx + 1}`}
+                                className="w-full h-8 rounded-[6px] border border-[#e5e5e5] bg-white pl-2.5 pr-20 text-[13px] font-medium text-[#111111] placeholder:text-[#888888] focus:border-[#4a38f5] focus:outline-none"
+                              />
+                              {it.itemId && (
+                                <span className="absolute right-2 inline-flex items-center gap-1 rounded-[4px] border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 pointer-events-none">
+                                  <Check className="h-2.5 w-2.5" />
+                                  В базе
+                                </span>
+                              )}
+                            </div>
+
+                            {openItemDropdownIdx === idx && (
+                              <div className="absolute left-0 right-0 top-full mt-1 z-30 max-h-56 overflow-y-auto rounded-[8px] border border-[#e5e5e5] bg-white shadow-lg py-1 text-xs divide-y divide-[#f5f5f5]">
+                                {filteredCatalog.length > 0 ? (
+                                  <div className="py-0.5">
+                                    <div className="px-3 py-1 text-[10px] font-semibold text-[#888888] uppercase tracking-wider">
+                                      Номенклатура склада
+                                    </div>
+                                    {filteredCatalog.map((wi) => (
+                                      <button
+                                        key={wi.id}
+                                        type="button"
+                                        onClick={() => handleSelectWarehouseItem(idx, wi)}
+                                        className="w-full text-left px-3 py-1.5 hover:bg-[#fbfbfb] flex items-center justify-between gap-2 transition-colors cursor-pointer"
+                                      >
+                                        <div className="min-w-0 flex-1">
+                                          <div className="font-medium text-[#111111] truncate">
+                                            {wi.name}
+                                          </div>
+                                          <div className="text-[11px] text-[#666666] flex items-center gap-2">
+                                            {wi.sku && <span className="font-mono">{wi.sku}</span>}
+                                            <span>
+                                              Остаток: {wi.availableStock} {wi.unit}
+                                            </span>
+                                          </div>
+                                        </div>
+                                        <span className="font-mono tabular-nums text-[11px] font-medium text-[#111111] shrink-0">
+                                          {formatRub(Number(wi.costPrice || wi.retailPrice || 0))}
+                                        </span>
+                                      </button>
+                                    ))}
+                                  </div>
+                                ) : (
+                                  <div className="px-3 py-2 text-center text-[#888888]">
+                                    {searchTerm
+                                      ? `Товар «${it.itemName.trim()}» не найден в базе склада`
+                                      : "Начните вводить название или создайте новый товар"}
+                                  </div>
+                                )}
+
+                                {!hasExactMatch && (
+                                  <div className="p-1 bg-[#fbfbfb]">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleOpenQuickCreateItem(idx)}
+                                      className="w-full flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#4a38f5] hover:bg-[#4a38f5]/5 rounded-[6px] transition-colors cursor-pointer"
+                                    >
+                                      <Plus className="h-3.5 w-3.5" />
+                                      <span>
+                                        {it.itemName.trim()
+                                          ? `Создать товар «${it.itemName.trim()}» в базе склада`
+                                          : "Создать новый товар в базе склада"}
+                                      </span>
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            )}
+
+                            {!it.itemId && it.itemName.trim().length > 0 && (
+                              <div className="mt-1 flex items-center justify-between gap-2 rounded-[6px] border border-[#4a38f5]/20 bg-[#4a38f5]/5 px-2.5 py-1 text-[11px]">
+                                <span className="text-[#666666] truncate">
+                                  Товара нет в номенклатуре склада
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenQuickCreateItem(idx)}
+                                  className="inline-flex items-center gap-1 font-medium text-[#4a38f5] hover:text-[#3d2ee0] shrink-0 cursor-pointer"
+                                >
+                                  <Plus className="h-3 w-3" />
+                                  <span>Создать товар в базе</span>
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <div>
+                            <div className="font-medium text-[13px] text-[#111111] truncate">
+                              {it.itemName}
+                            </div>
+                            <div className="flex items-center gap-2 text-[11px] text-[#666666] mt-0.5">
+                              {it.sku && <span className="font-mono">{it.sku}</span>}
+                              {it.repairOrders && (
+                                <span className="font-medium text-sky-700">
+                                  Наряды: {it.repairOrders}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        )}
                       </div>
 
-                      <div className="text-right shrink-0">
+                      <div className="flex items-center gap-2 shrink-0">
                         <span className="font-mono text-[13px] font-bold text-[#111111]">
                           {formatRub(itemTotal)}
                         </span>
+                        {!isItemsLocked && items.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveItem(idx)}
+                            title="Удалить позицию из заказа"
+                            aria-label={`Удалить позицию ${idx + 1}`}
+                            className="p-1 rounded-[6px] text-[#888888] hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
                       </div>
                     </div>
 
@@ -616,6 +885,18 @@ export function EditSupplierOrderModal({
           </div>
         </form>
       </div>
+
+      <CreateItemModal
+        open={createItemTarget !== null}
+        initialName={createItemTarget?.initialName}
+        onClose={() => setCreateItemTarget(null)}
+        onCreated={(createdItem) => {
+          if (createItemTarget && createdItem) {
+            handleSelectWarehouseItem(createItemTarget.rowIdx, createdItem);
+          }
+          setCreateItemTarget(null);
+        }}
+      />
     </div>
   );
 }
