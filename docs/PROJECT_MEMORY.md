@@ -2147,3 +2147,13 @@
     - Подписанный HTTPS CSV-фид `/api/v1/analytics/google-ads-feed/:token.csv` для Google Ads Scheduled Uploads.
   - `frontend/src/lib/api/use-analytics-integrations.ts`, `frontend/src/app/(dashboard)/analytics/page.tsx`, `frontend/src/components/analytics/ServerConversionIntegrationsView.tsx`: панель подключения в 1 клик, правая шторка выбора потока/счётчика, кнопка копирования HTTPS CSV-фида Google Ads, исправлен placeholder `G-6TJPQLGLF5` → `G-XXXXXXXXXX`.
   - `.env.example`, `docker-compose.standalone.yml`: добавлены `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`, `YANDEX_OAUTH_CLIENT_ID`, `YANDEX_OAUTH_CLIENT_SECRET`.
+
+### 2026-12-02 — Вкладка «Продажи» на складе, частичные оплаты нарядов и столбец «Сумма» в запчастях
+- **Контекст:** Полноценный сценарий оформления продажи со склада `/warehouse` (вкладка «Продажи»), отображение оплаченной суммы и остатка доплаты при частичной оплате нарядов, а также столбец «Сумма» в таблице запчастей наряда.
+- **Что добавлено/изменено:**
+  - `backend/src/db/migrations/0146_warehouse_sales_realizations.sql` + `backend/src/db/schema.sql`: таблица `warehouse_realizations` с RLS.
+  - `backend/src/modules/warehouse/warehouse-sales.service.ts`, `warehouse.types.ts`, `warehouse.routes.ts`: `GET /sales`, `POST /sales` (товары и услуги, привязка/создание сделки, опциональное списание FIFO), `POST /sales/:dealId/pay` (частичная/полная оплата с отражением в ДДС и счёте), `POST /sales/:dealId/realize`, `GET /sales/:dealId/realization-html`, `PATCH /sales/:dealId`, `DELETE /sales/:dealId`.
+  - `frontend/src/components/warehouse/CreateWarehouseSaleModal.tsx`, `SalePaymentModal.tsx`, `EditWarehouseSaleModal.tsx`, `frontend/src/app/(dashboard)/warehouse/page.tsx`: кнопка «Оформить продажу», подбор товаров/услуг/сделки, переиспользование `GenerateDealDocumentModal`, приём оплаты, печать расходной накладной.
+  - `backend/src/modules/repairs/repairs.service.ts`, `repairs.types.ts`, `frontend/src/app/(dashboard)/repairs/[id]/page.tsx`, `FinancialSummary.tsx`, `RepairsTable.tsx`: поля `paidAmount`/`dealPaidAmount` и вывод «Оплачено» / «Доплата» при частичной оплате.
+  - `frontend/src/components/repairs/detail/PartsTable.tsx`: переименован столбец «Розница» → «Цена» и добавлен столбец «Сумма».
+- **Верификация:** `tsc --noEmit` (backend + frontend), `vitest` (`repairs-filters-persistence.test.tsx`, `DealProductsServicesTab.test.tsx`, `DealDocumentsSection.test.tsx`), деплой на прод `150.241.98.135` (`healthy`, HTTP 200).
