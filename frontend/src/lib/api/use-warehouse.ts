@@ -366,8 +366,14 @@ export interface PaySupplierOrderResult {
 
 export const warehouseKeys = {
   all: ["warehouse"] as const,
-  items: (search?: string) => [...warehouseKeys.all, "items", search ?? ""] as const,
-  batches: (itemId?: string) => [...warehouseKeys.all, "batches", itemId ?? ""] as const,
+  items: (search?: string) =>
+    search === undefined
+      ? ([...warehouseKeys.all, "items"] as const)
+      : ([...warehouseKeys.all, "items", "search", search] as const),
+  batches: (itemId?: string) =>
+    itemId === undefined
+      ? ([...warehouseKeys.all, "batches"] as const)
+      : ([...warehouseKeys.all, "batches", "item", itemId] as const),
   movements: () => [...warehouseKeys.all, "movements"] as const,
   categories: () => [...warehouseKeys.all, "categories"] as const,
   brands: () => [...warehouseKeys.all, "brands"] as const,
@@ -647,7 +653,7 @@ export function useWarehouseBatchesPaginated(params: WarehouseTabParams = {}, op
   const page = params.page ?? 1;
   const limit = params.limit ?? 25;
   return useQuery<PaginatedWarehouseTabResponse<WarehouseBatchDTO>>({
-    queryKey: [...warehouseKeys.all, "batches-paginated", { ...params, page, limit }],
+    queryKey: [...warehouseKeys.all, "batches", "paginated", { ...params, page, limit }],
     queryFn: async () => {
       const qs = buildWarehouseTabQuery({ ...params, page, limit });
       const res = await apiClient.get<WarehouseBatchDTO[]>(`/api/v1/warehouse/batches?${qs}`);
@@ -682,7 +688,7 @@ export function useWarehouseMovementsPaginated(params: WarehouseTabParams = {}, 
   const page = params.page ?? 1;
   const limit = params.limit ?? 25;
   return useQuery<PaginatedWarehouseTabResponse<WarehouseMovementDTO>>({
-    queryKey: [...warehouseKeys.all, "movements-paginated", { ...params, page, limit }],
+    queryKey: [...warehouseKeys.all, "movements", "paginated", { ...params, page, limit }],
     queryFn: async () => {
       const qs = buildWarehouseTabQuery({ ...params, page, limit });
       const res = await apiClient.get<WarehouseMovementDTO[]>(`/api/v1/warehouse/movements?${qs}`);
@@ -851,7 +857,7 @@ export function useAggregatedPurchaseRequestsPaginated(
   const page = params.page ?? 1;
   const limit = params.limit ?? 25;
   return useQuery<PaginatedWarehouseTabResponse<AggregatedPurchaseRequestDTO>>({
-    queryKey: [...warehouseKeys.all, "aggregated-purchases-paginated", { ...params, page, limit }],
+    queryKey: [...warehouseKeys.all, "aggregated-purchases", "paginated", { ...params, page, limit }],
     queryFn: async () => {
       const qs = buildWarehouseTabQuery({ ...params, page, limit });
       const res = await apiClient.get<AggregatedPurchaseRequestDTO[]>(
@@ -892,7 +898,7 @@ export function useSupplierOrdersPaginated(
   const page = params.page ?? 1;
   const limit = params.limit ?? 25;
   return useQuery<PaginatedWarehouseTabResponse<SupplierOrderDTO>>({
-    queryKey: [...warehouseKeys.all, "supplier-orders-paginated", { ...params, page, limit }],
+    queryKey: [...warehouseKeys.all, "supplier-orders", "paginated", { ...params, page, limit }],
     queryFn: async () => {
       const qs = buildWarehouseTabQuery({ ...params, page, limit });
       const res = await apiClient.get<SupplierOrderDTO[]>(`/api/v1/warehouse/supplier-orders?${qs}`);
