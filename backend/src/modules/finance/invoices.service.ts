@@ -33,6 +33,11 @@ import {
   type VatMode,
 } from "./finance-organizations.types.js";
 import { elbaClient, mapVatModeToElbaNds } from "./elba.client.js";
+import {
+  getUnbilledRepairItemsForOrders,
+  recalculateRepairPaymentStatus,
+  type UnbilledItemLine,
+} from "./invoice-allocations.service.js";
 
 interface InvoiceRow {
   id: string;
@@ -655,60 +660,51 @@ export class InvoicesService {
 
     const firstRepair = repairs[0]!;
     const realItems: MergeableLineItem[] = [];
-    const zeroPriceActs: string[] = [];
+    const selectedOrderSet = new Set(p.repair_order_ids);
+    const allocationsToInsert: UnbilledItemLine[] = [];
 
-    for (const repair of repairs) {
-      const works = await query<{
-        description: string;
-        cost: string;
-        quantity?: number | string;
-        unit_price?: number | string;
-      }>(
-        `SELECT description, cost, quantity, unit_price FROM repair_works WHERE tenant_id = $1 AND repair_order_id = $2`,
-        [tenant, repair.id],
+    if (p.only_unpaid !== false) {
+      // Включаем в scope другие наряды, делящие общие legacy-счета с выбранными,
+      // чтобы квоты позиций legacy-счёта распределялись в порядке created_at ASC.
+      const siblingLegacyRows = await query<{ repair_order_id: string }>(
+        `SELECT DISTINCT l2.repair_order_id
+         FROM invoice_repair_orders l1
+         JOIN invoice_repair_orders l2 ON l2.invoice_id = l1.invoice_id AND l2.tenant_id = l1.tenant_id
+         WHERE l1.tenant_id = $1 AND l1.repair_order_id = ANY($2::uuid[])`,
+        [tenant, p.repair_order_ids],
       );
-
-      const parts = await query<{
-        name: string;
-        quantity: number;
-        retail_price: string;
-      }>(
-        `SELECT name, quantity, retail_price FROM repair_parts WHERE tenant_id = $1 AND repair_order_id = $2`,
-        [tenant, repair.id],
+      const scopeIds = Array.from(
+        new Set([...p.repair_order_ids, ...siblingLegacyRows.map((r) => r.repair_order_id)]),
       );
+      const { lines, totalByOrder } = await getUnbilledRepairItemsForOrders(tenant, scopeIds);
 
-      let actSum = 0;
-
-      for (const w of works) {
-        const qty = Number(w.quantity || 1);
-        const unitPrice = Number(w.unit_price != null ? w.unit_price : w.cost);
-        actSum += qty * unitPrice;
+      for (const line of lines) {
+        if (!selectedOrderSet.has(line.item.repairOrderId)) continue;
+        allocationsToInsert.push(line);
         realItems.push({
-          description: w.description,
-          quantity: qty,
-          unit_price: unitPrice,
-          source: "repair_work",
-          source_label: repair.ticket_number,
+          description: line.description,
+          quantity: line.quantity,
+          unit_price: line.unitPrice,
+          source: line.source,
+          source_label: line.sourceLabel,
         });
       }
 
-      for (const pt of parts) {
-        const qty = Number(pt.quantity || 1);
-        const unitPrice = Number(pt.retail_price);
-        actSum += qty * unitPrice;
-        realItems.push({
-          description: pt.name,
-          quantity: qty,
-          unit_price: unitPrice,
-          source: "repair_part",
-          source_label: repair.ticket_number,
-        });
-      }
-
-      if (works.length === 0 && parts.length === 0) {
+      // Fallback для нарядов без строк работ/запчастей (только estimated_cost / final_cost)
+      for (const repair of repairs) {
+        if ((totalByOrder.get(repair.id) ?? 0) > 0) continue;
+        const existingInv = await queryOne<{ id: string }>(
+          `SELECT i.id FROM invoices i
+           LEFT JOIN invoice_repair_orders iro ON iro.invoice_id = i.id AND iro.tenant_id = i.tenant_id
+           WHERE i.tenant_id = $1 AND i.deleted_at IS NULL AND i.status <> 'cancelled'
+             AND COALESCE(i.document_type, 'invoice') <> 'proposal'
+             AND (i.repair_order_id = $2 OR iro.repair_order_id = $2)
+           LIMIT 1`,
+          [tenant, repair.id],
+        );
+        if (existingInv) continue;
         const cost = Number(repair.final_cost ?? repair.estimated_cost ?? 0);
         if (cost > 0) {
-          actSum += cost;
           realItems.push({
             description: `Ремонт ${repair.equipment_type} ${repair.equipment_brand} ${repair.equipment_model}`.trim(),
             quantity: 1,
@@ -719,15 +715,132 @@ export class InvoicesService {
         }
       }
 
-      if (actSum <= 0) {
-        zeroPriceActs.push(repair.ticket_number);
+      if (realItems.length === 0) {
+        throw new ValidationError(
+          "Все работы и запчасти в выбранных нарядах уже включены в активные или оплаченные счета",
+        );
       }
-    }
+    } else {
+      const zeroPriceActs: string[] = [];
 
-    if (zeroPriceActs.length > 0) {
-      throw new ValidationError(
-        `Нельзя выставить счёт по актам без указанной стоимости (0 ₽): ${zeroPriceActs.join(", ")}`,
-      );
+      for (const repair of repairs) {
+        const works = await query<{
+          id: string;
+          description: string;
+          cost: string;
+          quantity?: number | string;
+          unit_price?: number | string;
+        }>(
+          `SELECT id, description, cost, quantity, unit_price FROM repair_works WHERE tenant_id = $1 AND repair_order_id = $2`,
+          [tenant, repair.id],
+        );
+
+        const parts = await query<{
+          id: string;
+          name: string;
+          quantity: number;
+          retail_price: string;
+        }>(
+          `SELECT id, name, quantity, retail_price FROM repair_parts WHERE tenant_id = $1 AND repair_order_id = $2`,
+          [tenant, repair.id],
+        );
+
+        let actSum = 0;
+
+        for (const w of works) {
+          const qty = Number(w.quantity || 1);
+          const unitPrice = Number(w.unit_price != null ? w.unit_price : w.cost);
+          const amount = Math.round(qty * unitPrice * 100) / 100;
+          actSum += amount;
+          const lineItem: UnbilledItemLine = {
+            item: {
+              kind: "work",
+              id: w.id,
+              repairOrderId: repair.id,
+              ticketNumber: repair.ticket_number,
+              description: w.description,
+              quantity: qty,
+              unitPrice,
+            },
+            description: w.description,
+            quantity: qty,
+            unitPrice,
+            amount,
+            source: "repair_work",
+            sourceLabel: repair.ticket_number,
+            billedQuantity: qty,
+            billedUnitPrice: unitPrice,
+            billedAmount: amount,
+          };
+          allocationsToInsert.push(lineItem);
+          realItems.push({
+            description: w.description,
+            quantity: qty,
+            unit_price: unitPrice,
+            source: "repair_work",
+            source_label: repair.ticket_number,
+          });
+        }
+
+        for (const pt of parts) {
+          const qty = Number(pt.quantity || 1);
+          const unitPrice = Number(pt.retail_price);
+          const amount = Math.round(qty * unitPrice * 100) / 100;
+          actSum += amount;
+          const lineItem: UnbilledItemLine = {
+            item: {
+              kind: "part",
+              id: pt.id,
+              repairOrderId: repair.id,
+              ticketNumber: repair.ticket_number,
+              description: pt.name,
+              quantity: qty,
+              unitPrice,
+            },
+            description: pt.name,
+            quantity: qty,
+            unitPrice,
+            amount,
+            source: "repair_part",
+            sourceLabel: repair.ticket_number,
+            billedQuantity: qty,
+            billedUnitPrice: unitPrice,
+            billedAmount: amount,
+          };
+          allocationsToInsert.push(lineItem);
+          realItems.push({
+            description: pt.name,
+            quantity: qty,
+            unit_price: unitPrice,
+            source: "repair_part",
+            source_label: repair.ticket_number,
+          });
+        }
+
+        if (works.length === 0 && parts.length === 0) {
+          const cost = Number(repair.final_cost ?? repair.estimated_cost ?? 0);
+          if (cost > 0) {
+            actSum += cost;
+            realItems.push({
+              description: `Ремонт ${repair.equipment_type} ${repair.equipment_brand} ${repair.equipment_model}`.trim(),
+              quantity: 1,
+              unit_price: cost,
+              source: "repair_work",
+              source_label: repair.ticket_number,
+            });
+          }
+        }
+
+        if (actSum <= 0) {
+          zeroPriceActs.push(repair.ticket_number);
+        }
+      }
+
+      if (zeroPriceActs.length > 0) {
+        throw new ValidationError(
+          `Нельзя выставить счёт по актам без указанной стоимости (0 ₽): ${zeroPriceActs.join(", ")}`,
+        );
+      }
     }
 
     const line_items = mergeInvoiceLineItems(realItems);
@@ -804,10 +917,12 @@ export class InvoicesService {
         ],
       );
 
+      const insertedItemIdByKey = new Map<string, string>();
       for (const i of line_items) {
-        await tx.query(
+        const insertedItem = await tx.queryOne<{ id: string }>(
           `INSERT INTO invoice_items (invoice_id, description, quantity, unit_price, total, source, source_label)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+           VALUES ($1, $2, $3, $4, $5, $6, $7)
+           RETURNING id`,
           [
             row.id,
             i.description,
@@ -816,6 +931,34 @@ export class InvoicesService {
             Math.round(i.quantity * i.unit_price * 100) / 100,
             i.source,
             i.source_label || null,
+          ],
+        );
+        if (insertedItem) {
+          const mergeKey = `${i.source}::${i.description.trim().toLowerCase()}::${Number(i.unit_price).toFixed(2)}`;
+          insertedItemIdByKey.set(mergeKey, insertedItem.id);
+        }
+      }
+
+      for (const alloc of allocationsToInsert) {
+        const mergeKey = `${alloc.source}::${alloc.description.trim().toLowerCase()}::${alloc.unitPrice.toFixed(2)}`;
+        const invoiceItemId = insertedItemIdByKey.get(mergeKey) ?? null;
+        await tx.query(
+          `INSERT INTO invoice_item_allocations (
+             tenant_id, invoice_id, invoice_item_id, repair_order_id, item_kind,
+             repair_work_id, repair_part_id, billed_quantity, billed_unit_price, billed_amount
+           )
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+          [
+            tenant,
+            row.id,
+            invoiceItemId,
+            alloc.item.repairOrderId,
+            alloc.item.kind,
+            alloc.item.kind === "work" ? alloc.item.id : null,
+            alloc.item.kind === "part" ? alloc.item.id : null,
+            alloc.billedQuantity,
+            alloc.billedUnitPrice,
+            alloc.billedAmount,
           ],
         );
       }
@@ -829,12 +972,9 @@ export class InvoicesService {
         );
       }
 
-      await tx.query(
-        `UPDATE repair_orders
-         SET payment_status = 'invoiced', updated_at = now()
-         WHERE tenant_id = $1 AND id = ANY($2) AND payment_status = 'unpaid'`,
-        [tenant, p.repair_order_ids],
-      );
+      for (const repId of p.repair_order_ids) {
+        await recalculateRepairPaymentStatus(tenant, repId, tx);
+      }
 
       if (
         issuerOrg &&
@@ -1496,26 +1636,9 @@ export class InvoicesService {
         [tenant, id],
       );
 
-      // Возвращаем payment_status нарядов в 'unpaid', если у них не осталось других активных счетов
+      // Пересчитываем статус оплаты нарядов после удаления счёта
       for (const orderId of linkedOrderIds) {
-        const remaining = await tx.queryOne<{ cnt: string }>(
-          `SELECT COUNT(*)::text AS cnt
-           FROM invoices i
-           LEFT JOIN invoice_repair_orders iro ON iro.invoice_id = i.id AND iro.tenant_id = i.tenant_id
-           WHERE i.tenant_id = $1
-             AND i.deleted_at IS NULL
-             AND i.status <> 'cancelled'
-             AND (i.repair_order_id = $2 OR iro.repair_order_id = $2)`,
-          [tenant, orderId],
-        );
-        if (Number(remaining?.cnt ?? 0) === 0) {
-          await tx.query(
-            `UPDATE repair_orders
-             SET payment_status = 'unpaid', updated_at = now()
-             WHERE tenant_id = $1 AND id = $2 AND payment_status = 'invoiced'`,
-            [tenant, orderId],
-          );
-        }
+        await recalculateRepairPaymentStatus(tenant, orderId, tx);
       }
 
       return { success: true, id };
@@ -1645,24 +1768,7 @@ export class InvoicesService {
       );
 
       for (const orderId of linkedOrderIds) {
-        const remaining = await tx.queryOne<{ cnt: string }>(
-          `SELECT COUNT(*)::text AS cnt
-           FROM invoices i
-           LEFT JOIN invoice_repair_orders iro ON iro.invoice_id = i.id AND iro.tenant_id = i.tenant_id
-           WHERE i.tenant_id = $1
-             AND i.deleted_at IS NULL
-             AND i.status <> 'cancelled'
-             AND (i.repair_order_id = $2 OR iro.repair_order_id = $2)`,
-          [tenant, orderId],
-        );
-        if (Number(remaining?.cnt ?? 0) === 0) {
-          await tx.query(
-            `UPDATE repair_orders
-             SET payment_status = 'unpaid', updated_at = now()
-             WHERE tenant_id = $1 AND id = $2 AND payment_status = 'invoiced'`,
-            [tenant, orderId],
-          );
-        }
+        await recalculateRepairPaymentStatus(tenant, orderId, tx);
       }
 
       return { deleted: deletableIds.length, skippedPaid, ids: deletableIds };
@@ -1874,12 +1980,9 @@ export class InvoicesService {
         linkedOrderIds.add(inv.repair_order_id);
       }
       if (linkedOrderIds.size > 0) {
-        await tx.query(
-          `UPDATE repair_orders
-           SET payment_status = 'paid', updated_at = now()
-           WHERE tenant_id = $1 AND id = ANY($2) AND deleted_at IS NULL`,
-          [tenant, Array.from(linkedOrderIds)],
-        );
+        for (const orderId of linkedOrderIds) {
+          await recalculateRepairPaymentStatus(tenant, orderId, tx);
+        }
 
         const roRows = await tx.query<{ deal_id: string }>(
           `SELECT DISTINCT deal_id FROM repair_orders WHERE tenant_id = $1 AND id = ANY($2) AND deal_id IS NOT NULL AND deleted_at IS NULL`,

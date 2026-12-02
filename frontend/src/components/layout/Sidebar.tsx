@@ -231,7 +231,7 @@ export function Sidebar({
 
   const visibleNav = visibleMainNav(installedSlugs, permissions);
   const visibleChannels = visibleChannelNav(installedSlugs, permissions);
-  const visibleMarketing = visibleMarketingNav();
+  const visibleMarketing = visibleMarketingNav(installedSlugs, permissions);
   const visibleModules = visibleNav.filter((item) => item.moduleSlug !== undefined);
 
   // Core Twenty workspace items

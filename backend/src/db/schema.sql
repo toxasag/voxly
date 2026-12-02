@@ -826,6 +826,49 @@ CREATE TABLE IF NOT EXISTS invoice_items (
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+CREATE TABLE IF NOT EXISTS invoice_item_allocations (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  invoice_id UUID NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+  invoice_item_id UUID REFERENCES invoice_items(id) ON DELETE CASCADE,
+  repair_order_id UUID NOT NULL REFERENCES repair_orders(id) ON DELETE CASCADE,
+  item_kind TEXT NOT NULL CHECK (item_kind IN ('work', 'part')),
+  repair_work_id UUID REFERENCES repair_works(id) ON DELETE SET NULL,
+  repair_part_id UUID REFERENCES repair_parts(id) ON DELETE SET NULL,
+  billed_quantity NUMERIC(12, 3) NOT NULL DEFAULT 1,
+  billed_unit_price NUMERIC(12, 2) NOT NULL DEFAULT 0,
+  billed_amount NUMERIC(12, 2) NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+ALTER TABLE invoice_item_allocations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE invoice_item_allocations FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON invoice_item_allocations;
+CREATE POLICY tenant_isolation ON invoice_item_allocations
+  USING (tenant_id = current_tenant_id() OR platform_scope())
+  WITH CHECK (tenant_id = current_tenant_id());
+
+CREATE TABLE IF NOT EXISTS warehouse_realizations (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  deal_id UUID NOT NULL REFERENCES deals(id) ON DELETE CASCADE,
+  realization_number TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'realized', 'cancelled')),
+  realized_at TIMESTAMPTZ NULL,
+  notes TEXT NOT NULL DEFAULT '',
+  created_by UUID NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  deleted_at TIMESTAMPTZ NULL
+);
+
+ALTER TABLE warehouse_realizations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE warehouse_realizations FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON warehouse_realizations;
+CREATE POLICY tenant_isolation ON warehouse_realizations
+  USING (tenant_id = current_tenant_id() OR platform_scope())
+  WITH CHECK (tenant_id = current_tenant_id());
+
 -- УСТАРЕЛО (0014): остаток в штуках токенов. Цена 1k токенов различается между
 -- моделями в десятки раз, поэтому «остаток токенов» не отвечает на вопрос, на
 -- сколько их хватит. Актуален ai_balance_kopecks ниже. Колонка оставлена:

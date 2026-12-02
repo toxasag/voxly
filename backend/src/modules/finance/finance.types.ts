@@ -79,6 +79,7 @@ export const updateTransactionSchema = z.object({
 export const pnlQuerySchema = z.object({
   from: isoDate.optional(),
   to: isoDate.optional(),
+  tz: z.string().trim().min(1).max(64).optional(),
 });
 
 export const invoiceItemSchema = z.object({
@@ -178,6 +179,7 @@ export const createInvoiceFromActsSchema = z.object({
   currency: z.string().length(3).default("RUB"),
   notes: z.string().max(2000).optional().or(z.literal("")),
   sync_to_elba: z.boolean().optional(),
+  only_unpaid: z.boolean().default(true),
 });
 
 export const sendInvoiceSchema = z.object({
@@ -390,9 +392,21 @@ export interface PnlCogsSummaryDTO {
   breakdown: PnlCogsBreakdownItemDTO[];
 }
 
+export interface PnlMonthlyItemDTO {
+  month: string;
+  label: string;
+  income: number;
+  expenses: number;
+  netProfit: number;
+  capitalizedCosts: number;
+  transactionsCount: number;
+  marginPercent: number;
+}
+
 export interface PnlDTO {
   from: string; to: string; income: number; expenses: number; netProfit: number;
   capitalizedCosts?: number;
   incomeByCategory: PnlCategoryDTO[]; expensesByCategory: PnlCategoryDTO[];
   cogs?: PnlCogsSummaryDTO;
+  monthly?: PnlMonthlyItemDTO[];
 }

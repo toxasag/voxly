@@ -314,6 +314,17 @@ export interface PnlCogsSummaryDTO {
   breakdown: PnlCogsBreakdownItemDTO[];
 }
 
+export interface PnlMonthlyItemDTO {
+  month: string;
+  label: string;
+  income: number;
+  expenses: number;
+  netProfit: number;
+  capitalizedCosts: number;
+  transactionsCount: number;
+  marginPercent: number;
+}
+
 export interface PnlDTO {
   from: string;
   to: string;
@@ -324,6 +335,7 @@ export interface PnlDTO {
   incomeByCategory: PnlCategoryDTO[];
   expensesByCategory: PnlCategoryDTO[];
   cogs?: PnlCogsSummaryDTO;
+  monthly?: PnlMonthlyItemDTO[];
 }
 
 export interface TransactionsListResult {
@@ -498,7 +510,7 @@ export const financeKeys = {
     sortDir?: "asc" | "desc";
   }) => ["finance", "invoices", params] as const,
   invoiceDetail: (id: string) => ["finance", "invoices", id] as const,
-  pnl: (from?: string, to?: string) => ["finance", "pnl", from, to],
+  pnl: (from?: string, to?: string, tz?: string) => ["finance", "pnl", from, to, tz],
 };
 
 // ---------------------------------------------------------------------------
@@ -531,6 +543,8 @@ export function useTransactions(params: {
   search?: string;
   dealId?: string;
   repairOrderId?: string;
+  from?: string;
+  to?: string;
   sortBy?: string;
   sortDir?: "asc" | "desc";
 } = {}): UseQueryResult<TransactionsListResult, ApiClientError> {
@@ -548,6 +562,8 @@ export function useTransactions(params: {
           search: params.search,
           deal_id: params.dealId,
           repair_order_id: params.repairOrderId,
+          from: params.from,
+          to: params.to,
           sort_by: params.sortBy,
           sort_dir: params.sortDir,
         },
@@ -653,12 +669,12 @@ export function useInvoice(id: string | null): UseQueryResult<InvoiceDTO, ApiCli
   });
 }
 
-export function usePnl(from?: string, to?: string): UseQueryResult<PnlDTO, ApiClientError> {
+export function usePnl(from?: string, to?: string, tz?: string): UseQueryResult<PnlDTO, ApiClientError> {
   return useQuery<PnlDTO, ApiClientError>({
-    queryKey: financeKeys.pnl(from, to),
+    queryKey: financeKeys.pnl(from, to, tz),
     queryFn: async () => {
       const res = await apiClient.get<PnlDTO>("/api/v1/finance/pnl", {
-        query: { from, to },
+        query: { from, to, tz },
       });
       return res.data;
     },
@@ -792,6 +808,7 @@ export function useDeleteInvoice(): UseMutationResult<{ success: boolean; id: st
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["invoices"] });
       void queryClient.invalidateQueries({ queryKey: ["repairs"] });
+      void queryClient.invalidateQueries({ queryKey: ["deals"] });
       void queryClient.invalidateQueries({ queryKey: financeKeys.all });
     },
   });
@@ -832,6 +849,7 @@ export function useBulkUpdateInvoices(): UseMutationResult<
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["invoices"] });
       void queryClient.invalidateQueries({ queryKey: ["repairs"] });
+      void queryClient.invalidateQueries({ queryKey: ["deals"] });
       void queryClient.invalidateQueries({ queryKey: financeKeys.all });
     },
   });
@@ -860,6 +878,7 @@ export function useBulkDeleteInvoices(): UseMutationResult<
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["invoices"] });
       void queryClient.invalidateQueries({ queryKey: ["repairs"] });
+      void queryClient.invalidateQueries({ queryKey: ["deals"] });
       void queryClient.invalidateQueries({ queryKey: financeKeys.all });
     },
   });
@@ -898,6 +917,7 @@ export interface CreateInvoiceFromActsPayload {
   currency?: string;
   notes?: string;
   sync_to_elba?: boolean;
+  only_unpaid?: boolean;
 }
 
 export interface BatchPaymentPayload {
@@ -941,6 +961,7 @@ export function useCreateInvoiceFromActs(): UseMutationResult<
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["invoices"] });
       void queryClient.invalidateQueries({ queryKey: ["repairs"] });
+      void queryClient.invalidateQueries({ queryKey: ["deals"] });
       void queryClient.invalidateQueries({ queryKey: financeKeys.all });
     },
   });

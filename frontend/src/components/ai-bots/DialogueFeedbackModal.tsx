@@ -159,8 +159,12 @@ export function DialogueFeedbackModal({
       const rangeRect = range.getBoundingClientRect();
       const containerRect = container.getBoundingClientRect();
 
-      // Вычисляем координаты всплывающей плашки над выделенным текстом
-      const top = rangeRect.top - containerRect.top + container.scrollTop - 36;
+      // `floatingQuote` рендерится вне скроллируемого `timelineRef` (в родительском `div.relative`),
+      // поэтому `rangeRect.top - containerRect.top` — уже координата относительно видимой области;
+      // прибавлять `container.scrollTop` нельзя — иначе при скролле плашка уезжает вниз за пределы модалки.
+      const rawTop = rangeRect.top - containerRect.top - 36;
+      const maxTop = Math.max(8, (container.clientHeight || 224) - 40);
+      const top = Math.max(8, Math.min(maxTop, rawTop));
       const left = rangeRect.left - containerRect.left + rangeRect.width / 2;
 
       const senderRole = messageEl?.dataset.senderRole || "assistant";
@@ -172,7 +176,7 @@ export function DialogueFeedbackModal({
         role: senderRole,
         author: senderName,
         time: senderTime,
-        top: Math.max(8, top),
+        top,
         left: Math.max(80, Math.min(container.clientWidth - 110, left)),
       });
     } catch {
@@ -430,18 +434,32 @@ export function DialogueFeedbackModal({
                           )}
                         </div>
 
-                        {/* Кнопка 1-click цитирования всей реплики */}
+                        {/* Кнопка цитирования: если внутри сообщения выделен фрагмент — берём его, иначе всё сообщение */}
                         <button
                           type="button"
-                          onClick={() =>
+                          onMouseDown={(e) => {
+                            // Не сбрасываем выделение текста до срабатывания onClick
+                            e.preventDefault();
+                          }}
+                          onClick={(e) => {
+                            const selection = window.getSelection();
+                            const selectedText =
+                              selection && !selection.isCollapsed ? selection.toString().trim() : "";
+                            const messageEl = e.currentTarget.closest("[data-message-id]");
+                            const isSelectionInsideMessage =
+                              Boolean(selectedText) &&
+                              Boolean(messageEl) &&
+                              Boolean(selection?.anchorNode) &&
+                              Boolean(messageEl?.contains(selection?.anchorNode ?? null));
+
                             applyQuote(
-                              msg.content,
+                              isSelectionInsideMessage ? selectedText : msg.content,
                               isClient ? "client" : isAi ? "ai" : "manager",
                               msg.senderName || (isClient ? "Клиент" : isAi ? "Ассистент" : "Оператор"),
                               time,
-                            )
-                          }
-                          title="Цитировать всё сообщение"
+                            );
+                          }}
+                          title="Цитировать выделенный фрагмент или всё сообщение"
                           className="opacity-0 group-hover:opacity-100 focus:opacity-100 flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-[#666666] hover:bg-black/[0.05] hover:text-[#111111] transition-opacity cursor-pointer"
                         >
                           <Quote className="h-2.5 w-2.5" />

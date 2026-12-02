@@ -20,7 +20,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 
-import { CHANNEL_ENTRIES, CORE_MODULE_ENTRIES } from "@/lib/modules/registry";
+import { CHANNEL_ENTRIES, MODULE_REGISTRY } from "@/lib/modules/registry";
 import type { ModuleSlug, Permission } from "@/types";
 
 // ---------------------------------------------------------------------------
@@ -65,10 +65,18 @@ export const INBOX_NAV: NavItem = {
   always: true,
 };
 
-/** Раздел маркетинга (Сторис, Автоворонки) */
+/** Раздел маркетинга (Сторис, Автоворонки, AI-боты) */
 export const MARKETING_NAV: NavItem[] = [
   { label: "Сторис", href: "/marketing/stories", icon: Sparkles, always: true },
   { label: "Автоворонки", href: "/marketing/funnels", icon: GitMerge, always: true },
+  {
+    label: MODULE_REGISTRY.ai_bots.label,
+    href: MODULE_REGISTRY.ai_bots.href,
+    icon: MODULE_REGISTRY.ai_bots.icon,
+    always: false,
+    moduleSlug: MODULE_REGISTRY.ai_bots.slug,
+    permission: MODULE_REGISTRY.ai_bots.permission,
+  },
 ];
 
 /**
@@ -77,20 +85,28 @@ export const MARKETING_NAV: NavItem[] = [
  * каналов в неё не попали — маркетплейс их продавал, а меню о них не знало.
  */
 export const MODULE_NAV: NavItem[] = [
-  ...CORE_MODULE_ENTRIES.map((entry) => ({
-    label: entry.label,
-    href: entry.href,
-    icon: entry.icon,
+  {
+    label: MODULE_REGISTRY.service_center.label,
+    href: MODULE_REGISTRY.service_center.href,
+    icon: MODULE_REGISTRY.service_center.icon,
     always: false,
-    moduleSlug: entry.slug,
-    permission: entry.permission,
-  })),
+    moduleSlug: MODULE_REGISTRY.service_center.slug,
+    permission: MODULE_REGISTRY.service_center.permission,
+  },
   {
     label: "Услуги/Товары",
     href: "/warehouse",
     icon: PackagePlus,
     always: false,
     moduleSlug: "products_services",
+  },
+  {
+    label: MODULE_REGISTRY.finance.label,
+    href: MODULE_REGISTRY.finance.href,
+    icon: MODULE_REGISTRY.finance.icon,
+    always: false,
+    moduleSlug: MODULE_REGISTRY.finance.slug,
+    permission: MODULE_REGISTRY.finance.permission,
   },
 ];
 
@@ -229,6 +245,9 @@ export function visibleChannelNav(
   return CHANNEL_NAV.filter((item) => isNavItemVisible(item, installedSlugs, permissions));
 }
 
-export function visibleMarketingNav(): NavItem[] {
-  return MARKETING_NAV;
+export function visibleMarketingNav(
+  installedSlugs: ReadonlySet<string>,
+  permissions: ReadonlySet<string> | null,
+): NavItem[] {
+  return MARKETING_NAV.filter((item) => isNavItemVisible(item, installedSlugs, permissions));
 }

@@ -816,18 +816,27 @@ export const RepairsTable = memo(function RepairsTable({
         width: 145,
         align: "right",
         sortValue: (t) => t.final_cost ?? t.estimated_cost ?? 0,
-        render: (ticket) => (
-          <RecordCellShell align="right">
-            <div className="flex flex-col items-end py-0.5 gap-0.5">
-              <span className="font-sans text-xs font-semibold tabular-nums text-[#111111]">
-                {formatCost(ticket.final_cost ?? ticket.estimated_cost)}
-              </span>
-              <PaymentStatusBadge
-                status={ticket.payment_status || (ticket.status === "issued" ? "paid" : "unpaid")}
-              />
-            </div>
-          </RecordCellShell>
-        ),
+        render: (ticket) => {
+          const totalCost = ticket.final_cost ?? ticket.estimated_cost ?? 0;
+          const payStatus = ticket.payment_status || (ticket.status === "issued" ? "paid" : "unpaid");
+          const paid = ticket.paid_amount ?? 0;
+          const remaining = Math.max(0, totalCost - paid);
+          return (
+            <RecordCellShell align="right">
+              <div className="flex flex-col items-end py-0.5 gap-0.5">
+                <span className="font-sans text-xs font-semibold tabular-nums text-[#111111]">
+                  {formatCost(ticket.final_cost ?? ticket.estimated_cost)}
+                </span>
+                <PaymentStatusBadge status={payStatus} />
+                {(payStatus === "partial" || (paid > 0 && payStatus !== "paid")) && (
+                  <span className="font-mono text-[10px] tabular-nums text-[#666666]">
+                    Опл. {formatCost(paid)} · Допл. {formatCost(remaining)}
+                  </span>
+                )}
+              </div>
+            </RecordCellShell>
+          );
+        },
       },
       {
         id: "print",
@@ -971,6 +980,7 @@ export const RepairsTable = memo(function RepairsTable({
                 <option value="all">Все</option>
                 <option value="unpaid">Не оплачен</option>
                 <option value="invoiced">Счет выставлен</option>
+                <option value="partial">Частично оплачен</option>
                 <option value="paid">Оплачен</option>
               </select>
             </div>

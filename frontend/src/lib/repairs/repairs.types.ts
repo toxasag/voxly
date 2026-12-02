@@ -11,17 +11,19 @@ export type RepairStatus =
 
 export type RepairPriority = "low" | "normal" | "high" | "urgent";
 
-export type RepairPaymentStatus = "unpaid" | "invoiced" | "paid";
+export type RepairPaymentStatus = "unpaid" | "invoiced" | "partial" | "paid";
 
 export const PAYMENT_STATUS_LABELS: Record<RepairPaymentStatus, string> = {
   unpaid: "Не оплачен",
   invoiced: "Счет выставлен",
+  partial: "Частично оплачен",
   paid: "Оплачен",
 };
 
 export const PAYMENT_STATUS_COLORS: Record<RepairPaymentStatus, string> = {
   unpaid: "bg-[#f5f5f5] text-[#666666] border-[#e5e5e5]",
   invoiced: "bg-sky-50 text-sky-700 border-sky-200",
+  partial: "bg-amber-50 text-amber-700 border-amber-200",
   paid: "bg-emerald-50 text-emerald-700 border-emerald-200",
 };
 
@@ -93,6 +95,8 @@ export interface RepairTicket {
   deal_budget?: number | null;
   deal_stage_name?: string | null;
   deal_payment_status?: RepairPaymentStatus | null;
+  paid_amount?: number;
+  deal_paid_amount?: number;
   company_id?: string | null;
   company_name?: string | null;
   company_inn?: string | null;

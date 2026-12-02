@@ -366,8 +366,14 @@ export interface PaySupplierOrderResult {
 
 export const warehouseKeys = {
   all: ["warehouse"] as const,
-  items: (search?: string) => [...warehouseKeys.all, "items", search ?? ""] as const,
-  batches: (itemId?: string) => [...warehouseKeys.all, "batches", itemId ?? ""] as const,
+  items: (search?: string) =>
+    search === undefined
+      ? ([...warehouseKeys.all, "items"] as const)
+      : ([...warehouseKeys.all, "items", "search", search] as const),
+  batches: (itemId?: string) =>
+    itemId === undefined
+      ? ([...warehouseKeys.all, "batches"] as const)
+      : ([...warehouseKeys.all, "batches", "item", itemId] as const),
   movements: () => [...warehouseKeys.all, "movements"] as const,
   categories: () => [...warehouseKeys.all, "categories"] as const,
   brands: () => [...warehouseKeys.all, "brands"] as const,
@@ -647,7 +653,7 @@ export function useWarehouseBatchesPaginated(params: WarehouseTabParams = {}, op
   const page = params.page ?? 1;
   const limit = params.limit ?? 25;
   return useQuery<PaginatedWarehouseTabResponse<WarehouseBatchDTO>>({
-    queryKey: [...warehouseKeys.all, "batches-paginated", { ...params, page, limit }],
+    queryKey: [...warehouseKeys.all, "batches", "paginated", { ...params, page, limit }],
     queryFn: async () => {
       const qs = buildWarehouseTabQuery({ ...params, page, limit });
       const res = await apiClient.get<WarehouseBatchDTO[]>(`/api/v1/warehouse/batches?${qs}`);
@@ -682,7 +688,7 @@ export function useWarehouseMovementsPaginated(params: WarehouseTabParams = {}, 
   const page = params.page ?? 1;
   const limit = params.limit ?? 25;
   return useQuery<PaginatedWarehouseTabResponse<WarehouseMovementDTO>>({
-    queryKey: [...warehouseKeys.all, "movements-paginated", { ...params, page, limit }],
+    queryKey: [...warehouseKeys.all, "movements", "paginated", { ...params, page, limit }],
     queryFn: async () => {
       const qs = buildWarehouseTabQuery({ ...params, page, limit });
       const res = await apiClient.get<WarehouseMovementDTO[]>(`/api/v1/warehouse/movements?${qs}`);
@@ -851,7 +857,7 @@ export function useAggregatedPurchaseRequestsPaginated(
   const page = params.page ?? 1;
   const limit = params.limit ?? 25;
   return useQuery<PaginatedWarehouseTabResponse<AggregatedPurchaseRequestDTO>>({
-    queryKey: [...warehouseKeys.all, "aggregated-purchases-paginated", { ...params, page, limit }],
+    queryKey: [...warehouseKeys.all, "aggregated-purchases", "paginated", { ...params, page, limit }],
     queryFn: async () => {
       const qs = buildWarehouseTabQuery({ ...params, page, limit });
       const res = await apiClient.get<AggregatedPurchaseRequestDTO[]>(
@@ -892,7 +898,7 @@ export function useSupplierOrdersPaginated(
   const page = params.page ?? 1;
   const limit = params.limit ?? 25;
   return useQuery<PaginatedWarehouseTabResponse<SupplierOrderDTO>>({
-    queryKey: [...warehouseKeys.all, "supplier-orders-paginated", { ...params, page, limit }],
+    queryKey: [...warehouseKeys.all, "supplier-orders", "paginated", { ...params, page, limit }],
     queryFn: async () => {
       const qs = buildWarehouseTabQuery({ ...params, page, limit });
       const res = await apiClient.get<SupplierOrderDTO[]>(`/api/v1/warehouse/supplier-orders?${qs}`);
@@ -1541,6 +1547,227 @@ export function useBulkDeleteSupplierOrders() {
     },
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: warehouseKeys.all });
+      void queryClient.invalidateQueries({ queryKey: ["finance"] });
+    },
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Продажи товаров (сделки с товарными позициями и накладные реализации)
+// ---------------------------------------------------------------------------
+
+export type SalePaymentStatus = "unpaid" | "invoiced" | "partial" | "paid";
+export type SaleRealizationStatus = "not_realized" | "partial" | "realized";
+
+export interface WarehouseSaleItemDTO {
+  id: string;
+  itemType: "product" | "service";
+  itemId: string | null;
+  name: string;
+  sku: string;
+  unit: string;
+  quantity: number;
+  price: number;
+  totalAmount: number;
+  consumedAt: string | null;
+}
+
+export interface WarehouseSaleDTO {
+  dealId: string;
+  orderNumber: string;
+  saleDate: string;
+  dealTitle: string;
+  dealStageName: string;
+  contactId: string | null;
+  contactName: string;
+  contactPhone: string;
+  companyId: string | null;
+  companyName: string;
+  companyInn: string;
+  invoiceId: string | null;
+  invoiceNumber: string | null;
+  invoiceStatus: string | null;
+  invoiceTotal: number;
+  paidAmount: number;
+  remainingAmount: number;
+  paymentStatus: SalePaymentStatus;
+  realizationId: string | null;
+  realizationNumber: string | null;
+  realizationStatus: SaleRealizationStatus;
+  realizedAt: string | null;
+  notes: string;
+  totalAmount: number;
+  itemsCount: number;
+  consumedItemsCount: number;
+  items: WarehouseSaleItemDTO[];
+}
+
+export interface WarehouseSalesTabParams {
+  page?: number;
+  limit?: number;
+  search?: string;
+  paymentStatus?: string;
+  realizationStatus?: string;
+}
+
+export interface WarehouseSaleItemPayload {
+  id?: string;
+  item_type?: "product" | "service";
+  item_id?: string | null;
+  name: string;
+  sku?: string;
+  unit?: string;
+  quantity: number;
+  price: number;
+}
+
+export interface CreateWarehouseSalePayload {
+  deal_id?: string | null;
+  title?: string;
+  contact_id?: string | null;
+  company_id?: string | null;
+  notes?: string;
+  realize_now?: boolean;
+  items: WarehouseSaleItemPayload[];
+}
+
+export interface UpdateWarehouseSalePayload {
+  notes?: string;
+  items: WarehouseSaleItemPayload[];
+}
+
+export interface PayWarehouseSalePayload {
+  account_id: string;
+  amount: number;
+  occurred_at?: string;
+  description?: string;
+  invoice_id?: string | null;
+}
+
+export function useWarehouseSalesPaginated(
+  params: WarehouseSalesTabParams = {},
+  options?: { enabled?: boolean },
+) {
+  const page = params.page ?? 1;
+  const limit = params.limit ?? 25;
+  return useQuery<PaginatedWarehouseTabResponse<WarehouseSaleDTO>>({
+    queryKey: [...warehouseKeys.all, "sales", "paginated", { ...params, page, limit }],
+    queryFn: async () => {
+      const q = new URLSearchParams();
+      q.set("page", String(page));
+      q.set("limit", String(limit));
+      if (params.search && params.search.trim()) q.set("search", params.search.trim());
+      if (params.paymentStatus && params.paymentStatus !== "all") {
+        q.set("payment_status", params.paymentStatus);
+      }
+      if (params.realizationStatus && params.realizationStatus !== "all") {
+        q.set("realization_status", params.realizationStatus);
+      }
+      const res = await apiClient.get<WarehouseSaleDTO[]>(`/api/v1/warehouse/sales?${q.toString()}`);
+      const m = res.meta ?? {};
+      const total = Number(m.total ?? res.data.length);
+      return {
+        items: res.data ?? [],
+        meta: {
+          total,
+          page: Number(m.page ?? page),
+          limit: Number(m.limit ?? limit),
+          pages: Number(m.pages ?? (total === 0 ? 0 : Math.ceil(total / limit))),
+        },
+      };
+    },
+    enabled: options?.enabled ?? true,
+    placeholderData: keepPreviousData,
+  });
+}
+
+export function useRealizeWarehouseSale() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (dealId: string) => {
+      const res = await apiClient.post<{
+        dealId: string;
+        realizationId: string;
+        realizationNumber: string;
+        status: "draft" | "realized";
+        consumedItemsCount: number;
+        purchaseRequestsCreated: number;
+      }>(`/api/v1/warehouse/sales/${dealId}/realize`, {});
+      return res.data;
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: warehouseKeys.all });
+      void queryClient.invalidateQueries({ queryKey: ["deals"] });
+      void queryClient.invalidateQueries({ queryKey: ["invoices"] });
+      void queryClient.invalidateQueries({ queryKey: ["finance"] });
+    },
+  });
+}
+
+export function useCreateWarehouseSale() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (payload: CreateWarehouseSalePayload) => {
+      const res = await apiClient.post<WarehouseSaleDTO>("/api/v1/warehouse/sales", payload);
+      return res.data;
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: warehouseKeys.all });
+      void queryClient.invalidateQueries({ queryKey: ["deals"] });
+      void queryClient.invalidateQueries({ queryKey: ["invoices"] });
+      void queryClient.invalidateQueries({ queryKey: ["finance"] });
+    },
+  });
+}
+
+export function usePayWarehouseSale() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ dealId, payload }: { dealId: string; payload: PayWarehouseSalePayload }) => {
+      const res = await apiClient.post<{ transactionId: string; invoiceMarkedPaid: boolean }>(
+        `/api/v1/warehouse/sales/${dealId}/pay`,
+        payload,
+      );
+      return res.data;
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: warehouseKeys.all });
+      void queryClient.invalidateQueries({ queryKey: ["deals"] });
+      void queryClient.invalidateQueries({ queryKey: ["invoices"] });
+      void queryClient.invalidateQueries({ queryKey: ["finance"] });
+    },
+  });
+}
+
+export function useUpdateWarehouseSale() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ dealId, payload }: { dealId: string; payload: UpdateWarehouseSalePayload }) => {
+      const res = await apiClient.patch<WarehouseSaleDTO>(`/api/v1/warehouse/sales/${dealId}`, payload);
+      return res.data;
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: warehouseKeys.all });
+      void queryClient.invalidateQueries({ queryKey: ["deals"] });
+      void queryClient.invalidateQueries({ queryKey: ["invoices"] });
+      void queryClient.invalidateQueries({ queryKey: ["finance"] });
+    },
+  });
+}
+
+export function useDeleteWarehouseSale() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (dealId: string) => {
+      const res = await apiClient.delete<{ success: boolean; dealId: string }>(
+        `/api/v1/warehouse/sales/${dealId}`,
+      );
+      return res.data;
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: warehouseKeys.all });
+      void queryClient.invalidateQueries({ queryKey: ["deals"] });
+      void queryClient.invalidateQueries({ queryKey: ["invoices"] });
       void queryClient.invalidateQueries({ queryKey: ["finance"] });
     },
   });

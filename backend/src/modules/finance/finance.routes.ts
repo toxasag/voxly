@@ -67,6 +67,8 @@ export default async function financeRoutes(app: FastifyInstance): Promise<void>
       type: z.enum(["income", "expense"]).optional(),
       deal_id: z.string().uuid().optional(),
       repair_order_id: z.string().uuid().optional(),
+      from: z.string().datetime().optional(),
+      to: z.string().datetime().optional(),
       sort: z.string().max(64).optional(),
       order: sortDirSchema.optional(),
       sort_by: z.string().max(64).optional(),
@@ -77,6 +79,8 @@ export default async function financeRoutes(app: FastifyInstance): Promise<void>
       type: filterQuery.type,
       dealId: filterQuery.deal_id,
       repairOrderId: filterQuery.repair_order_id,
+      from: filterQuery.from,
+      to: filterQuery.to,
       sortBy: filterQuery.sort_by ?? filterQuery.sort,
       sortDir: filterQuery.sort_dir ?? filterQuery.order,
     });
@@ -159,7 +163,7 @@ export default async function financeRoutes(app: FastifyInstance): Promise<void>
       from =
         p.from ??
         new Date(new Date(to).setUTCDate(new Date(to).getUTCDate() - 30)).toISOString();
-    return reply.send({ data: await service.pnl(req.tenant_id, from, to) });
+    return reply.send({ data: await service.pnl(req.tenant_id, from, to, p.tz) });
   });
 
   // ---------------------------------------------------------------------------
