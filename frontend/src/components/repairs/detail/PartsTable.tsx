@@ -330,7 +330,10 @@ export function PartsTable({ orderId, items, onChange, onDraftStateChange }: Par
                 Кол-во
               </th>
               <th className="px-4 py-2.5 text-right text-[11px] font-semibold text-[#666666] uppercase tracking-wider w-[105px]">
-                Розница
+                Цена
+              </th>
+              <th className="px-4 py-2.5 text-right text-[11px] font-semibold text-[#666666] uppercase tracking-wider w-[105px]">
+                Сумма
               </th>
               <th className="px-4 py-2.5 text-right text-[11px] font-semibold text-[#666666] uppercase tracking-wider w-[105px]">
                 Закупка
@@ -450,6 +453,11 @@ export function PartsTable({ orderId, items, onChange, onDraftStateChange }: Par
                     )}
                   </td>
                   <td className="px-4 py-3 text-right">
+                    <span className="text-[13px] font-semibold text-[#111111] font-mono tabular-nums">
+                      {formatCost(itemTotalRetail)}
+                    </span>
+                  </td>
+                  <td className="px-4 py-3 text-right">
                     <div className="flex flex-col items-end">
                       <span className="text-[13px] text-[#666666] font-mono">
                         {formatCost(item.cost_price)}
@@ -533,7 +541,7 @@ export function PartsTable({ orderId, items, onChange, onDraftStateChange }: Par
             })}
             {items.length === 0 && (
               <tr>
-                <td colSpan={7} className="px-4 py-10 text-center">
+                <td colSpan={8} className="px-4 py-10 text-center">
                   <p className="text-sm text-[#888888]">Запчасти пока не добавлены.</p>
                 </td>
               </tr>
