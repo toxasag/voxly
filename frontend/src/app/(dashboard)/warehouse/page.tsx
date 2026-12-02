@@ -38,9 +38,13 @@ import {
   ArrowUp,
   ArrowDown,
   ArrowUpDown,
+  ShoppingBag,
+  Printer,
+  FileCheck2,
 } from "lucide-react";
 import { toast } from "sonner";
-import { apiClient } from "@/lib/api/apiClient";
+import { API_BASE_URL, apiClient } from "@/lib/api/apiClient";
+import { readAccessToken } from "@/lib/auth/session";
 import { useClickOutside } from "@/lib/hooks/use-click-outside";
 import { useTableSelection } from "@/lib/hooks/use-table-selection";
 import { TableBulkBar } from "@/components/crm/shared/TableBulkBar";
@@ -82,6 +86,10 @@ import {
   type PurchaseRequestDTO,
   type AggregatedPurchaseRequestDTO,
   type SupplierOrderDTO,
+  useWarehouseSalesPaginated,
+  useRealizeWarehouseSale,
+  useDeleteWarehouseSale,
+  type WarehouseSaleDTO,
 } from "@/lib/api/use-warehouse";
 import {
   WarehousePagination,
@@ -100,10 +108,11 @@ import { ProductImportDialog } from "@/components/warehouse/ProductImportDialog"
 import { ProductBulkEditDialog } from "@/components/warehouse/ProductBulkEditDialog";
 import { EditItemModal } from "@/components/warehouse/EditItemModal";
 import { EditPurchaseRequestModal } from "@/components/warehouse/EditPurchaseRequestModal";
+import { EditWarehouseSaleModal } from "@/components/warehouse/EditWarehouseSaleModal";
 import { WarehouseDictionariesModal } from "@/components/warehouse/WarehouseDictionariesModal";
 import { cn } from "@/lib/utils";
 
-type WarehouseTab = "items" | "batches" | "purchases" | "supplier_orders" | "movements";
+type WarehouseTab = "items" | "batches" | "purchases" | "supplier_orders" | "sales" | "movements";
 type SortDirection = "asc" | "desc";
 const ITEM_SORT_FIELDS = [
   "sku",
@@ -181,6 +190,7 @@ const TABS: { key: WarehouseTab; label: string; icon: typeof Boxes }[] = [
   { key: "batches", label: "Партии и приходные накладные", icon: Receipt },
   { key: "purchases", label: "Заявки на закупку", icon: ShoppingCart },
   { key: "supplier_orders", label: "Заказы поставщикам", icon: Truck },
+  { key: "sales", label: "Продажи", icon: ShoppingBag },
   { key: "movements", label: "Журнал движений", icon: ArrowRightLeft },
 ];
 
@@ -219,6 +229,7 @@ function WarehouseContent() {
     sectionParam === "batches" ||
     sectionParam === "purchases" ||
     sectionParam === "supplier_orders" ||
+    sectionParam === "sales" ||
     sectionParam === "movements"
       ? sectionParam
       : "items";
@@ -265,6 +276,12 @@ function WarehouseContent() {
   const [movementsSort, setMovementsSort] = useState<
     TabSortState<"createdAt" | "itemName" | "type" | "quantity" | "createdByName">
   >({ sortBy: null, sortDir: "desc" });
+
+  const [salesPage, setSalesPage] = useState(1);
+  const [salesLimit, setSalesLimit] = useState<WarehouseLimit>(25);
+  const [salesPaymentFilter, setSalesPaymentFilter] = useState<string>("all");
+  const [salesRealizationFilter, setSalesRealizationFilter] = useState<string>("all");
+  const [selectedSaleForEdit, setSelectedSaleForEdit] = useState<WarehouseSaleDTO | null>(null);
 
   const categoryParam = searchParams.get("category") ?? "";
   const brandParam = searchParams.get("brand") ?? "";
@@ -645,6 +662,68 @@ function WarehouseContent() {
     pages: 0,
   };
   const isSupplierOrdersLoading = supplierOrdersQuery.isLoading;
+
+  const salesQuery = useWarehouseSalesPaginated(
+    {
+      page: salesPage,
+      limit: salesLimit,
+      search: searchQuery,
+      paymentStatus: salesPaymentFilter !== "all" ? salesPaymentFilter : undefined,
+      realizationStatus: salesRealizationFilter !== "all" ? salesRealizationFilter : undefined,
+    },
+    { enabled: activeTab === "sales" },
+  );
+  const sales = salesQuery.data?.items ?? [];
+  const salesMeta = salesQuery.data?.meta ?? {
+    total: 0,
+    page: salesPage,
+    limit: salesLimit,
+    pages: 0,
+  };
+  const isSalesLoading = salesQuery.isLoading;
+
+  const realizeSaleMutation = useRealizeWarehouseSale();
+  const deleteSaleMutation = useDeleteWarehouseSale();
+
+  const handlePrintRealization = async (dealId: string) => {
+    try {
+      const token = readAccessToken();
+      const res = await fetch(`${API_BASE_URL}/api/v1/warehouse/sales/${dealId}/realization-html`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!res.ok) {
+        const text = await res.text();
+        throw new Error(text || "Не удалось сформировать накладную");
+      }
+      const html = await res.text();
+      const win = window.open("", "_blank");
+      if (!win) {
+        toast.error("Разрешите всплывающие окна для печати накладной");
+        return;
+      }
+      win.document.open();
+      win.document.write(html);
+      win.document.close();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Ошибка печати накладной");
+    }
+  };
+
+  const handleDeleteSale = async (sale: WarehouseSaleDTO) => {
+    if (
+      !window.confirm(
+        `Удалить продажу ${sale.orderNumber} (${sale.dealTitle})? Товарные позиции будут удалены из сделки, а списанные остатки вернутся на склад.`,
+      )
+    ) {
+      return;
+    }
+    try {
+      await deleteSaleMutation.mutateAsync(sale.dealId);
+      toast.success("Продажа удалена, остатки возвращены на склад");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Не удалось удалить продажу");
+    }
+  };
 
   const knownPurchasesRef = useRef<Map<string, AggregatedPurchaseRequestDTO>>(new Map());
   useEffect(() => {
@@ -1705,6 +1784,40 @@ function WarehouseContent() {
               <Plus className="h-4 w-4" />
               <span>Заказ поставщику</span>
             </button>
+          </div>
+        )}
+
+        {activeTab === "sales" && (
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={salesPaymentFilter}
+              onChange={(e) => {
+                setSalesPaymentFilter(e.target.value);
+                setSalesPage(1);
+              }}
+              className="h-8 rounded-[6px] border border-[#e5e5e5] bg-white px-2.5 text-xs text-[#111111] outline-none focus:border-[#4a38f5]"
+              aria-label="Фильтр по статусу оплаты"
+            >
+              <option value="all">Оплата: Все</option>
+              <option value="unpaid">Не оплачено</option>
+              <option value="invoiced">Выставлен счёт</option>
+              <option value="partial">Частично</option>
+              <option value="paid">Оплачено</option>
+            </select>
+            <select
+              value={salesRealizationFilter}
+              onChange={(e) => {
+                setSalesRealizationFilter(e.target.value);
+                setSalesPage(1);
+              }}
+              className="h-8 rounded-[6px] border border-[#e5e5e5] bg-white px-2.5 text-xs text-[#111111] outline-none focus:border-[#4a38f5]"
+              aria-label="Фильтр по статусу реализации"
+            >
+              <option value="all">Реализация: Все</option>
+              <option value="not_realized">Не реализовано</option>
+              <option value="partial">Частично</option>
+              <option value="realized">Реализовано</option>
+            </select>
           </div>
         )}
       </div>
@@ -3048,6 +3161,235 @@ function WarehouseContent() {
         </div>
       )}
 
+      {/* Вкладка: Продажи */}
+      {activeTab === "sales" && (
+        <div className="rounded-[8px] border border-[#e5e5e5] bg-white overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-[#e5e5e5] bg-[#fafafa] text-[11px] font-medium uppercase tracking-wider text-[#666666]">
+                  <th className="py-2 px-3">Дата заказа</th>
+                  <th className="py-2 px-3">№ заказа / Реализация</th>
+                  <th className="py-2 px-3">Контрагент</th>
+                  <th className="py-2 px-3">Счёт</th>
+                  <th className="py-2 px-3 text-right">Сумма</th>
+                  <th className="py-2 px-3">Статус оплаты</th>
+                  <th className="py-2 px-3">Статус реализации</th>
+                  <th className="py-2 px-3 text-right">Действия</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#e5e5e5] text-[13px]">
+                {isSalesLoading ? (
+                  <tr>
+                    <td colSpan={8} className="py-10 text-center text-xs text-[#888888]">
+                      Загрузка продаж...
+                    </td>
+                  </tr>
+                ) : sales.length === 0 ? (
+                  <tr>
+                    <td colSpan={8} className="py-12 text-center text-xs text-[#888888]">
+                      Продажи товаров из сделок не найдены
+                    </td>
+                  </tr>
+                ) : (
+                  sales.map((sale) => (
+                    <tr key={sale.dealId} className="hover:bg-[#fafafa] transition-colors">
+                      <td className="py-2 px-3 whitespace-nowrap text-xs text-[#666666] font-mono">
+                        {formatDate(sale.saleDate)}
+                      </td>
+                      <td className="py-2 px-3">
+                        <div className="font-mono text-xs font-semibold text-[#111111]">
+                          {sale.orderNumber}
+                        </div>
+                        {sale.realizationNumber ? (
+                          <button
+                            type="button"
+                            onClick={() => void handlePrintRealization(sale.dealId)}
+                            className="mt-0.5 inline-flex items-center gap-1 font-mono text-[11px] text-[#4a38f5] hover:underline cursor-pointer"
+                            title="Открыть расходную накладную"
+                          >
+                            <Printer className="h-3 w-3" />
+                            {sale.realizationNumber}
+                          </button>
+                        ) : (
+                          <div className="mt-0.5 text-[11px] text-[#999999]">
+                            {sale.itemsCount} поз.
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-2 px-3">
+                        <div className="space-y-0.5">
+                          {sale.contactName && (
+                            <div className="text-xs font-medium text-[#111111]">
+                              {sale.contactId ? (
+                                <Link
+                                  href={`/crm/contacts?record=${sale.contactId}`}
+                                  className="hover:text-[#4a38f5] hover:underline"
+                                >
+                                  {sale.contactName}
+                                </Link>
+                              ) : (
+                                sale.contactName
+                              )}
+                              {sale.contactPhone ? (
+                                <span className="ml-1.5 text-[11px] text-[#888888] font-mono">
+                                  {sale.contactPhone}
+                                </span>
+                              ) : null}
+                            </div>
+                          )}
+                          {sale.companyName && (
+                            <div className="text-[11px] text-[#555555]">
+                              {sale.companyId ? (
+                                <Link
+                                  href={`/crm/companies?record=${sale.companyId}`}
+                                  className="hover:text-[#4a38f5] hover:underline"
+                                >
+                                  {sale.companyName}
+                                </Link>
+                              ) : (
+                                sale.companyName
+                              )}
+                              {sale.companyInn ? ` · ИНН ${sale.companyInn}` : ""}
+                            </div>
+                          )}
+                          <div className="text-[11px] text-[#666666]">
+                            <Link
+                              href={`/crm/deals?record=${sale.dealId}`}
+                              className="inline-flex items-center gap-1 text-[#4a38f5] hover:underline"
+                            >
+                              {sale.dealTitle || "Сделка"}
+                              <ExternalLink className="h-2.5 w-2.5" />
+                            </Link>
+                          </div>
+                        </div>
+                      </td>
+                      <td className="py-2 px-3 whitespace-nowrap text-xs">
+                        {sale.invoiceNumber ? (
+                          <Link
+                            href={`/finance?record=${sale.invoiceId}`}
+                            className="font-mono text-[#4a38f5] hover:underline"
+                          >
+                            {sale.invoiceNumber}
+                          </Link>
+                        ) : (
+                          <span className="text-[#999999]">—</span>
+                        )}
+                      </td>
+                      <td className="py-2 px-3 whitespace-nowrap text-right font-mono text-xs font-medium text-[#111111]">
+                        {formatRub(sale.totalAmount)}
+                      </td>
+                      <td className="py-2 px-3 whitespace-nowrap">
+                        {sale.paymentStatus === "paid" ? (
+                          <span className="inline-flex items-center rounded bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700">
+                            Оплачено
+                          </span>
+                        ) : sale.paymentStatus === "partial" ? (
+                          <span className="inline-flex items-center rounded bg-amber-50 border border-amber-200 px-1.5 py-0.5 text-[11px] font-medium text-amber-700">
+                            Частично ({formatRub(sale.paidAmount)})
+                          </span>
+                        ) : sale.paymentStatus === "invoiced" ? (
+                          <span className="inline-flex items-center rounded bg-blue-50 border border-blue-200 px-1.5 py-0.5 text-[11px] font-medium text-blue-700">
+                            Выставлен счёт
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center rounded bg-[#f5f5f5] border border-[#e5e5e5] px-1.5 py-0.5 text-[11px] font-medium text-[#666666]">
+                            Не оплачено
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2 px-3 whitespace-nowrap">
+                        {sale.realizationStatus === "realized" ? (
+                          <span className="inline-flex items-center gap-1 rounded bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700">
+                            <CheckCircle2 className="h-3 w-3" />
+                            Реализовано
+                          </span>
+                        ) : sale.realizationStatus === "partial" ? (
+                          <span className="inline-flex items-center rounded bg-amber-50 border border-amber-200 px-1.5 py-0.5 text-[11px] font-medium text-amber-700">
+                            Частично ({sale.consumedItemsCount}/{sale.itemsCount})
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center rounded bg-[#f5f5f5] border border-[#e5e5e5] px-1.5 py-0.5 text-[11px] font-medium text-[#666666]">
+                            Не реализовано
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2 px-3 whitespace-nowrap text-right">
+                        <div className="inline-flex items-center justify-end gap-1">
+                          {sale.realizationStatus !== "realized" && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                realizeSaleMutation
+                                  .mutateAsync(sale.dealId)
+                                  .then(() => toast.success("Реализация проведена"))
+                                  .catch((err: unknown) =>
+                                    toast.error(
+                                      err instanceof Error
+                                        ? err.message
+                                        : "Ошибка проведения реализации",
+                                    ),
+                                  );
+                              }}
+                              disabled={realizeSaleMutation.isPending}
+                              className="inline-flex items-center gap-1 rounded-[5px] border border-[#4a38f5]/30 bg-[#4a38f5]/5 px-2 py-1 text-[11px] font-medium text-[#4a38f5] hover:bg-[#4a38f5]/10 disabled:opacity-50 cursor-pointer"
+                              title="Провести реализацию и списать со склада"
+                            >
+                              <FileCheck2 className="h-3.5 w-3.5" />
+                              Реализовать
+                            </button>
+                          )}
+                          {sale.realizationNumber && (
+                            <button
+                              type="button"
+                              onClick={() => void handlePrintRealization(sale.dealId)}
+                              className="inline-flex items-center justify-center rounded-[5px] p-1.5 text-[#666666] hover:bg-[#f0f0f0] hover:text-[#111111] cursor-pointer"
+                              title="Печать расходной накладной"
+                            >
+                              <Printer className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setSelectedSaleForEdit(sale)}
+                            className="inline-flex items-center justify-center rounded-[5px] p-1.5 text-[#666666] hover:bg-[#f0f0f0] hover:text-[#111111] cursor-pointer"
+                            title="Редактировать продажу"
+                          >
+                            <SquarePen className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteSale(sale)}
+                            disabled={deleteSaleMutation.isPending}
+                            className="inline-flex items-center justify-center rounded-[5px] p-1.5 text-[#666666] hover:bg-red-50 hover:text-red-600 disabled:opacity-50 cursor-pointer"
+                            title="Удалить продажу"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+          <WarehousePagination
+            total={salesMeta.total}
+            page={salesMeta.page}
+            pages={salesMeta.pages}
+            limit={salesMeta.limit}
+            entityLabel="продаж"
+            onPageChange={(newPage) => setSalesPage(newPage)}
+            onLimitChange={(newLimit) => {
+              setSalesLimit(newLimit as WarehouseLimit);
+              setSalesPage(1);
+            }}
+            disabled={isSalesLoading}
+          />
+        </div>
+      )}
+
       {/* Вкладка 5: Журнал движений */}
       {activeTab === "movements" && (
         <div className="rounded-[8px] border border-[#e5e5e5] bg-white shadow-2xs overflow-hidden">
@@ -3411,6 +3753,15 @@ function WarehouseContent() {
         open={Boolean(selectedMovementForEdit)}
         onClose={() => setSelectedMovementForEdit(null)}
         movement={selectedMovementForEdit}
+      />
+
+      <EditWarehouseSaleModal
+        open={Boolean(selectedSaleForEdit)}
+        sale={selectedSaleForEdit}
+        onClose={() => setSelectedSaleForEdit(null)}
+        onPrintRealization={(dealId) => {
+          void handlePrintRealization(dealId);
+        }}
       />
 
       {/* Floating Action Bar при выборе позиций */}

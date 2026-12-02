@@ -1551,3 +1551,163 @@ export function useBulkDeleteSupplierOrders() {
     },
   });
 }
+
+// ---------------------------------------------------------------------------
+// Продажи товаров (сделки с товарными позициями и накладные реализации)
+// ---------------------------------------------------------------------------
+
+export type SalePaymentStatus = "unpaid" | "invoiced" | "partial" | "paid";
+export type SaleRealizationStatus = "not_realized" | "partial" | "realized";
+
+export interface WarehouseSaleItemDTO {
+  id: string;
+  itemId: string | null;
+  name: string;
+  sku: string;
+  unit: string;
+  quantity: number;
+  price: number;
+  totalAmount: number;
+  consumedAt: string | null;
+}
+
+export interface WarehouseSaleDTO {
+  dealId: string;
+  orderNumber: string;
+  saleDate: string;
+  dealTitle: string;
+  dealStageName: string;
+  contactId: string | null;
+  contactName: string;
+  contactPhone: string;
+  companyId: string | null;
+  companyName: string;
+  companyInn: string;
+  invoiceId: string | null;
+  invoiceNumber: string | null;
+  invoiceStatus: string | null;
+  invoiceTotal: number;
+  paidAmount: number;
+  paymentStatus: SalePaymentStatus;
+  realizationId: string | null;
+  realizationNumber: string | null;
+  realizationStatus: SaleRealizationStatus;
+  realizedAt: string | null;
+  notes: string;
+  totalAmount: number;
+  itemsCount: number;
+  consumedItemsCount: number;
+  items: WarehouseSaleItemDTO[];
+}
+
+export interface WarehouseSalesTabParams {
+  page?: number;
+  limit?: number;
+  search?: string;
+  paymentStatus?: string;
+  realizationStatus?: string;
+}
+
+export interface UpdateWarehouseSalePayload {
+  notes?: string;
+  items: {
+    id?: string;
+    item_id?: string | null;
+    name: string;
+    sku?: string;
+    unit?: string;
+    quantity: number;
+    price: number;
+  }[];
+}
+
+export function useWarehouseSalesPaginated(
+  params: WarehouseSalesTabParams = {},
+  options?: { enabled?: boolean },
+) {
+  const page = params.page ?? 1;
+  const limit = params.limit ?? 25;
+  return useQuery<PaginatedWarehouseTabResponse<WarehouseSaleDTO>>({
+    queryKey: [...warehouseKeys.all, "sales", "paginated", { ...params, page, limit }],
+    queryFn: async () => {
+      const q = new URLSearchParams();
+      q.set("page", String(page));
+      q.set("limit", String(limit));
+      if (params.search && params.search.trim()) q.set("search", params.search.trim());
+      if (params.paymentStatus && params.paymentStatus !== "all") {
+        q.set("payment_status", params.paymentStatus);
+      }
+      if (params.realizationStatus && params.realizationStatus !== "all") {
+        q.set("realization_status", params.realizationStatus);
+      }
+      const res = await apiClient.get<WarehouseSaleDTO[]>(`/api/v1/warehouse/sales?${q.toString()}`);
+      const m = res.meta ?? {};
+      const total = Number(m.total ?? res.data.length);
+      return {
+        items: res.data ?? [],
+        meta: {
+          total,
+          page: Number(m.page ?? page),
+          limit: Number(m.limit ?? limit),
+          pages: Number(m.pages ?? (total === 0 ? 0 : Math.ceil(total / limit))),
+        },
+      };
+    },
+    enabled: options?.enabled ?? true,
+    placeholderData: keepPreviousData,
+  });
+}
+
+export function useRealizeWarehouseSale() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (dealId: string) => {
+      const res = await apiClient.post<{
+        dealId: string;
+        realizationId: string;
+        realizationNumber: string;
+        status: "draft" | "realized";
+        consumedItemsCount: number;
+        purchaseRequestsCreated: number;
+      }>(`/api/v1/warehouse/sales/${dealId}/realize`, {});
+      return res.data;
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: warehouseKeys.all });
+      void queryClient.invalidateQueries({ queryKey: ["deals"] });
+      void queryClient.invalidateQueries({ queryKey: ["finance"] });
+    },
+  });
+}
+
+export function useUpdateWarehouseSale() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ dealId, payload }: { dealId: string; payload: UpdateWarehouseSalePayload }) => {
+      const res = await apiClient.patch<WarehouseSaleDTO>(`/api/v1/warehouse/sales/${dealId}`, payload);
+      return res.data;
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: warehouseKeys.all });
+      void queryClient.invalidateQueries({ queryKey: ["deals"] });
+      void queryClient.invalidateQueries({ queryKey: ["finance"] });
+    },
+  });
+}
+
+export function useDeleteWarehouseSale() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (dealId: string) => {
+      const res = await apiClient.delete<{ success: boolean; dealId: string }>(
+        `/api/v1/warehouse/sales/${dealId}`,
+      );
+      return res.data;
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: warehouseKeys.all });
+      void queryClient.invalidateQueries({ queryKey: ["deals"] });
+      void queryClient.invalidateQueries({ queryKey: ["finance"] });
+    },
+  });
+}

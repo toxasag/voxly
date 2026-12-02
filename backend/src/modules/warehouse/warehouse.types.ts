@@ -813,3 +813,21 @@ export const bulkCreatePurchaseRequestsSchema = bulkActionSchema.extend({
 });
 export type BulkCreatePurchaseRequestsPayload = z.infer<typeof bulkCreatePurchaseRequestsSchema>;
 
+export const updateWarehouseSaleSchema = z.object({
+  notes: z.string().max(2000).optional(),
+  items: z
+    .array(
+      z.object({
+        id: z.string().uuid().optional(),
+        item_id: z.string().uuid().optional().nullable(),
+        name: z.string().trim().min(1).max(300),
+        sku: z.string().max(120).optional().default(""),
+        unit: z.string().max(30).optional().default("шт"),
+        quantity: z.number().positive(),
+        price: z.number().nonnegative(),
+      }),
+    )
+    .min(1),
+});
+export type UpdateWarehouseSalePayloadInput = z.infer<typeof updateWarehouseSaleSchema>;
+

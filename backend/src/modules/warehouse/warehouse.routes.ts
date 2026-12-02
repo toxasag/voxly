@@ -2,6 +2,7 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { authenticatePlugin } from "../../plugins/authenticate.js";
 import { warehouseService } from "./warehouse.service.js";
+import { warehouseSalesService } from "./warehouse-sales.service.js";
 import {
   bulkCreatePurchaseRequestsSchema,
   bulkDeleteIdsSchema,
@@ -19,6 +20,7 @@ import {
   receiptSupplierOrderSchema,
   updatePurchaseRequestSchema,
   updateSupplierOrderSchema,
+  updateWarehouseSaleSchema,
   updateWarehouseBatchSchema,
   updateWarehouseItemSchema,
   updateWarehouseMovementSchema,
@@ -600,5 +602,56 @@ export async function warehouseRoutes(app: FastifyInstance) {
     const body = receiptSupplierOrderSchema.parse(request.body ?? {});
     const res = await warehouseService.createReceiptFromSupplierOrder(tenant_id, id, userId, body);
     return reply.send({ data: res });
+  });
+
+  // --- Продажи товаров (сделки с товарными позициями и накладные реализации) ---
+
+  app.get("/sales", { onRequest: canRead }, async (request, reply) => {
+    const { tenant_id } = request;
+    const q = request.query as {
+      page?: string;
+      limit?: string;
+      search?: string;
+      payment_status?: string;
+      realization_status?: string;
+    };
+    const result = await warehouseSalesService.listSales(tenant_id, {
+      page: q.page ? Number(q.page) : 1,
+      limit: q.limit ? Number(q.limit) : 25,
+      search: q.search,
+      paymentStatus: q.payment_status,
+      realizationStatus: q.realization_status,
+    });
+    return reply.send({ data: result.items, meta: result.meta });
+  });
+
+  app.post("/sales/:dealId/realize", { onRequest: canWrite }, async (request, reply) => {
+    const { tenant_id } = request;
+    const { dealId } = request.params as { dealId: string };
+    const userId = request.authUser?.id ?? null;
+    const result = await warehouseSalesService.realizeSale(tenant_id, dealId, userId);
+    return reply.send({ data: result });
+  });
+
+  app.get("/sales/:dealId/realization-html", { onRequest: canRead }, async (request, reply) => {
+    const { tenant_id } = request;
+    const { dealId } = request.params as { dealId: string };
+    const html = await warehouseSalesService.getRealizationHtml(tenant_id, dealId);
+    return reply.type("text/html; charset=utf-8").send(html);
+  });
+
+  app.patch("/sales/:dealId", { onRequest: canWrite }, async (request, reply) => {
+    const { tenant_id } = request;
+    const { dealId } = request.params as { dealId: string };
+    const body = updateWarehouseSaleSchema.parse(request.body);
+    const updated = await warehouseSalesService.updateSale(tenant_id, dealId, body);
+    return reply.send({ data: updated });
+  });
+
+  app.delete("/sales/:dealId", { onRequest: canWrite }, async (request, reply) => {
+    const { tenant_id } = request;
+    const { dealId } = request.params as { dealId: string };
+    const result = await warehouseSalesService.deleteSale(tenant_id, dealId);
+    return reply.send({ data: result });
   });
 }
