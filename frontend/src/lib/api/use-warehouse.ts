@@ -1561,6 +1561,7 @@ export type SaleRealizationStatus = "not_realized" | "partial" | "realized";
 
 export interface WarehouseSaleItemDTO {
   id: string;
+  itemType: "product" | "service";
   itemId: string | null;
   name: string;
   sku: string;
@@ -1588,6 +1589,7 @@ export interface WarehouseSaleDTO {
   invoiceStatus: string | null;
   invoiceTotal: number;
   paidAmount: number;
+  remainingAmount: number;
   paymentStatus: SalePaymentStatus;
   realizationId: string | null;
   realizationNumber: string | null;
@@ -1608,17 +1610,38 @@ export interface WarehouseSalesTabParams {
   realizationStatus?: string;
 }
 
+export interface WarehouseSaleItemPayload {
+  id?: string;
+  item_type?: "product" | "service";
+  item_id?: string | null;
+  name: string;
+  sku?: string;
+  unit?: string;
+  quantity: number;
+  price: number;
+}
+
+export interface CreateWarehouseSalePayload {
+  deal_id?: string | null;
+  title?: string;
+  contact_id?: string | null;
+  company_id?: string | null;
+  notes?: string;
+  realize_now?: boolean;
+  items: WarehouseSaleItemPayload[];
+}
+
 export interface UpdateWarehouseSalePayload {
   notes?: string;
-  items: {
-    id?: string;
-    item_id?: string | null;
-    name: string;
-    sku?: string;
-    unit?: string;
-    quantity: number;
-    price: number;
-  }[];
+  items: WarehouseSaleItemPayload[];
+}
+
+export interface PayWarehouseSalePayload {
+  account_id: string;
+  amount: number;
+  occurred_at?: string;
+  description?: string;
+  invoice_id?: string | null;
 }
 
 export function useWarehouseSalesPaginated(
@@ -1675,6 +1698,42 @@ export function useRealizeWarehouseSale() {
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: warehouseKeys.all });
       void queryClient.invalidateQueries({ queryKey: ["deals"] });
+      void queryClient.invalidateQueries({ queryKey: ["invoices"] });
+      void queryClient.invalidateQueries({ queryKey: ["finance"] });
+    },
+  });
+}
+
+export function useCreateWarehouseSale() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (payload: CreateWarehouseSalePayload) => {
+      const res = await apiClient.post<WarehouseSaleDTO>("/api/v1/warehouse/sales", payload);
+      return res.data;
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: warehouseKeys.all });
+      void queryClient.invalidateQueries({ queryKey: ["deals"] });
+      void queryClient.invalidateQueries({ queryKey: ["invoices"] });
+      void queryClient.invalidateQueries({ queryKey: ["finance"] });
+    },
+  });
+}
+
+export function usePayWarehouseSale() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ dealId, payload }: { dealId: string; payload: PayWarehouseSalePayload }) => {
+      const res = await apiClient.post<{ transactionId: string; invoiceMarkedPaid: boolean }>(
+        `/api/v1/warehouse/sales/${dealId}/pay`,
+        payload,
+      );
+      return res.data;
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: warehouseKeys.all });
+      void queryClient.invalidateQueries({ queryKey: ["deals"] });
+      void queryClient.invalidateQueries({ queryKey: ["invoices"] });
       void queryClient.invalidateQueries({ queryKey: ["finance"] });
     },
   });
@@ -1690,6 +1749,7 @@ export function useUpdateWarehouseSale() {
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: warehouseKeys.all });
       void queryClient.invalidateQueries({ queryKey: ["deals"] });
+      void queryClient.invalidateQueries({ queryKey: ["invoices"] });
       void queryClient.invalidateQueries({ queryKey: ["finance"] });
     },
   });
@@ -1707,6 +1767,7 @@ export function useDeleteWarehouseSale() {
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: warehouseKeys.all });
       void queryClient.invalidateQueries({ queryKey: ["deals"] });
+      void queryClient.invalidateQueries({ queryKey: ["invoices"] });
       void queryClient.invalidateQueries({ queryKey: ["finance"] });
     },
   });

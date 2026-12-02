@@ -1,6 +1,7 @@
 import { query, withTenant, type SqlParam, type TransactionClient } from "../../db/client.js";
 import { NotFoundError, ValidationError } from "../../plugins/errorHandler.js";
 import { financeOrganizationsService } from "../finance/finance-organizations.service.js";
+import { financeService } from "../finance/finance.service.js";
 import { warehouseService } from "./warehouse.service.js";
 
 export type SalePaymentStatus = "unpaid" | "invoiced" | "partial" | "paid";
@@ -8,6 +9,7 @@ export type SaleRealizationStatus = "not_realized" | "partial" | "realized";
 
 export interface WarehouseSaleItemDTO {
   id: string;
+  itemType: "product" | "service";
   itemId: string | null;
   name: string;
   sku: string;
@@ -35,6 +37,7 @@ export interface WarehouseSaleDTO {
   invoiceStatus: string | null;
   invoiceTotal: number;
   paidAmount: number;
+  remainingAmount: number;
   paymentStatus: SalePaymentStatus;
   realizationId: string | null;
   realizationNumber: string | null;
@@ -57,6 +60,7 @@ export interface ListWarehouseSalesParams {
 
 export interface UpdateWarehouseSaleItemInput {
   id?: string;
+  item_type?: "product" | "service";
   item_id?: string | null;
   name: string;
   sku?: string;
@@ -65,9 +69,27 @@ export interface UpdateWarehouseSaleItemInput {
   price: number;
 }
 
+export interface CreateWarehouseSalePayload {
+  deal_id?: string | null;
+  title?: string;
+  contact_id?: string | null;
+  company_id?: string | null;
+  notes?: string;
+  realize_now?: boolean;
+  items: UpdateWarehouseSaleItemInput[];
+}
+
 export interface UpdateWarehouseSalePayload {
   notes?: string;
   items: UpdateWarehouseSaleItemInput[];
+}
+
+export interface PayWarehouseSalePayload {
+  account_id: string;
+  amount: number;
+  occurred_at?: string;
+  description?: string;
+  invoice_id?: string | null;
 }
 
 function escapeHtml(raw: string): string {
@@ -201,9 +223,12 @@ export class WarehouseSalesService {
     const conditions: string[] = [
       `d.tenant_id = $1`,
       `d.deleted_at IS NULL`,
-      `EXISTS (
-        SELECT 1 FROM deal_items di0
-        WHERE di0.tenant_id = d.tenant_id AND di0.deal_id = d.id AND di0.item_type = 'product'
+      `(
+        EXISTS (
+          SELECT 1 FROM deal_items di0
+          WHERE di0.tenant_id = d.tenant_id AND di0.deal_id = d.id AND di0.item_type = 'product'
+        )
+        OR wr.id IS NOT NULL
       )`,
     ];
     const sqlParams: SqlParam[] = [tenantId];
@@ -281,7 +306,7 @@ export class WarehouseSalesService {
          COALESCE((
            SELECT SUM(di.total_amount)
            FROM deal_items di
-           WHERE di.tenant_id = d.tenant_id AND di.deal_id = d.id AND di.item_type = 'product'
+           WHERE di.tenant_id = d.tenant_id AND di.deal_id = d.id
          ), 0)::text AS total_amount,
          (
            SELECT COUNT(*)::text
@@ -297,15 +322,30 @@ export class WarehouseSalesService {
          inv.invoice_number AS latest_invoice_number,
          inv.status AS latest_invoice_status,
          inv.total::text AS latest_invoice_total,
-         COALESCE((
-           SELECT SUM(inv_p.total)
-           FROM invoices inv_p
-           WHERE inv_p.tenant_id = d.tenant_id
-             AND inv_p.deal_id = d.id
-             AND inv_p.deleted_at IS NULL
-             AND COALESCE(inv_p.document_type, 'invoice') <> 'proposal'
-             AND inv_p.status = 'paid'
-         ), 0)::text AS paid_invoices_sum,
+         (
+           COALESCE((
+             SELECT SUM(t.amount)
+             FROM transactions t
+             WHERE t.tenant_id = d.tenant_id
+               AND t.deal_id = d.id
+               AND t.direction = 'income'
+           ), 0) +
+           COALESCE((
+             SELECT SUM(inv_p.total)
+             FROM invoices inv_p
+             WHERE inv_p.tenant_id = d.tenant_id
+               AND inv_p.deal_id = d.id
+               AND inv_p.deleted_at IS NULL
+               AND COALESCE(inv_p.document_type, 'invoice') <> 'proposal'
+               AND inv_p.status = 'paid'
+               AND NOT EXISTS (
+                 SELECT 1 FROM transactions t2
+                 WHERE t2.tenant_id = d.tenant_id
+                   AND t2.invoice_id = inv_p.id
+                   AND t2.direction = 'income'
+               )
+           ), 0)
+         )::text AS paid_invoices_sum,
          COALESCE((
            SELECT COUNT(*)
            FROM invoices inv_a
@@ -343,6 +383,7 @@ export class WarehouseSalesService {
       const itemRows = await query<{
         id: string;
         deal_id: string;
+        item_type: "product" | "service";
         item_id: string | null;
         name: string;
         sku: string | null;
@@ -352,9 +393,9 @@ export class WarehouseSalesService {
         total_amount: string | number;
         consumed_at: Date | string | null;
       }>(
-        `SELECT id, deal_id, item_id, name, sku, unit, quantity, price, total_amount, consumed_at
+        `SELECT id, deal_id, item_type, item_id, name, sku, unit, quantity, price, total_amount, consumed_at
          FROM deal_items
-         WHERE tenant_id = $1 AND deal_id = ANY($2::uuid[]) AND item_type = 'product'
+         WHERE tenant_id = $1 AND deal_id = ANY($2::uuid[])
          ORDER BY sort_order ASC, created_at ASC`,
         [tenantId, dealIds],
       );
@@ -363,6 +404,7 @@ export class WarehouseSalesService {
         const list = itemsByDeal.get(ir.deal_id) ?? [];
         list.push({
           id: ir.id,
+          itemType: ir.item_type === "service" ? "service" : "product",
           itemId: ir.item_id,
           name: ir.name,
           sku: ir.sku ?? "",
@@ -425,6 +467,7 @@ export class WarehouseSalesService {
         invoiceStatus: r.latest_invoice_status,
         invoiceTotal: Number(r.latest_invoice_total ?? 0),
         paidAmount,
+        remainingAmount: Math.max(0, Math.round((totalAmount - paidAmount) * 100) / 100),
         paymentStatus,
         realizationId: r.realization_id,
         realizationNumber: r.realization_number,
@@ -552,6 +595,223 @@ export class WarehouseSalesService {
     });
   }
 
+  async createSale(
+    tenantId: string,
+    payload: CreateWarehouseSalePayload,
+    userId: string | null,
+  ): Promise<WarehouseSaleDTO> {
+    if (!payload.items || payload.items.length === 0) {
+      throw new ValidationError("Добавьте хотя бы одну позицию товара или услуги");
+    }
+
+    const dealId = await withTenant(tenantId, async (tx) => {
+      let targetDealId = payload.deal_id?.trim() || null;
+
+      if (targetDealId) {
+        const existingDeal = await tx.queryOne<{ id: string }>(
+          `SELECT id FROM deals WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL FOR UPDATE`,
+          [tenantId, targetDealId],
+        );
+        if (!existingDeal) {
+          throw new NotFoundError("Выбранная сделка не найдена");
+        }
+      } else {
+        const defaultPipeline = await tx.queryOne<{ pipeline_id: string; stage_id: string }>(
+          `SELECT p.id AS pipeline_id, s.id AS stage_id
+           FROM pipelines p
+           JOIN stages s ON s.pipeline_id = p.id
+           WHERE p.tenant_id = $1
+           ORDER BY p.is_default DESC, p.created_at ASC, s.position ASC
+           LIMIT 1`,
+          [tenantId],
+        );
+        if (!defaultPipeline) {
+          throw new ValidationError("Не найдена воронка продаж для создания сделки");
+        }
+
+        const title = payload.title?.trim() || `Продажа от ${new Date().toLocaleDateString("ru-RU")}`;
+        const createdDeal = await tx.queryOneOrThrow<{ id: string }>(
+          `INSERT INTO deals
+             (tenant_id, pipeline_id, stage_id, contact_id, company_id, title, description, budget, currency, created_by, owner_id)
+           VALUES ($1, $2, $3, $4, $5, $6, '', 0, 'RUB', $7, $7)
+           RETURNING id`,
+          [
+            tenantId,
+            defaultPipeline.pipeline_id,
+            defaultPipeline.stage_id,
+            payload.contact_id || null,
+            payload.company_id || null,
+            title,
+            userId,
+          ],
+        );
+        targetDealId = createdDeal.id;
+      }
+
+      let sortOrder = 0;
+      for (const item of payload.items) {
+        const itemType = item.item_type === "service" ? "service" : "product";
+        const qty = Number(item.quantity);
+        const price = Number(item.price);
+        const totalAmount = Math.round(qty * price * 100) / 100;
+        let costPrice = 0;
+        let costSource: string = "manual";
+
+        if (itemType === "product" && item.item_id) {
+          const fifoEst = await warehouseService.estimateFifoUnitCost(tx, tenantId, item.item_id, qty);
+          costPrice = fifoEst.unitCost;
+          costSource = fifoEst.hasBatches ? "estimated_fifo" : "manual";
+        }
+
+        await tx.query(
+          `INSERT INTO deal_items (
+             tenant_id, deal_id, item_type, item_id, name, sku, unit, quantity, price, cost_price, cost_source, total_amount, sort_order
+           )
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+          [
+            tenantId,
+            targetDealId,
+            itemType,
+            item.item_id ?? null,
+            item.name.trim(),
+            item.sku ?? "",
+            item.unit ?? "шт",
+            qty,
+            price,
+            costPrice,
+            costSource,
+            totalAmount,
+            sortOrder,
+          ],
+        );
+        sortOrder += 1;
+      }
+
+      await recalculateDealBudgetInTx(tx, tenantId, targetDealId);
+
+      const existingRealization = await tx.queryOne<{ id: string }>(
+        `SELECT id FROM warehouse_realizations WHERE tenant_id = $1 AND deal_id = $2 AND deleted_at IS NULL`,
+        [tenantId, targetDealId],
+      );
+      if (!existingRealization) {
+        const num = await generateRealizationNumberInTx(tx, tenantId);
+        await tx.query(
+          `INSERT INTO warehouse_realizations (tenant_id, deal_id, realization_number, status, notes, created_by)
+           VALUES ($1, $2, $3, 'draft', $4, $5)`,
+          [tenantId, targetDealId, num, (payload.notes ?? "").trim(), userId],
+        );
+      } else if (payload.notes) {
+        await tx.query(
+          `UPDATE warehouse_realizations SET notes = $3, updated_at = now()
+           WHERE tenant_id = $1 AND id = $2`,
+          [tenantId, existingRealization.id, payload.notes.trim()],
+        );
+      }
+
+      if (payload.realize_now) {
+        await warehouseService.consumeDealItemsInTx(tx, tenantId, targetDealId, userId);
+        await tx.query(
+          `UPDATE warehouse_realizations
+           SET status = 'realized', realized_at = COALESCE(realized_at, now()), updated_at = now()
+           WHERE tenant_id = $1 AND deal_id = $2 AND deleted_at IS NULL`,
+          [tenantId, targetDealId],
+        );
+      }
+
+      return targetDealId;
+    });
+
+    const refreshed = await this.listSales(tenantId, { page: 1, limit: 100 });
+    const found = refreshed.items.find((s) => s.dealId === dealId);
+    if (!found) {
+      throw new NotFoundError("Продажа не найдена после создания");
+    }
+    return found;
+  }
+
+  async paySale(
+    tenantId: string,
+    dealId: string,
+    payload: PayWarehouseSalePayload,
+    userId: string | null,
+  ): Promise<{ transactionId: string; invoiceMarkedPaid: boolean }> {
+    const dealInfo = await withTenant(tenantId, async (tx) => {
+      const row = await tx.queryOne<{
+        id: string;
+        title: string;
+        contact_name: string | null;
+        company_name: string | null;
+        company_inn: string | null;
+      }>(
+        `SELECT d.id, d.title, ct.name AS contact_name, co.name AS company_name, co.inn AS company_inn
+         FROM deals d
+         LEFT JOIN contacts ct ON ct.id = d.contact_id AND ct.tenant_id = d.tenant_id
+         LEFT JOIN companies co ON co.id = COALESCE(d.company_id, ct.company_id) AND co.tenant_id = d.tenant_id
+         WHERE d.tenant_id = $1 AND d.id = $2 AND d.deleted_at IS NULL`,
+        [tenantId, dealId],
+      );
+      if (!row) {
+        throw new NotFoundError("Сделка продажи не найдена");
+      }
+      return row;
+    });
+
+    const counterpartyName = dealInfo.company_name || dealInfo.contact_name || "";
+    const counterpartyInn = dealInfo.company_inn || "";
+    const description = payload.description?.trim() || `Оплата по продаже (${dealInfo.title})`;
+
+    const createdTx = await financeService.createTransaction(
+      tenantId,
+      {
+        account_id: payload.account_id,
+        type: "income",
+        amount: payload.amount,
+        currency: "RUB",
+        category_name: "Продажа товаров и услуг",
+        description,
+        counterparty_name: counterpartyName,
+        counterparty_inn: counterpartyInn,
+        deal_id: dealId,
+        invoice_id: payload.invoice_id || undefined,
+        occurred_at: payload.occurred_at,
+      },
+      userId ?? undefined,
+    );
+
+    let invoiceMarkedPaid = false;
+    const invoiceId = payload.invoice_id;
+    if (invoiceId) {
+      await withTenant(tenantId, async (tx) => {
+        const inv = await tx.queryOne<{ id: string; total: string | number; status: string }>(
+          `SELECT id, total, status FROM invoices WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL`,
+          [tenantId, invoiceId],
+        );
+        if (inv && inv.status !== "paid") {
+          const paidSumRow = await tx.queryOne<{ total_paid: string }>(
+            `SELECT COALESCE(SUM(amount), 0)::text AS total_paid
+             FROM transactions
+             WHERE tenant_id = $1 AND invoice_id = $2 AND direction = 'income'`,
+            [tenantId, inv.id],
+          );
+          const totalPaid = Number(paidSumRow?.total_paid ?? 0);
+          if (totalPaid + 0.01 >= Number(inv.total)) {
+            await tx.query(
+              `UPDATE invoices SET status = 'paid', paid_at = now(), updated_at = now()
+               WHERE tenant_id = $1 AND id = $2`,
+              [tenantId, inv.id],
+            );
+            invoiceMarkedPaid = true;
+          }
+        }
+      });
+    }
+
+    return {
+      transactionId: createdTx.id,
+      invoiceMarkedPaid,
+    };
+  }
+
   async updateSale(
     tenantId: string,
     dealId: string,
@@ -572,12 +832,13 @@ export class WarehouseSalesService {
 
       const existingItems = await tx.query<{
         id: string;
+        item_type: string;
         quantity: string | number;
         consumed_at: Date | string | null;
       }>(
-        `SELECT id, quantity, consumed_at
+        `SELECT id, item_type, quantity, consumed_at
          FROM deal_items
-         WHERE tenant_id = $1 AND deal_id = $2 AND item_type = 'product'
+         WHERE tenant_id = $1 AND deal_id = $2
          FOR UPDATE`,
         [tenantId, dealId],
       );
@@ -651,14 +912,16 @@ export class WarehouseSalesService {
             );
           }
         } else {
+          const itemType = item.item_type === "service" ? "service" : "product";
           await tx.query(
             `INSERT INTO deal_items (
                tenant_id, deal_id, item_type, item_id, name, sku, unit, quantity, price, total_amount, sort_order
              )
-             VALUES ($1, $2, 'product', $3, $4, $5, $6, $7, $8, $9, $10)`,
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
             [
               tenantId,
               dealId,
+              itemType,
               item.item_id ?? null,
               item.name.trim(),
               item.sku ?? "",

@@ -813,21 +813,40 @@ export const bulkCreatePurchaseRequestsSchema = bulkActionSchema.extend({
 });
 export type BulkCreatePurchaseRequestsPayload = z.infer<typeof bulkCreatePurchaseRequestsSchema>;
 
+export const warehouseSaleItemInputSchema = z.object({
+  id: z.string().uuid().optional(),
+  item_type: z.enum(["product", "service"]).optional().default("product"),
+  item_id: z.string().uuid().optional().nullable(),
+  name: z.string().trim().min(1).max(300),
+  sku: z.string().max(120).optional().default(""),
+  unit: z.string().max(30).optional().default("шт"),
+  quantity: z.number().positive(),
+  price: z.number().nonnegative(),
+});
+
+export const createWarehouseSaleSchema = z.object({
+  deal_id: z.string().uuid().optional().nullable(),
+  title: z.string().trim().max(300).optional(),
+  contact_id: z.string().uuid().optional().nullable(),
+  company_id: z.string().uuid().optional().nullable(),
+  notes: z.string().max(2000).optional(),
+  realize_now: z.boolean().optional().default(false),
+  items: z.array(warehouseSaleItemInputSchema).min(1),
+});
+export type CreateWarehouseSalePayloadInput = z.infer<typeof createWarehouseSaleSchema>;
+
 export const updateWarehouseSaleSchema = z.object({
   notes: z.string().max(2000).optional(),
-  items: z
-    .array(
-      z.object({
-        id: z.string().uuid().optional(),
-        item_id: z.string().uuid().optional().nullable(),
-        name: z.string().trim().min(1).max(300),
-        sku: z.string().max(120).optional().default(""),
-        unit: z.string().max(30).optional().default("шт"),
-        quantity: z.number().positive(),
-        price: z.number().nonnegative(),
-      }),
-    )
-    .min(1),
+  items: z.array(warehouseSaleItemInputSchema).min(1),
 });
 export type UpdateWarehouseSalePayloadInput = z.infer<typeof updateWarehouseSaleSchema>;
+
+export const payWarehouseSaleSchema = z.object({
+  account_id: z.string().uuid(),
+  amount: z.number().positive(),
+  occurred_at: z.string().optional(),
+  description: z.string().max(500).optional(),
+  invoice_id: z.string().uuid().optional().nullable(),
+});
+export type PayWarehouseSalePayloadInput = z.infer<typeof payWarehouseSaleSchema>;
 

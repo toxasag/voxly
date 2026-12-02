@@ -20,7 +20,9 @@ import {
   receiptSupplierOrderSchema,
   updatePurchaseRequestSchema,
   updateSupplierOrderSchema,
+  createWarehouseSaleSchema,
   updateWarehouseSaleSchema,
+  payWarehouseSaleSchema,
   updateWarehouseBatchSchema,
   updateWarehouseItemSchema,
   updateWarehouseMovementSchema,
@@ -623,6 +625,23 @@ export async function warehouseRoutes(app: FastifyInstance) {
       realizationStatus: q.realization_status,
     });
     return reply.send({ data: result.items, meta: result.meta });
+  });
+
+  app.post("/sales", { onRequest: canWrite }, async (request, reply) => {
+    const { tenant_id } = request;
+    const userId = request.authUser?.id ?? null;
+    const body = createWarehouseSaleSchema.parse(request.body);
+    const created = await warehouseSalesService.createSale(tenant_id, body, userId);
+    return reply.code(201).send({ data: created });
+  });
+
+  app.post("/sales/:dealId/pay", { onRequest: canPay }, async (request, reply) => {
+    const { tenant_id } = request;
+    const { dealId } = request.params as { dealId: string };
+    const userId = request.authUser?.id ?? null;
+    const body = payWarehouseSaleSchema.parse(request.body);
+    const res = await warehouseSalesService.paySale(tenant_id, dealId, body, userId);
+    return reply.code(201).send({ data: res });
   });
 
   app.post("/sales/:dealId/realize", { onRequest: canWrite }, async (request, reply) => {

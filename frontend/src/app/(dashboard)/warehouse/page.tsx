@@ -43,8 +43,11 @@ import {
   FileCheck2,
 } from "lucide-react";
 import { toast } from "sonner";
+import { useQueryClient } from "@tanstack/react-query";
 import { API_BASE_URL, apiClient } from "@/lib/api/apiClient";
 import { readAccessToken } from "@/lib/auth/session";
+import { useDeal, useDealItems } from "@/lib/api/use-deals";
+import { GenerateDealDocumentModal } from "@/components/crm/deals/GenerateDealDocumentModal";
 import { useClickOutside } from "@/lib/hooks/use-click-outside";
 import { useTableSelection } from "@/lib/hooks/use-table-selection";
 import { TableBulkBar } from "@/components/crm/shared/TableBulkBar";
@@ -89,6 +92,7 @@ import {
   useWarehouseSalesPaginated,
   useRealizeWarehouseSale,
   useDeleteWarehouseSale,
+  warehouseKeys,
   type WarehouseSaleDTO,
 } from "@/lib/api/use-warehouse";
 import {
@@ -109,6 +113,8 @@ import { ProductBulkEditDialog } from "@/components/warehouse/ProductBulkEditDia
 import { EditItemModal } from "@/components/warehouse/EditItemModal";
 import { EditPurchaseRequestModal } from "@/components/warehouse/EditPurchaseRequestModal";
 import { EditWarehouseSaleModal } from "@/components/warehouse/EditWarehouseSaleModal";
+import { CreateWarehouseSaleModal } from "@/components/warehouse/CreateWarehouseSaleModal";
+import { SalePaymentModal } from "@/components/warehouse/SalePaymentModal";
 import { WarehouseDictionariesModal } from "@/components/warehouse/WarehouseDictionariesModal";
 import { cn } from "@/lib/utils";
 
@@ -282,6 +288,13 @@ function WarehouseContent() {
   const [salesPaymentFilter, setSalesPaymentFilter] = useState<string>("all");
   const [salesRealizationFilter, setSalesRealizationFilter] = useState<string>("all");
   const [selectedSaleForEdit, setSelectedSaleForEdit] = useState<WarehouseSaleDTO | null>(null);
+  const [createSaleModalOpen, setCreateSaleModalOpen] = useState(false);
+  const [selectedSaleForInvoice, setSelectedSaleForInvoice] = useState<WarehouseSaleDTO | null>(null);
+  const [selectedSaleForPayment, setSelectedSaleForPayment] = useState<WarehouseSaleDTO | null>(null);
+
+  const queryClient = useQueryClient();
+  const invoiceDealQuery = useDeal(selectedSaleForInvoice?.dealId ?? null);
+  const invoiceDealItemsQuery = useDealItems(selectedSaleForInvoice?.dealId ?? null);
 
   const categoryParam = searchParams.get("category") ?? "";
   const brandParam = searchParams.get("brand") ?? "";
@@ -1818,6 +1831,14 @@ function WarehouseContent() {
               <option value="partial">Частично</option>
               <option value="realized">Реализовано</option>
             </select>
+            <button
+              type="button"
+              onClick={() => setCreateSaleModalOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-[8px] bg-[#4a38f5] px-3.5 py-1.5 text-xs font-semibold text-white shadow-2xs hover:bg-[#3d2ee0] transition-colors cursor-pointer"
+            >
+              <Plus className="h-4 w-4" />
+              <span>Оформить продажу</span>
+            </button>
           </div>
         )}
       </div>
@@ -3285,9 +3306,14 @@ function WarehouseContent() {
                             Оплачено
                           </span>
                         ) : sale.paymentStatus === "partial" ? (
-                          <span className="inline-flex items-center rounded bg-amber-50 border border-amber-200 px-1.5 py-0.5 text-[11px] font-medium text-amber-700">
-                            Частично ({formatRub(sale.paidAmount)})
-                          </span>
+                          <div className="space-y-0.5">
+                            <span className="inline-flex items-center rounded bg-amber-50 border border-amber-200 px-1.5 py-0.5 text-[11px] font-medium text-amber-700">
+                              Частично ({formatRub(sale.paidAmount)})
+                            </span>
+                            <div className="text-[10px] font-mono text-[#666666]">
+                              Доплата: {formatRub(sale.remainingAmount)}
+                            </div>
+                          </div>
                         ) : sale.paymentStatus === "invoiced" ? (
                           <span className="inline-flex items-center rounded bg-blue-50 border border-blue-200 px-1.5 py-0.5 text-[11px] font-medium text-blue-700">
                             Выставлен счёт
@@ -3347,6 +3373,24 @@ function WarehouseContent() {
                               title="Печать расходной накладной"
                             >
                               <Printer className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setSelectedSaleForInvoice(sale)}
+                            className="inline-flex items-center justify-center rounded-[5px] p-1.5 text-[#666666] hover:bg-[#4a38f5]/10 hover:text-[#4a38f5] cursor-pointer"
+                            title="Выставить счёт"
+                          >
+                            <Receipt className="h-3.5 w-3.5" />
+                          </button>
+                          {sale.paymentStatus !== "paid" && (
+                            <button
+                              type="button"
+                              onClick={() => setSelectedSaleForPayment(sale)}
+                              className="inline-flex items-center justify-center rounded-[5px] p-1.5 text-[#666666] hover:bg-emerald-50 hover:text-emerald-700 cursor-pointer"
+                              title="Принять оплату"
+                            >
+                              <CreditCard className="h-3.5 w-3.5" />
                             </button>
                           )}
                           <button
@@ -3762,7 +3806,47 @@ function WarehouseContent() {
         onPrintRealization={(dealId) => {
           void handlePrintRealization(dealId);
         }}
+        onGenerateInvoice={(sale) => {
+          setSelectedSaleForEdit(null);
+          setSelectedSaleForInvoice(sale);
+        }}
+        onPaySale={(sale) => {
+          setSelectedSaleForEdit(null);
+          setSelectedSaleForPayment(sale);
+        }}
       />
+
+      <CreateWarehouseSaleModal
+        open={createSaleModalOpen}
+        onClose={() => setCreateSaleModalOpen(false)}
+        onCreated={(created, openInvoice) => {
+          if (openInvoice) {
+            setSelectedSaleForInvoice(created);
+          }
+        }}
+      />
+
+      <SalePaymentModal
+        open={Boolean(selectedSaleForPayment)}
+        sale={selectedSaleForPayment}
+        onClose={() => setSelectedSaleForPayment(null)}
+      />
+
+      {selectedSaleForInvoice && invoiceDealQuery.data && (
+        <GenerateDealDocumentModal
+          open={Boolean(selectedSaleForInvoice)}
+          onClose={() => setSelectedSaleForInvoice(null)}
+          deal={invoiceDealQuery.data}
+          items={invoiceDealItemsQuery.data?.data ?? []}
+          documentType="invoice"
+          onSuccess={() => {
+            void queryClient.invalidateQueries({ queryKey: warehouseKeys.all });
+            void queryClient.invalidateQueries({ queryKey: ["deals"] });
+            void queryClient.invalidateQueries({ queryKey: ["invoices"] });
+            setSelectedSaleForInvoice(null);
+          }}
+        />
+      )}
 
       {/* Floating Action Bar при выборе позиций */}
       {itemsSelection.effectiveSelectedCount > 0 && activeTab === "items" && (

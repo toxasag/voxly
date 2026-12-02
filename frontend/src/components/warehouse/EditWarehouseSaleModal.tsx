@@ -1,8 +1,9 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { Check, FileCheck2, Loader2, Plus, Printer, Save, Trash2, X } from "lucide-react";
+import { Check, CreditCard, FileCheck2, Loader2, Plus, Printer, Receipt, Save, Trash2, Wrench, X } from "lucide-react";
 import { toast } from "sonner";
+import { useServices, type ServiceItemDTO } from "@/lib/api/use-services";
 import {
   useRealizeWarehouseSale,
   useUpdateWarehouseSale,
@@ -11,6 +12,7 @@ import {
   type WarehouseSaleDTO,
 } from "@/lib/api/use-warehouse";
 import { CreateItemModal } from "@/components/warehouse/CreateItemModal";
+import { CreateOrEditServiceModal } from "@/components/warehouse/CreateOrEditServiceModal";
 import { formatRub } from "@/lib/utils/format";
 import { useOverlay } from "@/lib/utils/use-scroll-lock";
 
@@ -19,11 +21,14 @@ interface EditWarehouseSaleModalProps {
   sale: WarehouseSaleDTO | null;
   onClose: () => void;
   onPrintRealization: (dealId: string) => void;
+  onGenerateInvoice?: (sale: WarehouseSaleDTO) => void;
+  onPaySale?: (sale: WarehouseSaleDTO) => void;
 }
 
 interface SaleFormItem {
   key: string;
   id?: string;
+  itemType: "product" | "service";
   itemId: string | null;
   name: string;
   sku: string;
@@ -38,15 +43,19 @@ export function EditWarehouseSaleModal({
   sale,
   onClose,
   onPrintRealization,
+  onGenerateInvoice,
+  onPaySale,
 }: EditWarehouseSaleModalProps) {
   const [items, setItems] = useState<SaleFormItem[]>([]);
   const [notes, setNotes] = useState("");
   const [openDropdownIdx, setOpenDropdownIdx] = useState<number | null>(null);
   const [createTarget, setCreateTarget] = useState<{ rowIdx: number; initialName: string } | null>(null);
+  const [createServiceTarget, setCreateServiceTarget] = useState<{ rowIdx: number; initialName: string } | null>(null);
 
   useOverlay(open, { onEscape: onClose });
 
   const { data: allWarehouseItems = [] } = useWarehouseItems();
+  const { data: allServices = [] } = useServices(undefined, open);
   const updateSaleMutation = useUpdateWarehouseSale();
   const realizeSaleMutation = useRealizeWarehouseSale();
 
@@ -55,10 +64,12 @@ export function EditWarehouseSaleModal({
     setNotes(sale.notes || "");
     setOpenDropdownIdx(null);
     setCreateTarget(null);
+    setCreateServiceTarget(null);
     setItems(
       sale.items.map((it, idx) => ({
         key: it.id || `sale_item_${idx}`,
         id: it.id,
+        itemType: it.itemType === "service" ? "service" : "product",
         itemId: it.itemId,
         name: it.name,
         sku: it.sku || "",
@@ -77,7 +88,7 @@ export function EditWarehouseSaleModal({
 
   if (!open || !sale) return null;
 
-  const handleAddItem = () => {
+  const handleAddItem = (itemType: "product" | "service" = "product") => {
     setItems((prev) => {
       const nextIdx = prev.length;
       setOpenDropdownIdx(nextIdx);
@@ -85,16 +96,37 @@ export function EditWarehouseSaleModal({
         ...prev,
         {
           key: `new_${Date.now()}_${nextIdx}`,
+          itemType,
           itemId: null,
           name: "",
           sku: "",
-          unit: "шт",
+          unit: itemType === "service" ? "усл" : "шт",
           quantity: 1,
           price: 0,
           consumedAt: null,
         },
       ];
     });
+  };
+
+  const handleSelectServiceItem = (idx: number, svc: ServiceItemDTO) => {
+    setItems((prev) => {
+      const copy = [...prev];
+      const cur = copy[idx];
+      if (!cur) return prev;
+      copy[idx] = {
+        ...cur,
+        itemType: "service",
+        itemId: svc.id,
+        name: svc.name,
+        sku: "",
+        unit: svc.unit || "усл",
+        price: Number(svc.defaultPrice ?? 0),
+      };
+      return copy;
+    });
+    setOpenDropdownIdx(null);
+    setCreateServiceTarget(null);
   };
 
   const handleSelectWarehouseItem = (idx: number, matched: WarehouseItemDTO) => {
@@ -160,6 +192,7 @@ export function EditWarehouseSaleModal({
           notes: notes.trim(),
           items: items.map((it) => ({
             id: it.id,
+            item_type: it.itemType,
             item_id: it.itemId,
             name: it.name.trim(),
             sku: it.sku,
@@ -220,15 +253,25 @@ export function EditWarehouseSaleModal({
         <form onSubmit={handleSubmit} className="flex-1 flex flex-col overflow-hidden p-5 gap-4">
           <div className="flex-1 flex flex-col overflow-hidden rounded-[8px] border border-[#e5e5e5] bg-white min-h-[220px]">
             <div className="flex items-center justify-between border-b border-[#e5e5e5] bg-[#fafafa] px-4 py-2 text-[11px] font-semibold text-[#666666] uppercase tracking-wider">
-              <span>Товары в продаже ({items.length} поз.)</span>
-              <button
-                type="button"
-                onClick={handleAddItem}
-                className="inline-flex items-center gap-1 rounded-[6px] border border-[#4a38f5]/25 bg-white px-2.5 py-1 text-[11px] font-medium normal-case tracking-normal text-[#4a38f5] hover:bg-[#4a38f5]/5 transition-colors cursor-pointer"
-              >
-                <Plus className="h-3 w-3" />
-                Добавить товар
-              </button>
+              <span>Позиции в продаже ({items.length} поз.)</span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleAddItem("product")}
+                  className="inline-flex items-center gap-1 rounded-[6px] border border-[#4a38f5]/25 bg-white px-2.5 py-1 text-[11px] font-medium normal-case tracking-normal text-[#4a38f5] hover:bg-[#4a38f5]/5 transition-colors cursor-pointer"
+                >
+                  <Plus className="h-3 w-3" />
+                  Добавить товар
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleAddItem("service")}
+                  className="inline-flex items-center gap-1 rounded-[6px] border border-emerald-200 bg-white px-2.5 py-1 text-[11px] font-medium normal-case tracking-normal text-emerald-700 hover:bg-emerald-50 transition-colors cursor-pointer"
+                >
+                  <Wrench className="h-3 w-3" />
+                  Добавить услугу
+                </button>
+              </div>
             </div>
 
             <div className="flex-1 overflow-y-auto divide-y divide-[#f0f0f0] p-1">
@@ -270,44 +313,82 @@ export function EditWarehouseSaleModal({
 
                         {openDropdownIdx === idx && (
                           <div className="absolute left-0 right-0 top-full mt-1 z-30 max-h-52 overflow-y-auto rounded-[8px] border border-[#e5e5e5] bg-white shadow-lg py-1 text-xs divide-y divide-[#f5f5f5]">
-                            {filteredCatalog.length > 0 ? (
-                              filteredCatalog.map((wi) => (
-                                <button
-                                  key={wi.id}
-                                  type="button"
-                                  onClick={() => handleSelectWarehouseItem(idx, wi)}
-                                  className="w-full text-left px-3 py-1.5 hover:bg-[#fbfbfb] flex items-center justify-between gap-2 cursor-pointer"
-                                >
-                                  <div className="min-w-0 flex-1">
-                                    <div className="font-medium text-[#111111] truncate">{wi.name}</div>
-                                    <div className="text-[11px] text-[#666666] flex items-center gap-2">
-                                      {wi.sku && <span className="font-mono">{wi.sku}</span>}
-                                      <span>Остаток: {wi.availableStock} {wi.unit}</span>
-                                    </div>
-                                  </div>
-                                  <span className="font-mono text-[11px] font-medium text-[#111111] shrink-0">
-                                    {formatRub(Number(wi.retailPrice || wi.price || wi.costPrice || 0))}
-                                  </span>
-                                </button>
-                              ))
+                            {it.itemType === "service" ? (
+                              <>
+                                {allServices
+                                  .filter((s) => !searchTerm || s.name.toLowerCase().includes(searchTerm))
+                                  .slice(0, 20)
+                                  .map((s) => (
+                                    <button
+                                      key={s.id}
+                                      type="button"
+                                      onClick={() => handleSelectServiceItem(idx, s)}
+                                      className="w-full text-left px-3 py-1.5 hover:bg-[#fbfbfb] flex items-center justify-between gap-2 cursor-pointer"
+                                    >
+                                      <div className="min-w-0 flex-1 font-medium text-[#111111] truncate">
+                                        {s.name}
+                                      </div>
+                                      <span className="font-mono text-[11px] font-medium text-[#111111] shrink-0">
+                                        {formatRub(s.defaultPrice)}
+                                      </span>
+                                    </button>
+                                  ))}
+                                <div className="p-1 bg-[#fbfbfb]">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setOpenDropdownIdx(null);
+                                      setCreateServiceTarget({ rowIdx: idx, initialName: it.name.trim() });
+                                    }}
+                                    className="w-full flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-emerald-700 hover:bg-emerald-50 rounded-[6px] cursor-pointer"
+                                  >
+                                    <Plus className="h-3.5 w-3.5" />
+                                    <span>Создать услугу в справочнике</span>
+                                  </button>
+                                </div>
+                              </>
                             ) : (
-                              <div className="px-3 py-2 text-center text-[#888888]">
-                                Товары на складе не найдены
-                              </div>
+                              <>
+                                {filteredCatalog.length > 0 ? (
+                                  filteredCatalog.map((wi) => (
+                                    <button
+                                      key={wi.id}
+                                      type="button"
+                                      onClick={() => handleSelectWarehouseItem(idx, wi)}
+                                      className="w-full text-left px-3 py-1.5 hover:bg-[#fbfbfb] flex items-center justify-between gap-2 cursor-pointer"
+                                    >
+                                      <div className="min-w-0 flex-1">
+                                        <div className="font-medium text-[#111111] truncate">{wi.name}</div>
+                                        <div className="text-[11px] text-[#666666] flex items-center gap-2">
+                                          {wi.sku && <span className="font-mono">{wi.sku}</span>}
+                                          <span>Остаток: {wi.availableStock} {wi.unit}</span>
+                                        </div>
+                                      </div>
+                                      <span className="font-mono text-[11px] font-medium text-[#111111] shrink-0">
+                                        {formatRub(Number(wi.retailPrice || wi.price || wi.costPrice || 0))}
+                                      </span>
+                                    </button>
+                                  ))
+                                ) : (
+                                  <div className="px-3 py-2 text-center text-[#888888]">
+                                    Товары на складе не найдены
+                                  </div>
+                                )}
+                                <div className="p-1 bg-[#fbfbfb]">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setOpenDropdownIdx(null);
+                                      setCreateTarget({ rowIdx: idx, initialName: it.name.trim() });
+                                    }}
+                                    className="w-full flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#4a38f5] hover:bg-[#4a38f5]/5 rounded-[6px] cursor-pointer"
+                                  >
+                                    <Plus className="h-3.5 w-3.5" />
+                                    <span>Создать товар в базе склада</span>
+                                  </button>
+                                </div>
+                              </>
                             )}
-                            <div className="p-1 bg-[#fbfbfb]">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setOpenDropdownIdx(null);
-                                  setCreateTarget({ rowIdx: idx, initialName: it.name.trim() });
-                                }}
-                                className="w-full flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#4a38f5] hover:bg-[#4a38f5]/5 rounded-[6px] cursor-pointer"
-                              >
-                                <Plus className="h-3.5 w-3.5" />
-                                <span>Создать товар в базе склада</span>
-                              </button>
-                            </div>
                           </div>
                         )}
                       </div>
@@ -409,6 +490,26 @@ export function EditWarehouseSaleModal({
                 <Printer className="h-3.5 w-3.5" />
                 Накладная
               </button>
+              {onGenerateInvoice && (
+                <button
+                  type="button"
+                  onClick={() => onGenerateInvoice(sale)}
+                  className="flex h-8 items-center gap-1.5 rounded-[8px] border border-[#4a38f5]/30 bg-[#4a38f5]/5 px-3 text-xs font-medium text-[#4a38f5] hover:bg-[#4a38f5]/10 cursor-pointer"
+                >
+                  <Receipt className="h-3.5 w-3.5" />
+                  Выставить счёт
+                </button>
+              )}
+              {onPaySale && sale.paymentStatus !== "paid" && (
+                <button
+                  type="button"
+                  onClick={() => onPaySale(sale)}
+                  className="flex h-8 items-center gap-1.5 rounded-[8px] border border-emerald-200 bg-emerald-50 px-3 text-xs font-medium text-emerald-700 hover:bg-emerald-100 cursor-pointer"
+                >
+                  <CreditCard className="h-3.5 w-3.5" />
+                  Принять оплату
+                </button>
+              )}
               {sale.realizationStatus !== "realized" && (
                 <button
                   type="button"
@@ -457,6 +558,18 @@ export function EditWarehouseSaleModal({
             handleSelectWarehouseItem(createTarget.rowIdx, createdItem);
           }
           setCreateTarget(null);
+        }}
+      />
+
+      <CreateOrEditServiceModal
+        open={createServiceTarget !== null}
+        initialName={createServiceTarget?.initialName}
+        onClose={() => setCreateServiceTarget(null)}
+        onCreated={(createdSvc) => {
+          if (createServiceTarget && createdSvc) {
+            handleSelectServiceItem(createServiceTarget.rowIdx, createdSvc);
+          }
+          setCreateServiceTarget(null);
         }}
       />
     </div>
