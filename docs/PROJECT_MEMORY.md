@@ -2157,3 +2157,13 @@
   - `backend/src/modules/repairs/repairs.service.ts`, `repairs.types.ts`, `frontend/src/app/(dashboard)/repairs/[id]/page.tsx`, `FinancialSummary.tsx`, `RepairsTable.tsx`: поля `paidAmount`/`dealPaidAmount` и вывод «Оплачено» / «Доплата» при частичной оплате.
   - `frontend/src/components/repairs/detail/PartsTable.tsx`: переименован столбец «Розница» → «Цена» и добавлен столбец «Сумма».
 - **Верификация:** `tsc --noEmit` (backend + frontend), `vitest` (`repairs-filters-persistence.test.tsx`, `DealProductsServicesTab.test.tsx`, `DealDocumentsSection.test.tsx`), деплой на прод `150.241.98.135` (`healthy`, HTTP 200).
+
+### 2026-12-02 — Помесячный отчёт и фильтр по диапазону дат в разделе «Финансы» (`/finance`)
+- **Диагностика:**
+  - `frontend/src/app/(dashboard)/finance/page.tsx` вызывал `usePnl()` без параметров `from`/`to`, а верхние KPI-карточки месяца и `ProfitLossView.tsx` считались по 25 транзакциям текущей страницы вместо реальных данных БД за период.
+  - На бэкенде отсутствовала помесячная SQL-агрегация (`date_trunc('month', ...)`), а `GET /api/v1/finance/transactions` не принимал параметры `from`/`to`.
+- **Что изменено:**
+  - `backend/src/modules/finance/finance.types.ts`, `finance.service.ts`, `finance.routes.ts`: добавлена помесячная агрегация `monthly` (`PnlMonthlyItemDTO`) с учётом часового пояса (`tz`, по умолчанию `Europe/Moscow`), а также фильтрация `from`/`to` в `GET /api/v1/finance/transactions`.
+  - `frontend/src/lib/api/use-invoices.ts`: добавлены `PnlMonthlyItemDTO`, параметр `tz` в `usePnl` и `from`/`to` в `useTransactions`.
+  - `frontend/src/components/finance/ProfitLossView.tsx`, `frontend/src/app/(dashboard)/finance/page.tsx`: добавлен переключатель режимов «По месяцам» / «За период», выбор произвольного диапазона дат и быстрых пресетов, таблица и диаграмма динамики по месяцам (с переходом в детализацию месяца по клику), перевод KPI-карточек месяца на `usePnl`.
+- **Верификация:** `tsc --noEmit` (backend + frontend), `NODE_ENV=test npx vitest run src/tests/finance-negative-balance.test.ts` — без деплоя на прод.

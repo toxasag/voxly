@@ -28,7 +28,11 @@ import { InvoiceCreateModal } from "@/components/finance/InvoiceCreateModal";
 import { InvoiceEditModal, type EditableInvoiceData } from "@/components/finance/InvoiceEditModal";
 import { BulkEditInvoicesModal } from "@/components/finance/BulkEditInvoicesModal";
 import { InvoiceViewModal } from "@/components/finance/InvoiceViewModal";
-import { ProfitLossView } from "@/components/finance/ProfitLossView";
+import {
+  ProfitLossView,
+  type PnlPeriodPreset,
+  type PnlViewMode,
+} from "@/components/finance/ProfitLossView";
 import { CategoriesSettingsModal } from "@/components/finance/CategoriesSettingsModal";
 import { OrganizationSettingsTab } from "@/components/finance/OrganizationSettingsTab";
 import { Guard } from "@/components/shared/Guard";
@@ -65,9 +69,63 @@ type FinanceTab = "transactions" | "invoices" | "pnl" | "organization";
 const TABS: { key: FinanceTab; label: string; icon: typeof Banknote }[] = [
   { key: "transactions", label: "Операции", icon: FileText },
   { key: "invoices", label: "Счета", icon: Receipt },
-  { key: "pnl", label: "Отчёт о прибылях и убытках", icon: BarChart3 },
+  { key: "pnl", label: "Отчёты (по месяцам и P&L)", icon: BarChart3 },
   { key: "organization", label: "Организация", icon: Building2 },
 ];
+
+function formatLocalDateInput(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function computePresetDateRange(preset: PnlPeriodPreset): { fromDate: string; toDate: string } {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = now.getMonth();
+  if (preset === "prev_month") {
+    const start = new Date(y, m - 1, 1);
+    const end = new Date(y, m, 0);
+    return { fromDate: formatLocalDateInput(start), toDate: formatLocalDateInput(end) };
+  }
+  if (preset === "quarter") {
+    const start = new Date(y, m - 2, 1);
+    const end = new Date(y, m + 1, 0);
+    return { fromDate: formatLocalDateInput(start), toDate: formatLocalDateInput(end) };
+  }
+  if (preset === "half_year") {
+    const start = new Date(y, m - 5, 1);
+    const end = new Date(y, m + 1, 0);
+    return { fromDate: formatLocalDateInput(start), toDate: formatLocalDateInput(end) };
+  }
+  if (preset === "year") {
+    const start = new Date(y, 0, 1);
+    const end = new Date(y, 11, 31);
+    return { fromDate: formatLocalDateInput(start), toDate: formatLocalDateInput(end) };
+  }
+  const start = new Date(y, m, 1);
+  const end = new Date(y, m + 1, 0);
+  return { fromDate: formatLocalDateInput(start), toDate: formatLocalDateInput(end) };
+}
+
+function dateInputToRangeIso(fromDate: string, toDate: string): { fromIso?: string; toIso?: string } {
+  let fromIso: string | undefined;
+  let toIso: string | undefined;
+  if (fromDate) {
+    const [fy, fm, fd] = fromDate.split("-").map(Number);
+    if (fy && fm && fd) {
+      fromIso = new Date(fy, fm - 1, fd, 0, 0, 0, 0).toISOString();
+    }
+  }
+  if (toDate) {
+    const [ty, tm, td] = toDate.split("-").map(Number);
+    if (ty && tm && td) {
+      toIso = new Date(ty, tm - 1, td, 23, 59, 59, 999).toISOString();
+    }
+  }
+  return { fromIso, toIso };
+}
 
 const INVOICE_STATUS_TEXT: Record<Invoice["status"], string> = {
   draft: "Черновик",
@@ -181,6 +239,68 @@ function FinancePageContent() {
   const [invSortColumn, setInvSortColumn] = useState<string | null>(null);
   const [invSortAsc, setInvSortAsc] = useState(true);
 
+  const [pnlMode, setPnlMode] = useState<PnlViewMode>("monthly");
+  const [pnlPreset, setPnlPreset] = useState<PnlPeriodPreset>("half_year");
+  const [pnlFromDate, setPnlFromDate] = useState<string>(() => computePresetDateRange("half_year").fromDate);
+  const [pnlToDate, setPnlToDate] = useState<string>(() => computePresetDateRange("half_year").toDate);
+
+  const clientTz = useMemo(() => {
+    try {
+      return Intl.DateTimeFormat().resolvedOptions().timeZone || "Europe/Moscow";
+    } catch {
+      return "Europe/Moscow";
+    }
+  }, []);
+
+  const currentMonthIso = useMemo(() => {
+    const r = computePresetDateRange("current_month");
+    return dateInputToRangeIso(r.fromDate, r.toDate);
+  }, []);
+
+  const pnlRangeIso = useMemo(
+    () => dateInputToRangeIso(pnlFromDate, pnlToDate),
+    [pnlFromDate, pnlToDate],
+  );
+
+  const handlePnlModeChange = useCallback(
+    (nextMode: PnlViewMode) => {
+      setPnlMode(nextMode);
+      if (nextMode === "monthly" && (pnlPreset === "current_month" || pnlPreset === "prev_month")) {
+        const range = computePresetDateRange("half_year");
+        setPnlPreset("half_year");
+        setPnlFromDate(range.fromDate);
+        setPnlToDate(range.toDate);
+      }
+    },
+    [pnlPreset],
+  );
+
+  const handlePnlPresetChange = useCallback((nextPreset: PnlPeriodPreset) => {
+    setPnlPreset(nextPreset);
+    if (nextPreset !== "custom") {
+      const range = computePresetDateRange(nextPreset);
+      setPnlFromDate(range.fromDate);
+      setPnlToDate(range.toDate);
+    }
+  }, []);
+
+  const handlePnlDateRangeChange = useCallback((nextFrom: string, nextTo: string) => {
+    setPnlPreset("custom");
+    setPnlFromDate(nextFrom);
+    setPnlToDate(nextTo);
+  }, []);
+
+  const handleSelectPnlMonth = useCallback((monthKey: string) => {
+    const [y, m] = monthKey.split("-").map(Number);
+    if (!y || !m) return;
+    const start = new Date(y, m - 1, 1);
+    const end = new Date(y, m, 0);
+    setPnlPreset("custom");
+    setPnlFromDate(formatLocalDateInput(start));
+    setPnlToDate(formatLocalDateInput(end));
+    setPnlMode("period");
+  }, []);
+
   const handleTxSearchChange = useCallback((q: string) => {
     setSearchQuery(q);
     setTxPage(1);
@@ -218,7 +338,16 @@ function FinancePageContent() {
     sortBy: invSortColumn ?? undefined,
     sortDir: invSortColumn ? (invSortAsc ? "asc" : "desc") : undefined,
   });
-  const { data: pnlData } = usePnl();
+  const { data: currentMonthPnl } = usePnl(
+    currentMonthIso.fromIso,
+    currentMonthIso.toIso,
+    clientTz,
+  );
+  const {
+    data: pnlData,
+    isLoading: pnlLoading,
+    isError: pnlError,
+  } = usePnl(pnlRangeIso.fromIso, pnlRangeIso.toIso, clientTz);
 
   const createTxMutation = useCreateTransaction();
   const transferMutation = useTransfer();
@@ -278,9 +407,9 @@ function FinancePageContent() {
     [selectedInvoices],
   );
 
-  const monthlyIncome = useMemo(() => transactions.filter(t => t.type === "income").reduce((s, t) => s + t.amount, 0), [transactions]);
-  const monthlyExpense = useMemo(() => transactions.filter(t => t.type === "expense").reduce((s, t) => s + t.amount, 0), [transactions]);
-  const monthlyPnL = monthlyIncome - monthlyExpense;
+  const monthlyIncome = currentMonthPnl?.income ?? 0;
+  const monthlyExpense = currentMonthPnl?.expenses ?? 0;
+  const monthlyPnL = currentMonthPnl?.netProfit ?? 0;
 
   useEffect(() => {
     if (searchParams.get("create") === "1") {
@@ -609,7 +738,21 @@ function FinancePageContent() {
             }
           />
         )}
-        {tab === "pnl" && <ProfitLossView transactions={transactions} pnl={pnlData} />}
+        {tab === "pnl" && (
+          <ProfitLossView
+            pnl={pnlData}
+            isLoading={pnlLoading}
+            isError={pnlError}
+            mode={pnlMode}
+            preset={pnlPreset}
+            fromDate={pnlFromDate}
+            toDate={pnlToDate}
+            onModeChange={handlePnlModeChange}
+            onPresetChange={handlePnlPresetChange}
+            onDateRangeChange={handlePnlDateRangeChange}
+            onSelectMonth={handleSelectPnlMonth}
+          />
+        )}
         {tab === "organization" && <OrganizationSettingsTab />}
 
         {/* Modals */}

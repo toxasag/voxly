@@ -174,11 +174,23 @@ export class FinanceService {
       type?: "income" | "expense";
       dealId?: string;
       repairOrderId?: string;
+      from?: string;
+      to?: string;
       excludedIds?: string[];
     },
   ): { whereSql: string; params: SqlParam[] } {
     const conditions: string[] = ["t.tenant_id = $1", "t.deleted_at IS NULL"];
     const params: SqlParam[] = [tenantId];
+
+    if (options?.from) {
+      params.push(options.from);
+      conditions.push(`t.occurred_at >= $${params.length}`);
+    }
+
+    if (options?.to) {
+      params.push(options.to);
+      conditions.push(`t.occurred_at <= $${params.length}`);
+    }
 
     if (options?.type) {
       params.push(options.type);
@@ -217,6 +229,8 @@ export class FinanceService {
       type?: "income" | "expense";
       dealId?: string;
       repairOrderId?: string;
+      from?: string;
+      to?: string;
       sortBy?: string;
       sortDir?: SortDirection;
     },
@@ -942,7 +956,8 @@ export class FinanceService {
       };
     });
   }
-  async pnl(tenantId: string, from: string, to: string): Promise<PnlDTO> {
+  async pnl(tenantId: string, from: string, to: string, tz = "Europe/Moscow"): Promise<PnlDTO> {
+    const safeTz = /^[A-Za-z0-9_/+.-]+$/.test(tz) ? tz : "Europe/Moscow";
     return withTenant(tenantId, async (tx) => {
       const rows = await tx.query<{
         direction: "income" | "expense";
@@ -1089,6 +1104,66 @@ export class FinanceService {
       const accrualGrossProfit = Math.round((partsRevenue + worksRevenue - partsCogs) * 100) / 100;
       const stockValuation = Math.round(Number(stockValRow?.stock_valuation ?? 0) * 100) / 100;
 
+      const monthlyRows = await tx.query<{
+        month_key: string;
+        income: string;
+        expenses: string;
+        capitalized_costs: string;
+        tx_count: string;
+      }>(
+        `SELECT
+           to_char(date_trunc('month', t.occurred_at AT TIME ZONE $4), 'YYYY-MM') AS month_key,
+           COALESCE(SUM(t.amount) FILTER (WHERE t.direction = 'income'), 0)::text AS income,
+           COALESCE(SUM(t.amount) FILTER (WHERE t.direction = 'expense' AND COALESCE(t.is_capitalized_cost, false) = false), 0)::text AS expenses,
+           COALESCE(SUM(t.amount) FILTER (WHERE t.direction = 'expense' AND COALESCE(t.is_capitalized_cost, false) = true), 0)::text AS capitalized_costs,
+           COUNT(*)::text AS tx_count
+         FROM transactions t
+         WHERE t.tenant_id = $1
+           AND t.deleted_at IS NULL
+           AND t.occurred_at >= $2
+           AND t.occurred_at <= $3
+         GROUP BY 1
+         ORDER BY 1 ASC`,
+        [tenantId, from, to, safeTz],
+      );
+
+      const RU_MONTHS = [
+        "Январь",
+        "Февраль",
+        "Март",
+        "Апрель",
+        "Май",
+        "Июнь",
+        "Июль",
+        "Август",
+        "Сентябрь",
+        "Октябрь",
+        "Ноябрь",
+        "Декабрь",
+      ];
+
+      const monthly = monthlyRows.map((mr) => {
+        const [yearStr, monthStr] = mr.month_key.split("-");
+        const mIdx = Number(monthStr) - 1;
+        const label =
+          mIdx >= 0 && mIdx < 12 ? `${RU_MONTHS[mIdx]} ${yearStr}` : mr.month_key;
+        const mIncome = Math.round(Number(mr.income) * 100) / 100;
+        const mExpenses = Math.round(Number(mr.expenses) * 100) / 100;
+        const mNetProfit = Math.round((mIncome - mExpenses) * 100) / 100;
+        const mCap = Math.round(Number(mr.capitalized_costs) * 100) / 100;
+        const mMargin = mIncome > 0 ? Math.round((mNetProfit / mIncome) * 1000) / 10 : 0;
+        return {
+          month: mr.month_key,
+          label,
+          income: mIncome,
+          expenses: mExpenses,
+          netProfit: mNetProfit,
+          capitalizedCosts: mCap,
+          transactionsCount: parseInt(mr.tx_count, 10) || 0,
+          marginPercent: mMargin,
+        };
+      });
+
       return {
         from,
         to,
@@ -1098,6 +1173,7 @@ export class FinanceService {
         capitalizedCosts: Math.round(capitalizedCosts * 100) / 100,
         incomeByCategory: map(incomeRows, income),
         expensesByCategory: map(operatingExpenseRows, expenses),
+        monthly,
         cogs: {
           partsRevenue,
           repairPartsRevenue,
