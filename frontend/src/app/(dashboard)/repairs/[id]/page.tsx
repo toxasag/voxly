@@ -487,6 +487,8 @@ export default function RepairDetailPage() {
         deal_budget: detail.dealBudget ?? null,
         deal_stage_name: detail.dealStageName ?? null,
         deal_payment_status: detail.dealPaymentStatus ?? detail.paymentStatus ?? "unpaid",
+        paid_amount: detail.paidAmount ?? 0,
+        deal_paid_amount: detail.dealPaidAmount ?? detail.paidAmount ?? 0,
         company_id: detail.companyId ?? null,
         company_name: detail.companyName ?? null,
         company_inn: detail.companyInn ?? null,
@@ -936,6 +938,25 @@ export default function RepairDetailPage() {
                                 : "Не оплачен"}
                         </StatusBadge>
                       </div>
+                      {(ticket.deal_payment_status === "partial" ||
+                        ((ticket.deal_paid_amount ?? 0) > 0 && ticket.deal_payment_status !== "paid")) && (
+                        <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 rounded-[4px] border border-amber-200/80 bg-amber-50/70 px-2 py-1 text-[11px] text-[#555555]">
+                          <span>
+                            Оплачено:{" "}
+                            <strong className="font-mono tabular-nums font-semibold text-emerald-700">
+                              {formatCost(ticket.deal_paid_amount ?? 0)}
+                            </strong>
+                          </span>
+                          {ticket.deal_budget !== null && ticket.deal_budget !== undefined && ticket.deal_budget > 0 && (
+                            <span>
+                              Доплата:{" "}
+                              <strong className="font-mono tabular-nums font-semibold text-amber-800">
+                                {formatCost(Math.max(0, ticket.deal_budget - (ticket.deal_paid_amount ?? 0)))}
+                              </strong>
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
                   ) : (
                     <p className="text-xs text-[#888888]">Сделка CRM не привязана</p>
@@ -1456,6 +1477,25 @@ export default function RepairDetailPage() {
                               </StatusBadge>
                             </div>
                           </div>
+                          {(ticket.deal_payment_status === "partial" ||
+                            ((ticket.deal_paid_amount ?? 0) > 0 && ticket.deal_payment_status !== "paid")) && (
+                            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-[4px] border border-amber-200/80 bg-amber-50/70 px-2.5 py-1.5 text-xs text-[#555555]">
+                              <span>
+                                Оплачено:{" "}
+                                <strong className="font-mono tabular-nums font-semibold text-emerald-700">
+                                  {formatCost(ticket.deal_paid_amount ?? 0)}
+                                </strong>
+                              </span>
+                              {ticket.deal_budget !== null && ticket.deal_budget !== undefined && ticket.deal_budget > 0 && (
+                                <span>
+                                  Доплата:{" "}
+                                  <strong className="font-mono tabular-nums font-semibold text-amber-800">
+                                    {formatCost(Math.max(0, ticket.deal_budget - (ticket.deal_paid_amount ?? 0)))}
+                                  </strong>
+                                </span>
+                              )}
+                            </div>
+                          )}
                         </div>
 
                         {ticket.deal_note && (
@@ -1743,6 +1783,7 @@ export default function RepairDetailPage() {
                     dealTitle={ticket.deal_title}
                     paymentStatus={ticket.payment_status}
                     dealPaymentStatus={ticket.deal_payment_status}
+                    paidAmount={ticket.paid_amount}
                     onRefresh={() => void refetchRepair()}
                   />
                 </div>

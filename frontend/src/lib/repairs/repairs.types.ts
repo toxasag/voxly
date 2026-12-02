@@ -95,6 +95,8 @@ export interface RepairTicket {
   deal_budget?: number | null;
   deal_stage_name?: string | null;
   deal_payment_status?: RepairPaymentStatus | null;
+  paid_amount?: number;
+  deal_paid_amount?: number;
   company_id?: string | null;
   company_name?: string | null;
   company_inn?: string | null;

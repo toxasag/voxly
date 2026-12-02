@@ -206,6 +206,8 @@ function RepairsPageContent() {
       defect_photos: item.defectPhotos,
       status: item.status,
       payment_status: item.paymentStatus || (item.status === "issued" ? "paid" : "unpaid"),
+      paid_amount: item.paidAmount ?? 0,
+      deal_paid_amount: item.dealPaidAmount ?? item.paidAmount ?? 0,
       priority: item.priority,
       master_name: item.masterName,
       master_id: item.masterId,

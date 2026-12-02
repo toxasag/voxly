@@ -448,6 +448,8 @@ export interface RepairOrderRow {
   deal_budget?: string | number | null;
   deal_stage_name?: string | null;
   deal_payment_status?: string | null;
+  paid_amount?: string | number | null;
+  deal_paid_amount?: string | number | null;
   company_id?: string | null;
   company_name?: string | null;
   company_inn?: string | null;
@@ -595,6 +597,8 @@ export interface RepairOrderDTO {
   dealBudget?: number | null;
   dealStageName?: string | null;
   dealPaymentStatus?: RepairPaymentStatus | null;
+  paidAmount: number;
+  dealPaidAmount: number;
   companyId?: string | null;
   companyName?: string | null;
   companyInn?: string | null;
@@ -658,6 +662,8 @@ export function toRepairOrderDTO(row: RepairOrderRow): RepairOrderDTO {
       (row.deal_payment_status as RepairPaymentStatus) ||
       (row.payment_status as RepairPaymentStatus) ||
       "unpaid",
+    paidAmount: Math.round(Number(row.paid_amount ?? 0) * 100) / 100,
+    dealPaidAmount: Math.round(Number(row.deal_paid_amount ?? row.paid_amount ?? 0) * 100) / 100,
     companyId: row.company_id ?? null,
     companyName: row.company_name ?? null,
     companyInn: row.company_inn ?? null,

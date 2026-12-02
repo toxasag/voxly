@@ -62,6 +62,7 @@ interface FinancialSummaryProps {
   dealTitle?: string | null;
   paymentStatus?: string;
   dealPaymentStatus?: string | null;
+  paidAmount?: number;
   onRefresh?: () => void;
 }
 
@@ -102,6 +103,7 @@ export const FinancialSummary = memo(function FinancialSummary({
   dealTitle = null,
   paymentStatus = "unpaid",
   dealPaymentStatus = null,
+  paidAmount,
   onRefresh,
 }: FinancialSummaryProps) {
   const [isPaymentModalOpen, setIsPaymentModalOpen] = useState(false);
@@ -247,6 +249,20 @@ export const FinancialSummary = memo(function FinancialSummary({
 
     return false;
   }, [paymentStatus, invoices, summary.totalClient]);
+
+  const effectivePaidAmount = useMemo(() => {
+    if (paidAmount !== undefined && paidAmount !== null) {
+      return Math.round(paidAmount * 100) / 100;
+    }
+    return invoices
+      .filter((i) => i.status === "paid")
+      .reduce((sum, i) => sum + Number(i.total), 0);
+  }, [paidAmount, invoices]);
+
+  const remainingToPay = useMemo(
+    () => Math.max(0, Math.round((summary.totalClient - effectivePaidAmount) * 100) / 100),
+    [summary.totalClient, effectivePaidAmount],
+  );
 
   const handleDownloadPdf = useCallback(async (inv: InvoiceDTO) => {
     try {
@@ -445,6 +461,23 @@ export const FinancialSummary = memo(function FinancialSummary({
               </div>
               <span className="text-lg font-bold text-[#4a38f5]">{formatCost(summary.totalClient)}</span>
             </div>
+
+            {!isFullyPaid && (paymentStatus === "partial" || effectivePaidAmount > 0) && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-amber-200 bg-amber-50/70 px-4 py-2.5 text-xs">
+                <div className="flex items-center gap-1.5 text-[#555555]">
+                  <span>Оплачено:</span>
+                  <span className="font-mono tabular-nums font-semibold text-emerald-700">
+                    {formatCost(effectivePaidAmount)}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5 text-[#555555]">
+                  <span>Осталось доплатить:</span>
+                  <span className="font-mono tabular-nums font-semibold text-amber-800">
+                    {formatCost(remainingToPay)}
+                  </span>
+                </div>
+              </div>
+            )}
 
             {/* Gross Profit / Margin */}
             <div className="flex items-center justify-between rounded-[8px] border border-[#e5e5e5] bg-[#fafafa] px-4 py-3">

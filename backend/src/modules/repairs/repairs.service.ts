@@ -144,6 +144,107 @@ const DEAL_PAYMENT_STATUS_EXPR = `
     ELSE 'unpaid'
   END AS deal_payment_status`;
 
+const REPAIR_PAID_AMOUNT_CALC = `
+  GREATEST(
+    COALESCE((
+      SELECT SUM(t.amount)
+      FROM transactions t
+      WHERE t.tenant_id = ro.tenant_id
+        AND t.repair_order_id = ro.id
+        AND t.direction = 'income'
+    ), 0) +
+    COALESCE((
+      SELECT SUM(
+        CASE
+          WHEN EXISTS (
+            SELECT 1 FROM invoice_item_allocations iia2
+            WHERE iia2.tenant_id = ro.tenant_id AND iia2.invoice_id = i.id AND iia2.repair_order_id = ro.id
+          ) THEN (
+            SELECT COALESCE(SUM(iia2.billed_amount), 0)
+            FROM invoice_item_allocations iia2
+            WHERE iia2.tenant_id = ro.tenant_id AND iia2.invoice_id = i.id AND iia2.repair_order_id = ro.id
+          )
+          ELSE i.total
+        END
+      )
+      FROM invoices i
+      WHERE i.tenant_id = ro.tenant_id
+        AND i.deleted_at IS NULL
+        AND i.status = 'paid'
+        AND COALESCE(i.document_type, 'invoice') <> 'proposal'
+        AND (
+          i.repair_order_id = ro.id
+          OR EXISTS (
+            SELECT 1 FROM invoice_item_allocations iia
+            WHERE iia.tenant_id = ro.tenant_id AND iia.invoice_id = i.id AND iia.repair_order_id = ro.id
+          )
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM transactions t2
+          WHERE t2.tenant_id = ro.tenant_id
+            AND t2.invoice_id = i.id
+            AND t2.direction = 'income'
+            AND t2.repair_order_id = ro.id
+        )
+    ), 0),
+    CASE
+      WHEN ro.payment_status = 'paid' THEN COALESCE(
+        ro.final_cost,
+        NULLIF(
+          (SELECT COALESCE(SUM(rw.cost), 0) FROM repair_works rw WHERE rw.tenant_id = ro.tenant_id AND rw.repair_order_id = ro.id) +
+          (SELECT COALESCE(SUM(rp.retail_price * rp.quantity), 0) FROM repair_parts rp WHERE rp.tenant_id = ro.tenant_id AND rp.repair_order_id = ro.id),
+          0
+        ),
+        ro.estimated_cost,
+        0
+      )
+      ELSE 0
+    END
+  )`;
+
+const REPAIR_PAID_AMOUNT_EXPR = `${REPAIR_PAID_AMOUNT_CALC} AS paid_amount`;
+
+const DEAL_PAID_AMOUNT_EXPR = `
+  CASE
+    WHEN d.id IS NULL THEN ${REPAIR_PAID_AMOUNT_CALC}
+    ELSE (
+      COALESCE((
+        SELECT SUM(t.amount)
+        FROM transactions t
+        WHERE t.tenant_id = ro.tenant_id
+          AND t.direction = 'income'
+          AND (
+            t.deal_id = d.id
+            OR t.repair_order_id IN (
+              SELECT ro2.id FROM repair_orders ro2
+              WHERE ro2.deal_id = d.id AND ro2.tenant_id = ro.tenant_id AND ro2.deleted_at IS NULL
+            )
+          )
+      ), 0) +
+      COALESCE((
+        SELECT SUM(i.total)
+        FROM invoices i
+        WHERE i.tenant_id = ro.tenant_id
+          AND i.deleted_at IS NULL
+          AND i.status = 'paid'
+          AND COALESCE(i.document_type, 'invoice') <> 'proposal'
+          AND (
+            i.deal_id = d.id
+            OR i.repair_order_id IN (
+              SELECT ro2.id FROM repair_orders ro2
+              WHERE ro2.deal_id = d.id AND ro2.tenant_id = ro.tenant_id AND ro2.deleted_at IS NULL
+            )
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM transactions t2
+            WHERE t2.tenant_id = ro.tenant_id
+              AND t2.invoice_id = i.id
+              AND t2.direction = 'income'
+          )
+      ), 0)
+    )
+  END AS deal_paid_amount`;
+
 export class RepairsService {
   private buildRepairsWhereClause(
     tenantId: string,
@@ -465,6 +566,8 @@ export class RepairsService {
          d.budget AS deal_budget,
          st.name AS deal_stage_name,
          ${DEAL_PAYMENT_STATUS_EXPR},
+         ${REPAIR_PAID_AMOUNT_EXPR},
+         ${DEAL_PAID_AMOUNT_EXPR},
          COALESCE((SELECT body FROM notes WHERE deal_id = d.id AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1), '') AS deal_notes,
          c.id AS company_id,
          c.name AS company_name,
@@ -588,6 +691,8 @@ export class RepairsService {
          d.budget AS deal_budget,
          st.name AS deal_stage_name,
          ${DEAL_PAYMENT_STATUS_EXPR},
+         ${REPAIR_PAID_AMOUNT_EXPR},
+         ${DEAL_PAID_AMOUNT_EXPR},
          COALESCE((SELECT body FROM notes WHERE deal_id = d.id AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1), '') AS deal_notes,
          c.id AS company_id,
          c.name AS company_name,

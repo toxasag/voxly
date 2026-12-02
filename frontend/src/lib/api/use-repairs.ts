@@ -236,6 +236,8 @@ export interface RepairOrderDTO {
   dealBudget?: number | null;
   dealStageName?: string | null;
   dealPaymentStatus?: RepairPaymentStatus | null;
+  paidAmount?: number;
+  dealPaidAmount?: number;
   companyId?: string | null;
   companyName?: string | null;
   companyInn?: string | null;
