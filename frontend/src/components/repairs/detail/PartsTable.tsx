@@ -335,22 +335,12 @@ export function PartsTable({ orderId, items, onChange, onDraftStateChange }: Par
               <th className="px-4 py-2.5 text-right text-[11px] font-semibold text-[#666666] uppercase tracking-wider w-[105px]">
                 Сумма
               </th>
-              <th className="px-4 py-2.5 text-right text-[11px] font-semibold text-[#666666] uppercase tracking-wider w-[105px]">
-                Закупка
-              </th>
-              <th className="px-4 py-2.5 text-right text-[11px] font-semibold text-[#666666] uppercase tracking-wider w-[90px]">
-                Наценка
-              </th>
               <th className="px-4 py-2.5 w-[160px] text-right" />
             </tr>
           </thead>
           <tbody className="divide-y divide-[#f0f0f0]">
             {items.map((item) => {
               const itemTotalRetail = item.retail_price * item.quantity;
-              const itemTotalCost = item.cost_price * item.quantity;
-              const margin = itemTotalRetail - itemTotalCost;
-              const markupPct = itemTotalCost > 0 ? Math.round((margin / itemTotalCost) * 100) : 0;
-              const allocations = item.batch_allocations ?? [];
 
               const whItem = item.warehouse_item_id
                 ? warehouseItems.find((w) => w.id === item.warehouse_item_id)
@@ -458,38 +448,6 @@ export function PartsTable({ orderId, items, onChange, onDraftStateChange }: Par
                     </span>
                   </td>
                   <td className="px-4 py-3 text-right">
-                    <div className="flex flex-col items-end">
-                      <span className="text-[13px] text-[#666666] font-mono">
-                        {formatCost(item.cost_price)}
-                      </span>
-                      {allocations.length > 0 && (
-                        <span
-                          className="text-[10px] font-mono text-[#888888]"
-                          title={allocations
-                            .map(
-                              (a) =>
-                                `${a.batchNumber ? `Партия ${a.batchNumber}` : "Без партии"}: ${a.quantity} × ${formatCost(a.unitCost)}`,
-                            )
-                            .join("; ")}
-                        >
-                          {allocations.length === 1
-                            ? `FIFO: ${formatCost(allocations[0].unitCost)}`
-                            : `FIFO (${allocations.length} парт.)`}
-                        </span>
-                      )}
-                    </div>
-                  </td>
-                  <td className="px-4 py-3 text-right">
-                    <div>
-                      <span className="text-[13px] font-semibold text-emerald-700 font-mono">
-                        {formatCost(margin)}
-                      </span>
-                      <span className="block text-[10px] text-emerald-700/80">
-                        {markupPct >= 0 ? `+${markupPct}%` : `${markupPct}%`}
-                      </span>
-                    </div>
-                  </td>
-                  <td className="px-4 py-3 text-right">
                     <div className="flex items-center justify-end gap-1.5">
                       {orderId && hasPurchase && (
                         <span
@@ -541,7 +499,7 @@ export function PartsTable({ orderId, items, onChange, onDraftStateChange }: Par
             })}
             {items.length === 0 && (
               <tr>
-                <td colSpan={8} className="px-4 py-10 text-center">
+                <td colSpan={6} className="px-4 py-10 text-center">
                   <p className="text-sm text-[#888888]">Запчасти пока не добавлены.</p>
                 </td>
               </tr>
