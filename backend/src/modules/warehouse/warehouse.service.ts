@@ -3272,6 +3272,15 @@ export class WarehouseService {
       let newTotalAmount = Number(order.total_amount);
 
       if (!isReceived && payload.items && payload.items.length > 0) {
+        // Сначала возвращаем в 'pending' все заявки на закупку этого заказа;
+        // для оставшихся в заказе позиций ниже снова выставим 'ordered'.
+        await tx.query(
+          `UPDATE purchase_requests
+           SET status = 'pending', supplier_order_id = NULL, updated_at = now()
+           WHERE tenant_id = $1 AND supplier_order_id = $2`,
+          [tenantId, id],
+        );
+
         await tx.query(
           `DELETE FROM supplier_order_items WHERE tenant_id = $1 AND supplier_order_id = $2`,
           [tenantId, id],
