@@ -1421,14 +1421,21 @@ export class CrmPipelineService {
       const trimmed = message.trim();
       if (!trimmed) continue;
 
-      // Дедупликация: исключаем повторную запись идентичного ответа AI в ту же сделку в пределах 60 секунд
+      // Дедупликация: исключаем повторную запись идентичного ответа AI в ту же сделку
+      // в пределах 60 секунд, только если после него не пришло новое входящее сообщение клиента.
       const duplicate = await queryOne<{ id: string }>(
-        `SELECT id FROM deal_messages
-         WHERE tenant_id = $1 AND deal_id = $2
-           AND direction = 'outbound'
-           AND source = 'ai'
-           AND content = $3
-           AND created_at >= now() - interval '60 seconds'
+        `SELECT dm.id FROM deal_messages dm
+         WHERE dm.tenant_id = $1 AND dm.deal_id = $2
+           AND dm.direction = 'outbound'
+           AND dm.source = 'ai'
+           AND dm.content = $3
+           AND dm.created_at >= now() - interval '60 seconds'
+           AND NOT EXISTS (
+             SELECT 1 FROM deal_messages inm
+             WHERE inm.tenant_id = $1 AND inm.deal_id = $2
+               AND inm.direction = 'inbound'
+               AND inm.created_at > dm.created_at
+           )
          LIMIT 1`,
         [input.tenantId, input.dealId, trimmed],
       );

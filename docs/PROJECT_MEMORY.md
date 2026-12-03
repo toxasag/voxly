@@ -2205,6 +2205,17 @@
   - `frontend/src/lib/api/use-admin.ts`, `TenantManageModal.tsx`, `frontend/src/app/(dashboard)/admin/tenants/page.tsx`: добавлен выбор роли «Субпартнёр» с родительским партнёром, защита от циклов в селекте, многоуровневое дерево и инвалидация кэшей `partner` и `workspaces`.
   - `frontend/src/lib/api/use-partner.ts`, `frontend/src/app/(dashboard)/partner/page.tsx`: древовидная сортировка и бейджи «Субпартнёр» / родителя в кабинете партнёра. `GET /api/v1/tenant/workspaces` оставлен только для прямых потомков по решению пользователя.
 
+### 2026-12-03 — Фикс тихого пропуска AI-ответов, фильтра read-статусов и 404 fallback-моделей
+- **Первопричина:**
+  1. В `CrmPipelineService.saveAgentReply` (`backend/src/modules/crm/crm-pipeline.service.ts`) 60-секундная дедупликация проверяла точное совпадение `content` без учёта новых `inbound`-сообщений после предыдущего ответа, из-за чего ответ AI на новую реплику клиента (в т.ч. в сделке `594a1617-9030-48f6-9996-e699bcc6a8f2`, контакт `af113c07-34d7-4f71-b2ce-b228d1a5b448`) мог не записаться в `deal_messages`.
+  2. В `DealsService.markMessagesRead` (`backend/src/modules/crm/deals/deals.service.ts`) при вызове с `dealId` или `contactId` (без `messageIds`) отсутствовал фильтр `direction = 'inbound'`, из-за чего отправка ответа менеджером помечала «прочитанными» и собственные исходящие сообщения.
+  3. В `agent-pipeline.service.ts` и `model-tier-router.ts` устаревшие модели (`glm-4.5`, `qwen3.8-27b`, `deepseek-v4.1-flash`) стояли в приоритетных fallback-цепочках и давали ошибки 404 у провайдеров.
+- **Что изменено:**
+  - `backend/src/modules/crm/crm-pipeline.service.ts`: в `saveAgentReply` дедупликация срабатывает только если после предыдущего `outbound/ai` не было нового `inbound`-сообщения.
+  - `backend/src/modules/crm/deals/deals.service.ts`: добавлен фильтр `direction = 'inbound'` в ветках `dealId` и `contactId` метода `markMessagesRead`.
+  - `backend/src/modules/ai/agent-pipeline.service.ts`, `backend/src/modules/ai/gateway/model-tier-router.ts`: `FALLBACK_MODEL` заменён на `gemini-3.5-flash-lite`, приоритетные fallback-цепочки переведены на рабочие модели.
+- **Верификация:** `tsc --noEmit` (backend). Без коммита и без деплоя на прод.
+
 ### 2026-12-03 — Фикс 500 RLS-ошибки `tenant_audit_log` при имперсонации и переключении портала
 - **Первопричина:** После включения `FORCE ROW LEVEL SECURITY` на `tenant_audit_log` в миграции `0147_rls_missing_business_tables.sql` (`WITH CHECK (tenant_id = current_tenant_id() OR platform_scope())`), метод `AuthService.impersonateTenant` (`backend/src/modules/auth/auth.service.ts`) выполнял `INSERT INTO tenant_audit_log` (и `INSERT INTO users` при автосоздании владельца) через обычный `query()`, без переключения RLS-контекста на целевой `tenantId`. Поскольку роуты имперсонации (`/api/v1/admin/tenants/:id/impersonate`, `/api/v1/admin/tenants/by-slug/:slug/impersonate`, `/api/v1/partner/switch-tenant`, `/api/v1/auth/impersonate`) работают в контексте исходного тенанта (`voxly` или `bankrotstvo`) с `platform_scope = off`, PostgreSQL отклонял вставку с кодом `42501` (`new row violates row-level security policy for table "tenant_audit_log"`).
 - **Что изменено:**
