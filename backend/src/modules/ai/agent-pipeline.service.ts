@@ -46,7 +46,7 @@ import { detectMessageLanguage } from "./language-detector.js";
 const MIN_BALANCE_KOPECKS = 100;
 
 /** Модель по умолчанию, если у агента указана незнакомая. */
-const FALLBACK_MODEL: AiModelId = "glm-4.5";
+const FALLBACK_MODEL: AiModelId = "gemini-3.5-flash-lite";
 
 /**
  * Соответствие моделей каталога идентификаторам шлюза.

@@ -2204,3 +2204,14 @@
   - `backend/src/modules/partner/partner.types.ts`, `partner.service.ts`: в `PartnerChildTenantDTO` возвращаются `is_partner` и `tenant_type`; `updateAuthSettings` использует `is_tenant_descendant($3, t.id)`.
   - `frontend/src/lib/api/use-admin.ts`, `TenantManageModal.tsx`, `frontend/src/app/(dashboard)/admin/tenants/page.tsx`: добавлен выбор роли «Субпартнёр» с родительским партнёром, защита от циклов в селекте, многоуровневое дерево и инвалидация кэшей `partner` и `workspaces`.
   - `frontend/src/lib/api/use-partner.ts`, `frontend/src/app/(dashboard)/partner/page.tsx`: древовидная сортировка и бейджи «Субпартнёр» / родителя в кабинете партнёра. `GET /api/v1/tenant/workspaces` оставлен только для прямых потомков по решению пользователя.
+
+### 2026-12-03 — Фикс тихого пропуска AI-ответов, фильтра read-статусов и 404 fallback-моделей
+- **Первопричина:**
+  1. В `CrmPipelineService.saveAgentReply` (`backend/src/modules/crm/crm-pipeline.service.ts`) 60-секундная дедупликация проверяла точное совпадение `content` без учёта новых `inbound`-сообщений после предыдущего ответа, из-за чего ответ AI на новую реплику клиента (в т.ч. в сделке `594a1617-9030-48f6-9996-e699bcc6a8f2`, контакт `af113c07-34d7-4f71-b2ce-b228d1a5b448`) мог не записаться в `deal_messages`.
+  2. В `DealsService.markMessagesRead` (`backend/src/modules/crm/deals/deals.service.ts`) при вызове с `dealId` или `contactId` (без `messageIds`) отсутствовал фильтр `direction = 'inbound'`, из-за чего отправка ответа менеджером помечала «прочитанными» и собственные исходящие сообщения.
+  3. В `agent-pipeline.service.ts` и `model-tier-router.ts` устаревшие модели (`glm-4.5`, `qwen3.8-27b`, `deepseek-v4.1-flash`) стояли в приоритетных fallback-цепочках и давали ошибки 404 у провайдеров.
+- **Что изменено:**
+  - `backend/src/modules/crm/crm-pipeline.service.ts`: в `saveAgentReply` дедупликация срабатывает только если после предыдущего `outbound/ai` не было нового `inbound`-сообщения.
+  - `backend/src/modules/crm/deals/deals.service.ts`: добавлен фильтр `direction = 'inbound'` в ветках `dealId` и `contactId` метода `markMessagesRead`.
+  - `backend/src/modules/ai/agent-pipeline.service.ts`, `backend/src/modules/ai/gateway/model-tier-router.ts`: `FALLBACK_MODEL` заменён на `gemini-3.5-flash-lite`, приоритетные fallback-цепочки переведены на рабочие модели.
+- **Верификация:** `tsc --noEmit` (backend). Без коммита и без деплоя на прод.
