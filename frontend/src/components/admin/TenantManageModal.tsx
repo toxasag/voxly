@@ -138,7 +138,7 @@ export function TenantManageModal({
 }: TenantManageModalProps) {
   const update = useUpdateTenant();
 
-  const [tenantType, setTenantType] = useState<"partner" | "client">("client");
+  const [tenantType, setTenantType] = useState<"partner" | "subpartner" | "client">("client");
   const [parentPartnerId, setParentPartnerId] = useState<string>("");
   const [status, setStatus] = useState<"trial" | "active" | "past_due" | "suspended">("active");
   const [plan, setPlan] = useState<string>("trial");
@@ -211,20 +211,41 @@ export function TenantManageModal({
   }, [quotasData]);
 
   const availablePartners = useMemo(() => {
+    const descendantIds = new Set<string>();
+    if (tenant?.id) {
+      descendantIds.add(tenant.id);
+      const queue = [tenant.id];
+      while (queue.length > 0) {
+        const currentId = queue.shift()!;
+        for (const item of allTenants || []) {
+          const itemParent = item.parent_tenant_id || item.owner_partner_id;
+          if (itemParent === currentId && !descendantIds.has(item.id)) {
+            descendantIds.add(item.id);
+            queue.push(item.id);
+          }
+        }
+      }
+    }
+
     return (allTenants || []).filter(
       (t) =>
         (t.is_partner ||
           t.tenant_type === "partner" ||
+          t.tenant_type === "subpartner" ||
           t.slug === "voxly" ||
           t.id === "c0000000-0000-0000-0000-000000000001") &&
-        t.id !== tenant?.id,
+        !descendantIds.has(t.id),
     );
   }, [allTenants, tenant?.id]);
 
   useEffect(() => {
     if (tenant) {
-      const initialType: "partner" | "client" =
-        tenant.is_partner || tenant.tenant_type === "partner" ? "partner" : "client";
+      const initialType: "partner" | "subpartner" | "client" =
+        tenant.tenant_type === "subpartner"
+          ? "subpartner"
+          : tenant.is_partner || tenant.tenant_type === "partner"
+            ? "partner"
+            : "client";
       setTenantType(initialType);
       setParentPartnerId(tenant.parent_tenant_id || tenant.owner_partner_id || "");
 
@@ -265,12 +286,19 @@ export function TenantManageModal({
 
   const handleSave = useCallback(async () => {
     if (!tenant) return;
+
+    const isPartner = tenantType === "partner" || tenantType === "subpartner";
+    const parentId =
+      tenantType === "partner" ? null : parentPartnerId.trim() ? parentPartnerId.trim() : null;
+
+    if (tenantType === "subpartner" && !parentId) {
+      toast.error("Выберите родительского партнёра для субпартнёра");
+      return;
+    }
+
     setIsSaving(true);
 
     try {
-      const isPartner = tenantType === "partner";
-      const parentId = isPartner ? null : (parentPartnerId.trim() ? parentPartnerId.trim() : null);
-
       const payload: Parameters<typeof update.mutateAsync>[0] = {
         id: tenant.id,
         status,
@@ -519,7 +547,7 @@ export function TenantManageModal({
             </h3>
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
             {/* Карточка: Партнёр */}
             <button
               type="button"
@@ -549,7 +577,7 @@ export function TenantManageModal({
                   >
                     <Briefcase className="h-3.5 w-3.5" />
                   </div>
-                  <span className="text-xs font-semibold text-[#111111]">Партнёр платформы</span>
+                  <span className="text-xs font-semibold text-[#111111]">Партнёр</span>
                 </div>
                 {tenantType === "partner" && (
                   <div className="flex h-5 w-5 items-center justify-center rounded-full bg-[#4a38f5] text-white">
@@ -558,7 +586,53 @@ export function TenantManageModal({
                 )}
               </div>
               <p className="mt-2 text-[11px] leading-relaxed text-[#666666]">
-                Интегратор или агентство. Может привлекать суб-клиентов и управлять ими в системе.
+                Корневой интегратор. Может привлекать субпартнёров и клиентов.
+              </p>
+            </button>
+
+            {/* Карточка: Субпартнёр */}
+            <button
+              type="button"
+              disabled={isPlatformRoot}
+              title={isPlatformRoot ? "Основная платформа GETVOXLY не может быть субпартнёром" : undefined}
+              onClick={() => {
+                if (isPlatformRoot) return;
+                setTenantType("subpartner");
+                if (isCustomPrice && (customPriceRubles === "0" || !customPlanName)) {
+                  setCustomPlanName("Партнёрский тариф");
+                }
+              }}
+              className={cn(
+                "relative flex flex-col items-start rounded-[8px] border p-3.5 text-left transition-all",
+                isPlatformRoot
+                  ? "border-[#e5e5e5] bg-[#f5f5f5] opacity-50 cursor-not-allowed"
+                  : tenantType === "subpartner"
+                    ? "border-[#4a38f5] bg-[#4a38f5]/5 shadow-xs"
+                    : "border-[#e5e5e5] bg-[#fafafa] hover:border-[#cccccc] hover:bg-white",
+              )}
+            >
+              <div className="flex w-full items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <div
+                    className={cn(
+                      "flex h-7 w-7 items-center justify-center rounded-[6px]",
+                      tenantType === "subpartner"
+                        ? "bg-[#4a38f5] text-white"
+                        : "bg-white text-[#666666] border border-[#e5e5e5]",
+                    )}
+                  >
+                    <Briefcase className="h-3.5 w-3.5" />
+                  </div>
+                  <span className="text-xs font-semibold text-[#111111]">Субпартнёр</span>
+                </div>
+                {tenantType === "subpartner" && (
+                  <div className="flex h-5 w-5 items-center justify-center rounded-full bg-[#4a38f5] text-white">
+                    <Check className="h-3 w-3" />
+                  </div>
+                )}
+              </div>
+              <p className="mt-2 text-[11px] leading-relaxed text-[#666666]">
+                Закреплён за партнёром, но сам создаёт клиентов и заходит в их порталы.
               </p>
             </button>
 
@@ -595,7 +669,7 @@ export function TenantManageModal({
                   >
                     <Building2 className="h-3.5 w-3.5" />
                   </div>
-                  <span className="text-xs font-semibold text-[#111111]">Клиентский аккаунт</span>
+                  <span className="text-xs font-semibold text-[#111111]">Клиент</span>
                 </div>
                 {tenantType === "client" && (
                   <div className="flex h-5 w-5 items-center justify-center rounded-full bg-[#4a38f5] text-white">
@@ -606,30 +680,41 @@ export function TenantManageModal({
               <p className="mt-2 text-[11px] leading-relaxed text-[#666666]">
                 {isPlatformRoot
                   ? "Основная платформа GETVOXLY управляет всеми организациями."
-                  : "Конечный пользователь CRM (прямой клиент платформы или суб-клиент партнёра)."}
+                  : "Конечный пользователь CRM (прямой клиент или клиент партнёра)."}
               </p>
             </button>
           </div>
 
-          {/* Если выбран Клиентский аккаунт: выбор партнёра-родителя */}
-          {tenantType === "client" && (
+          {/* Если выбран Клиент или Субпартнёр: выбор партнёра-родителя */}
+          {(tenantType === "client" || tenantType === "subpartner") && (
             <div className="mt-3 rounded-[8px] border border-[#e5e5e5] bg-[#fafafa] p-3 space-y-2">
               <label className="block text-xs font-medium text-[#111111]">
-                Партнёр-владелец или портал платформы (Parent Organization)
+                {tenantType === "subpartner"
+                  ? "Родительский партнёр (Parent Partner)"
+                  : "Партнёр-владелец или портал платформы (Parent Organization)"}
               </label>
               <select
                 value={parentPartnerId}
                 onChange={(e) => setParentPartnerId(e.target.value)}
                 className="h-8 w-full rounded-[8px] border border-[#e5e5e5] bg-white px-2.5 text-xs text-[#111111] focus:border-[#4a38f5] focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/20"
               >
-                <option value="">Без партнёра (Прямой независимый клиент)</option>
+                <option value="">
+                  {tenantType === "subpartner"
+                    ? "Выберите родительского партнёра..."
+                    : "Без партнёра (Прямой независимый клиент)"}
+                </option>
                 {availablePartners.map((p) => {
                   const isRoot =
                     p.slug === "voxly" ||
                     p.id === "c0000000-0000-0000-0000-000000000001";
+                  const roleLabel = isRoot
+                    ? "Основная платформа (Voxly)"
+                    : p.tenant_type === "subpartner"
+                      ? "Субпартнёр"
+                      : "Партнёр платформы";
                   return (
                     <option key={p.id} value={p.id}>
-                      {p.name} {p.slug ? `(@${p.slug})` : ""} — {isRoot ? "Основная платформа (Voxly)" : "Партнёр платформы"}
+                      {p.name} {p.slug ? `(@${p.slug})` : ""} — {roleLabel}
                     </option>
                   );
                 })}
@@ -637,10 +722,16 @@ export function TenantManageModal({
               <p className="text-[11px] text-[#666666]">
                 {parentPartnerId ? (
                   <>
-                    Клиент закреплён за выбранной организацией. В списке компаний он будет отображаться в иерархическом дереве как дочерний портал.
+                    {tenantType === "subpartner"
+                      ? "Субпартнёр закреплён за выбранным партнёром. Его клиенты будут видны родительскому партнёру в дереве."
+                      : "Клиент закреплён за выбранной организацией. В списке компаний он будет отображаться в иерархическом дереве как дочерний портал."}
                   </>
                 ) : (
-                  <>Клиент работает напрямую и не привязан ни к какому родительскому порталу или партнёру.</>
+                  <>
+                    {tenantType === "subpartner"
+                      ? "Для субпартнёра необходимо выбрать родительского партнёра."
+                      : "Клиент работает напрямую и не привязан ни к какому родительскому порталу или партнёру."}
+                  </>
                 )}
               </p>
             </div>
@@ -732,7 +823,7 @@ export function TenantManageModal({
                     <span className="absolute right-2.5 top-2 text-xs text-[#888888]">₽</span>
                   </div>
                   <span className="mt-1 block text-[11px] text-[#666666]">
-                    {tenantType === "partner"
+                    {tenantType === "partner" || tenantType === "subpartner"
                       ? "0 ₽ — специальный партнёрский тариф для интегратора"
                       : "0 ₽ — бесплатный доступ для клиента (субклиент партнёра или грант)"}
                   </span>
@@ -746,7 +837,11 @@ export function TenantManageModal({
                     type="text"
                     value={customPlanName}
                     onChange={(e) => setCustomPlanName(e.target.value)}
-                    placeholder={tenantType === "partner" ? "Партнёрский тариф" : "Бесплатный (Клиент)"}
+                    placeholder={
+                      tenantType === "partner" || tenantType === "subpartner"
+                        ? "Партнёрский тариф"
+                        : "Бесплатный (Клиент)"
+                    }
                     className="mt-1 h-8 w-full rounded-[8px] border border-[#e5e5e5] bg-white px-2.5 text-xs text-[#111111] focus:border-[#4a38f5] focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/20"
                   />
                   <span className="mt-1 block text-[11px] text-[#666666]">

@@ -26,7 +26,7 @@ export interface AdminTenantDTO {
   plan: string;
   status: string;
   is_partner?: boolean;
-  tenant_type?: "partner" | "client";
+  tenant_type?: "partner" | "subpartner" | "client";
   parent_tenant_id?: string | null;
   owner_partner_id?: string | null;
   parent_tenant_name?: string | null;
@@ -69,7 +69,7 @@ export interface AdminTenantDTO {
 export type UpdateTenantPayload = {
   status?: "trial" | "active" | "past_due" | "suspended";
   is_partner?: boolean;
-  tenant_type?: "partner" | "client";
+  tenant_type?: "partner" | "subpartner" | "client";
   parent_tenant_id?: string | null;
   owner_partner_id?: string | null;
   plan?: string;
@@ -228,6 +228,8 @@ export function useUpdateTenant(): UseMutationResult<
       void queryClient.invalidateQueries({ queryKey: marketplaceKeys.modules });
       void queryClient.invalidateQueries({ queryKey: marketplaceKeys.billing });
       void queryClient.invalidateQueries({ queryKey: ["tenant", "info"] });
+      void queryClient.invalidateQueries({ queryKey: ["partner"] });
+      void queryClient.invalidateQueries({ queryKey: ["workspaces"] });
       void queryClient.invalidateQueries({ queryKey: ["tenant", "modules"] });
     },
   });
