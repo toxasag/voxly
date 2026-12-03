@@ -83,6 +83,7 @@ export interface PartItem {
   cost_price: number;
   consumed_at?: string | null;
   cost_source?: string;
+  is_reserved?: boolean;
   batch_allocations?: PartBatchAllocation[];
 }
 

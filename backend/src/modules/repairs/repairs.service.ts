@@ -799,7 +799,23 @@ export class RepairsService {
         allocMap.set(a.repair_part_id, list);
       }
 
-      return rows.map((r) => toRepairPartDTO(r, allocMap.get(r.id) ?? []));
+      const reservedRows = await tx.query<{ item_id: string }>(
+        `SELECT DISTINCT item_id
+         FROM warehouse_reservations
+         WHERE tenant_id = $1 AND repair_order_id = $2 AND status = 'reserved'`,
+        [tenantId, orderId],
+      );
+      const reservedItemIds = new Set(reservedRows.map((r) => r.item_id));
+
+      return rows.map((r) =>
+        toRepairPartDTO(
+          {
+            ...r,
+            is_reserved: Boolean(r.warehouse_item_id && reservedItemIds.has(r.warehouse_item_id)),
+          },
+          allocMap.get(r.id) ?? [],
+        ),
+      );
     });
   }
 

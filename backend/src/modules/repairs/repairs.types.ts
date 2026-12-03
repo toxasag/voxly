@@ -326,7 +326,7 @@ export const createPartBaseSchema = z.object({
   retail_price: z.number().nonnegative("Retail price cannot be negative").default(0),
   price: z.number().nonnegative("Price cannot be negative").optional(),
   cost_price: z.number().nonnegative("Cost price cannot be negative").default(0),
-  status: z.enum(["used", "reserved", "needs_purchase"]).optional().default("used"),
+  status: z.enum(["used", "reserved", "needs_purchase"]).optional(),
   add_to_purchase_request: z.boolean().optional().default(false),
   save_to_catalog: z.boolean().optional().default(false),
   idempotency_key: z.string().max(100).optional(),
@@ -480,6 +480,7 @@ export interface RepairPartRow {
   cost_price: string;
   consumed_at?: Date | string | null;
   cost_source?: string | null;
+  is_reserved?: boolean;
   created_at: Date | string;
 }
 
@@ -549,6 +550,7 @@ export interface RepairPartDTO {
   marginPercent?: number;
   consumedAt?: string | null;
   costSource?: string;
+  isReserved?: boolean;
   batchAllocations?: RepairPartBatchAllocationDTO[];
   createdAt: string;
 }
@@ -748,6 +750,7 @@ export function toRepairPartDTO(
     marginPercent,
     consumedAt: row.consumed_at ? toIso(row.consumed_at) : null,
     costSource: row.cost_source ?? "manual",
+    isReserved: Boolean(row.is_reserved),
     batchAllocations: batchAllocations ?? [],
     createdAt: toIso(row.created_at),
   };

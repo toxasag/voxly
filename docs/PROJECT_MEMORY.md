@@ -2181,3 +2181,12 @@
   - `backend/src/modules/warehouse/warehouse-sales.service.ts`, `backend/src/modules/crm/deals/deals.service.ts`: транзакционная двусторонняя синхронизация «Реализовать документ ↔ Этап `is_won = true`».
   - `frontend/src/lib/api/use-repairs.ts`, `BatchPaymentModal.tsx`, `GenerateInvoiceModal.tsx`: отображение `Другая сделка клиента`, остатка доплаты и суммы к выставлению.
 - **Верификация:** `tsc --noEmit` (backend + frontend), `vitest` (3 файла, 9/9 тестов).
+
+### 2026-12-03 — Исправление «Нет в наличии» на зарезервированных запчастях наряда (`HGSR поз.211`)
+- **Первопричина:**
+  1. В `backend/src/modules/repairs/repairs.types.ts` (`createRepairPartSchema`) поле `status` имело `.default("used")`, из-за чего в `RepairsService.addPart` ветка `payload.status ?? (... ? "reserved" : "used")` никогда не выставляла `status = "reserved"` при добавлении складской запчасти (при том что запись в `warehouse_reservations` создавалась).
+  2. В `frontend/src/components/repairs/detail/PartsTable.tsx` проверка `isOutOfStock` опиралась только на `whItem.availableStock <= 0`, не учитывая, что позиция уже зарезервирована под текущий наряд (`is_reserved` / `status === 'reserved'`) или уже списана (`consumed_at`), из-за чего после резерва 1/1 шт. на экране появлялись бейдж «Нет в наличии» и кнопка «Отметить для заказа».
+- **Что изменено:**
+  - `backend/src/modules/repairs/repairs.types.ts`, `repairs.service.ts`: убран `.default("used")` у `createRepairPartSchema.status`, добавлено поле `isReserved` (`is_reserved`) в `listParts` по активным `warehouse_reservations` текущего наряда.
+  - `frontend/src/lib/api/use-repairs.ts`, `frontend/src/lib/repairs/repairs.types.ts`, `frontend/src/app/(dashboard)/repairs/[id]/page.tsx`, `frontend/src/components/repairs/detail/PartsTable.tsx`: передача `is_reserved`, отображение бейджа «Резерв» вместо ложного «Нет в наличии» для зарезервированных/списанных позиций и пояснение `(в резерве: N)` в выпадающем списке номенклатуры.
+- **Верификация:** `tsc --noEmit` (backend + frontend), `vitest` (`PartsTable.test.tsx`) — без деплоя на прод.
