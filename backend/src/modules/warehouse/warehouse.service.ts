@@ -4883,6 +4883,7 @@ export class WarehouseService {
            WHERE tenant_id = $2 AND id = $3`,
           [avgCost, tenantId, item.id],
         );
+        await this.clearPendingDealItemPurchaseRequestsInTx(tx, tenantId, item.id);
         consumedItemsCount++;
         continue;
       }
@@ -5009,6 +5010,7 @@ export class WarehouseService {
              WHERE tenant_id = $2 AND id = $3`,
             [effectiveUnitCost, tenantId, item.id],
           );
+          await this.clearPendingDealItemPurchaseRequestsInTx(tx, tenantId, item.id);
 
           consumedItemsCount++;
           continue;
@@ -5070,11 +5072,24 @@ export class WarehouseService {
            WHERE tenant_id = $2 AND id = $3`,
           [effectiveUnitCost, tenantId, item.id],
         );
+        await this.clearPendingDealItemPurchaseRequestsInTx(tx, tenantId, item.id);
         consumedItemsCount++;
       }
     }
 
     return { consumedItemsCount, purchaseRequestsCreated };
+  }
+
+  private async clearPendingDealItemPurchaseRequestsInTx(
+    tx: TransactionClient,
+    tenantId: string,
+    dealItemId: string,
+  ): Promise<void> {
+    await tx.query(
+      `DELETE FROM purchase_requests
+       WHERE tenant_id = $1 AND deal_item_id = $2 AND status = 'pending' AND supplier_order_id IS NULL`,
+      [tenantId, dealItemId],
+    );
   }
 
   /**
