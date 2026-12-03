@@ -2222,3 +2222,10 @@
   - `backend/src/modules/auth/auth.service.ts`: в `impersonateTenant` вставки в `users` и `tenant_audit_log` обёрнуты в `withTenant(tenantId, ...)`.
   - `backend/src/modules/admin/admin-tenants.routes.ts`: в `PATCH /tenants/:id` запись в `tenant_audit_log` также обёрнута в `withTenant(tenantId, ...)`.
 - **Верификация:** `tsc --noEmit` (backend + frontend) пройдены без ошибок; деплой на прод не выполнялся.
+
+### 2026-12-03 — Расследование логов и доработка очистки заявок на закупку при реализации `СД-2026-9ECE85` (`9ece85ce`)
+- **Анализ логов и БД прода:** В живых логах `getvoxly-backend-1` (`15:28:22–15:28:38 MSK`) оба запроса по сделке `9ece85ce-d44b-4228-9a50-41918d1d94a2` (`PATCH /api/v1/crm/deals/.../stage` и `POST /api/v1/warehouse/sales/.../realize`) по-прежнему падали с `500` (`42703: column "deal_id" does not exist`), так как в `/opt/getvoxly` на VPS (`b8071a0`) не был задеплоен фикс из коммита `7919c585`. В БД прода у сделки `9ece85ce` (`allow_negative_stock = true`) одна позиция (`40605948`) списана, две (`04a51eca`, `e890c560`) не списаны и имеют зависшие `pending`-заявки в `purchase_requests` (`f07efee4`, `f72e0576`), а `warehouse_realizations` (`РН-2026-0001`) остаётся в `draft`.
+- **Что изменено:**
+  - `backend/src/modules/warehouse/warehouse.service.ts`: в `consumeDealItemsInTx` добавлена очистка устаревших `pending`-заявок `purchase_requests` (`supplier_order_id IS NULL`) через `clearPendingDealItemPurchaseRequestsInTx` при списании позиции (`consumed_at = now()`, включая `negative_stock` и `fifo_batch`).
+  - `backend/src/tests/warehouse-deal-realization.test.ts`: добавлен unit-тест сценария `СД-2026-9ECE85` (`allow_negative_stock = true` и `false`).
+- **Осталось:** Задеплоить актуальный `master` на VPS (`150.241.98.135`), чтобы фикс `consumeDealItemsInTx` попал в `getvoxly-backend-1`.
