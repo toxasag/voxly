@@ -124,6 +124,49 @@ function shortDealOrderNumber(dealId: string, createdAt: Date | string): string 
   return `СД-${year}-${dealId.slice(0, 6).toUpperCase()}`;
 }
 
+async function markDealWonInTx(
+  tx: TransactionClient,
+  tenantId: string,
+  dealId: string,
+  userId: string | null,
+): Promise<void> {
+  const deal = await tx.queryOne<{
+    id: string;
+    pipeline_id: string;
+    stage_id: string;
+    is_won: boolean;
+  }>(
+    `SELECT d.id, d.pipeline_id, d.stage_id, COALESCE(s.is_won, false) AS is_won
+     FROM deals d
+     LEFT JOIN stages s ON s.id = d.stage_id
+     WHERE d.tenant_id = $1 AND d.id = $2 AND d.deleted_at IS NULL`,
+    [tenantId, dealId],
+  );
+  if (!deal || deal.is_won) return;
+
+  const wonStage = await tx.queryOne<{ id: string }>(
+    `SELECT id
+     FROM stages
+     WHERE pipeline_id = $1 AND is_won = true
+     ORDER BY sort_order ASC
+     LIMIT 1`,
+    [deal.pipeline_id],
+  );
+  if (!wonStage) return;
+
+  await tx.query(
+    `UPDATE deals
+     SET stage_id = $3, status = 'won', closed_at = COALESCE(closed_at, now()), updated_at = now()
+     WHERE tenant_id = $1 AND id = $2`,
+    [tenantId, dealId, wonStage.id],
+  );
+  await tx.query(
+    `INSERT INTO deal_stage_history (tenant_id, deal_id, from_stage_id, to_stage_id, changed_by)
+     VALUES ($1, $2, $3, $4, $5)`,
+    [tenantId, dealId, deal.stage_id, wonStage.id, userId],
+  );
+}
+
 async function generateRealizationNumberInTx(tx: TransactionClient, tenantId: string): Promise<string> {
   const year = new Date().getFullYear();
   const prefix = `РН-${year}-`;
@@ -584,6 +627,10 @@ export class WarehouseSalesService {
         realizationId = inserted.id;
       }
 
+      if (nextStatus === "realized") {
+        await markDealWonInTx(tx, tenantId, dealId, userId);
+      }
+
       return {
         dealId,
         realizationId,
@@ -710,12 +757,22 @@ export class WarehouseSalesService {
 
       if (payload.realize_now) {
         await warehouseService.consumeDealItemsInTx(tx, tenantId, targetDealId, userId);
-        await tx.query(
-          `UPDATE warehouse_realizations
-           SET status = 'realized', realized_at = COALESCE(realized_at, now()), updated_at = now()
-           WHERE tenant_id = $1 AND deal_id = $2 AND deleted_at IS NULL`,
+        const remRow = await tx.queryOne<{ cnt: string }>(
+          `SELECT COUNT(*)::text AS cnt
+           FROM deal_items
+           WHERE tenant_id = $1 AND deal_id = $2 AND item_type = 'product' AND consumed_at IS NULL`,
           [tenantId, targetDealId],
         );
+        const allConsumed = parseInt(remRow?.cnt ?? "0", 10) === 0;
+        if (allConsumed) {
+          await tx.query(
+            `UPDATE warehouse_realizations
+             SET status = 'realized', realized_at = COALESCE(realized_at, now()), updated_at = now()
+             WHERE tenant_id = $1 AND deal_id = $2 AND deleted_at IS NULL`,
+            [tenantId, targetDealId],
+          );
+          await markDealWonInTx(tx, tenantId, targetDealId, userId);
+        }
       }
 
       return targetDealId;

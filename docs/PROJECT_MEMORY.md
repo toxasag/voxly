@@ -2167,3 +2167,17 @@
   - `frontend/src/lib/api/use-invoices.ts`: добавлены `PnlMonthlyItemDTO`, параметр `tz` в `usePnl` и `from`/`to` в `useTransactions`.
   - `frontend/src/components/finance/ProfitLossView.tsx`, `frontend/src/app/(dashboard)/finance/page.tsx`: добавлен переключатель режимов «По месяцам» / «За период», выбор произвольного диапазона дат и быстрых пресетов, таблица и диаграмма динамики по месяцам (с переходом в детализацию месяца по клику), перевод KPI-карточек месяца на `usePnl`.
 - **Верификация:** `tsc --noEmit` (backend + frontend), `NODE_ENV=test npx vitest run src/tests/finance-negative-balance.test.ts` — без деплоя на прод.
+
+### 2026-12-03 — Форензика и исправление связки нарядов (оплата/счёт), списания в минус и синхронизации СД ↔ сделка
+- **Причины регрессий:**
+  1. `repairs.service.ts` (`getDealActs`, коммит `72afd664`) отбирал только наряды с тем же `deal_id`. Наряды `№0046` (`3e741344`) и `№0047` (`a2a435ad`) одного клиента (`customer_id = 96e6f18b-...`) имели разные авто-сделки, поэтому не отображались вместе в `BatchPaymentModal` и `GenerateInvoiceModal`.
+  2. `finance.service.ts` (`batchPayment`) списывал полную сумму акта без вычета уже оплаченной части (`alreadyPaid`) на частично оплаченных нарядах.
+  3. `warehouse.service.ts` (`consumeDealItemsInTx`) не проверял `warehouse_settings.allow_negative_stock`, из-за чего при дефиците на складе `СД-2026-9ECE85` зависал в `Частично (1/3)` и создавал заявку на закупку вместо списания в минус.
+  4. Отсутствовала двусторонняя синхронизация между `warehouseSalesService.realizeSale` и переводом сделки на этап `is_won = true` («Успешно реализовано») в `deals.service.ts`.
+- **Что изменено:**
+  - `backend/src/modules/repairs/repairs.service.ts`, `repairs.types.ts`: `getDealActs` возвращает наряды той же сделки и открытые/неоплаченные наряды того же клиента/компании (`sameDeal`, `paidAmount`, `remainingAmount`, `unbilledAmount`).
+  - `backend/src/modules/finance/finance.service.ts`: `batchPayment` учитывает `alreadyPaid` и списывает только остаток.
+  - `backend/src/modules/warehouse/warehouse.service.ts`: `consumeDealItemsInTx` учитывает `allow_negative_stock` (списание в минус с `cost_source = 'negative_stock'`, `warehouse_movements` и `deal_item_batch_allocations` с `batch_id = NULL`, закрытие резервов).
+  - `backend/src/modules/warehouse/warehouse-sales.service.ts`, `backend/src/modules/crm/deals/deals.service.ts`: транзакционная двусторонняя синхронизация «Реализовать документ ↔ Этап `is_won = true`».
+  - `frontend/src/lib/api/use-repairs.ts`, `BatchPaymentModal.tsx`, `GenerateInvoiceModal.tsx`: отображение `Другая сделка клиента`, остатка доплаты и суммы к выставлению.
+- **Верификация:** `tsc --noEmit` (backend + frontend), `vitest` (3 файла, 9/9 тестов).

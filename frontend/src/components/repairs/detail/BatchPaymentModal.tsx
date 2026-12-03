@@ -70,16 +70,16 @@ export const BatchPaymentModal = memo(function BatchPaymentModal({
   useEffect(() => {
     if (open && acts.length > 0) {
       const pricedActs = acts.filter((a) => a.totalAmount > 0);
-      const unpaidPricedIds = pricedActs
-        .filter((a) => a.paymentStatus !== "paid")
+      const unpaidSameDealIds = pricedActs
+        .filter((a) => a.sameDeal !== false && a.paymentStatus !== "paid")
         .map((a) => a.id);
       const currentIsPriced = pricedActs.some((a) => a.id === repairOrderId);
       setSelectedIds(
-        unpaidPricedIds.length > 0
-          ? unpaidPricedIds
+        unpaidSameDealIds.length > 0
+          ? unpaidSameDealIds
           : currentIsPriced
             ? [repairOrderId]
-            : pricedActs.map((a) => a.id),
+            : pricedActs.filter((a) => a.sameDeal !== false).map((a) => a.id),
       );
     } else if (open) {
       setSelectedIds([]);
@@ -145,7 +145,10 @@ export const BatchPaymentModal = memo(function BatchPaymentModal({
     const selected = acts.filter((a) => selectedIds.includes(a.id));
     const works = selected.reduce((sum, a) => sum + (a.worksTotal || 0), 0);
     const parts = selected.reduce((sum, a) => sum + (a.partsTotal || 0), 0);
-    const total = selected.reduce((sum, a) => sum + a.totalAmount, 0);
+    const total = selected.reduce(
+      (sum, a) => sum + (a.remainingAmount ?? Math.max(0, a.totalAmount - (a.paidAmount ?? 0))),
+      0,
+    );
     return { worksSum: works, partsSum: parts, totalSum: total };
   }, [acts, selectedIds]);
 
@@ -283,6 +286,11 @@ export const BatchPaymentModal = memo(function BatchPaymentModal({
                                   текущий
                                 </span>
                               )}
+                              {act.sameDeal === false && (
+                                <span className="rounded border border-[#4a38f5]/20 bg-[#4a38f5]/5 px-1.5 py-0.5 text-[10px] font-medium text-[#4a38f5]">
+                                  Другая сделка клиента
+                                </span>
+                              )}
                               <span className="text-xs text-[#666666] truncate">
                                 {[act.equipmentType, act.equipmentBrand, act.equipmentModel]
                                   .filter(Boolean)
@@ -317,9 +325,16 @@ export const BatchPaymentModal = memo(function BatchPaymentModal({
                           </div>
                         </div>
 
-                        <span className={cn("text-xs font-semibold font-mono shrink-0", hasPrice ? "text-[#111111]" : "text-[#888888]")}>
-                          {formatCost(act.totalAmount)}
-                        </span>
+                        <div className="text-right shrink-0">
+                          <span className={cn("text-xs font-semibold font-mono block", hasPrice ? "text-[#111111]" : "text-[#888888]")}>
+                            {formatCost(act.remainingAmount ?? Math.max(0, act.totalAmount - (act.paidAmount ?? 0)))}
+                          </span>
+                          {(act.paidAmount ?? 0) > 0 && act.paymentStatus !== "paid" && (
+                            <span className="text-[10px] font-mono text-[#888888]">
+                              из {formatCost(act.totalAmount)}
+                            </span>
+                          )}
+                        </div>
                       </label>
                     );
                   })}

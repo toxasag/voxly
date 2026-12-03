@@ -56,6 +56,65 @@ const DEAL_COLUMNS = `
  * компании, контактного лица и ответственного в каждой строке, и без этого
  * список из 50 сделок стоил бы 150 дополнительных запросов.
  */
+async function syncWarehouseRealizationOnWonInTx(
+  tx: TransactionClient,
+  tenantId: string,
+  dealId: string,
+  userId: string | null,
+): Promise<void> {
+  const prodStats = await tx.queryOne<{ total_cnt: string; unconsumed_cnt: string }>(
+    `SELECT
+       COUNT(*)::text AS total_cnt,
+       COUNT(*) FILTER (WHERE consumed_at IS NULL)::text AS unconsumed_cnt
+     FROM deal_items
+     WHERE tenant_id = $1 AND deal_id = $2 AND item_type = 'product'`,
+    [tenantId, dealId],
+  );
+  const totalProducts = parseInt(prodStats?.total_cnt ?? "0", 10);
+  const unconsumedProducts = parseInt(prodStats?.unconsumed_cnt ?? "0", 10);
+
+  const existing = await tx.queryOne<{ id: string }>(
+    `SELECT id FROM warehouse_realizations WHERE tenant_id = $1 AND deal_id = $2 AND deleted_at IS NULL FOR UPDATE`,
+    [tenantId, dealId],
+  );
+
+  if (totalProducts === 0 && !existing) return;
+  const nextStatus: "draft" | "realized" = totalProducts > 0 && unconsumedProducts === 0 ? "realized" : "draft";
+
+  if (existing) {
+    await tx.query(
+      `UPDATE warehouse_realizations
+       SET status = $3,
+           realized_at = CASE WHEN $3 = 'realized' THEN COALESCE(realized_at, now()) ELSE realized_at END,
+           updated_at = now()
+       WHERE tenant_id = $1 AND id = $2`,
+      [tenantId, existing.id, nextStatus],
+    );
+  } else if (nextStatus === "realized") {
+    const year = new Date().getFullYear();
+    const prefix = `РН-${year}-`;
+    const maxRow = await tx.queryOne<{ max_num: string | null }>(
+      `SELECT MAX(
+         CASE
+           WHEN realization_number ~ $2
+           THEN substring(realization_number from '[0-9]+$')::int
+           ELSE 0
+         END
+       )::text AS max_num
+       FROM warehouse_realizations
+       WHERE tenant_id = $1`,
+      [tenantId, `^РН-${year}-[0-9]+$`],
+    );
+    const nextNum = (parseInt(maxRow?.max_num ?? "0", 10) || 0) + 1;
+    const realizationNumber = `${prefix}${String(nextNum).padStart(4, "0")}`;
+    await tx.query(
+      `INSERT INTO warehouse_realizations (tenant_id, deal_id, realization_number, status, realized_at, created_by)
+       VALUES ($1, $2, $3, 'realized', now(), $4)`,
+      [tenantId, dealId, realizationNumber, userId],
+    );
+  }
+}
+
 const DEAL_COLUMNS_WITH_LABELS = `
   d.id, d.tenant_id, d.pipeline_id, d.stage_id, d.contact_id, d.company_id, d.source_widget_id, d.title,
   d.description, d.budget, d.currency, d.custom_fields, d.source_metadata, d.created_by, d.owner_id,
@@ -689,6 +748,7 @@ export class DealsService {
             );
           }
           await warehouseService.consumeDealItemsInTx(tx, tenantId, id, updatedBy ?? null);
+          await syncWarehouseRealizationOnWonInTx(tx, tenantId, id, updatedBy ?? null);
         });
       }
     }
@@ -848,6 +908,7 @@ export class DealsService {
       if (stage.is_won) {
         // Атомарное FIFO-списание товаров сделки со склада + автозаявки при дефиците
         await warehouseService.consumeDealItemsInTx(tx, tenantId, id, changedBy);
+        await syncWarehouseRealizationOnWonInTx(tx, tenantId, id, changedBy);
         for (const handler of dealWonHandlers) {
           Promise.resolve(handler({ tenantId, dealId: id })).catch(() => undefined);
         }

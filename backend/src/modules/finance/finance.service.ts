@@ -1363,27 +1363,77 @@ export class FinanceService {
       }
 
       for (const { order, worksTotal, partsTotal, fallbackAmount } of orderCalcs) {
-        if (splitMode && worksTotal > 0 && partsTotal > 0) {
-          const worksDesc = userNote
-            ? `${userNote} — работы (${order.ticket_number})`
-            : `Оплата работ по акту ${order.ticket_number}`;
-          const partsDesc = userNote
-            ? `${userNote} — запчасти (${order.ticket_number})`
-            : `Оплата запчастей по акту ${order.ticket_number}`;
-          await insertIncomeTx(worksTotal, worksCat, worksDesc, order);
-          await insertIncomeTx(partsTotal, partsCat, partsDesc, order);
-        } else if (worksTotal > 0 || partsTotal > 0) {
-          const amount = Math.round((worksTotal + partsTotal) * 100) / 100;
-          const cat = splitMode
-            ? worksTotal > 0
-              ? worksCat
-              : partsCat
-            : defaultCat;
-          const desc = userNote || `Оплата по акту ${order.ticket_number}`;
-          await insertIncomeTx(amount, cat, desc, order);
-        } else if (fallbackAmount > 0) {
-          const desc = userNote || `Оплата по акту ${order.ticket_number}`;
-          await insertIncomeTx(fallbackAmount, worksCat, desc, order);
+        const alreadyPaidRow = await tx.queryOne<{ paid: string }>(
+          `SELECT (
+             COALESCE((
+               SELECT SUM(t.amount)
+               FROM transactions t
+               WHERE t.tenant_id = $1 AND t.repair_order_id = $2 AND t.direction = 'income'
+             ), 0) +
+             COALESCE((
+               SELECT SUM(
+                 CASE
+                   WHEN EXISTS (
+                     SELECT 1 FROM invoice_item_allocations iia2
+                     WHERE iia2.tenant_id = $1 AND iia2.invoice_id = i.id AND iia2.repair_order_id = $2
+                   ) THEN (
+                     SELECT COALESCE(SUM(iia2.billed_amount), 0)
+                     FROM invoice_item_allocations iia2
+                     WHERE iia2.tenant_id = $1 AND iia2.invoice_id = i.id AND iia2.repair_order_id = $2
+                   )
+                   ELSE i.total
+                 END
+               )
+               FROM invoices i
+               WHERE i.tenant_id = $1
+                 AND i.deleted_at IS NULL
+                 AND i.status = 'paid'
+                 AND COALESCE(i.document_type, 'invoice') <> 'proposal'
+                 AND (
+                   i.repair_order_id = $2
+                   OR EXISTS (
+                     SELECT 1 FROM invoice_item_allocations iia
+                     WHERE iia.tenant_id = $1 AND iia.invoice_id = i.id AND iia.repair_order_id = $2
+                   )
+                 )
+                 AND NOT EXISTS (
+                   SELECT 1 FROM transactions t2
+                   WHERE t2.tenant_id = $1 AND t2.invoice_id = i.id AND t2.direction = 'income' AND t2.repair_order_id = $2
+                 )
+             ), 0)
+           )::text AS paid`,
+          [tenantId, order.id],
+        );
+        const alreadyPaid = Math.round(Number(alreadyPaidRow?.paid ?? 0) * 100) / 100;
+        const fullOrderTotal = Math.round((worksTotal + partsTotal + fallbackAmount) * 100) / 100;
+        const remainingToCharge = Math.max(0, Math.round((fullOrderTotal - alreadyPaid) * 100) / 100);
+
+        if (remainingToCharge > 0.01) {
+          const ratio = fullOrderTotal > 0 ? remainingToCharge / fullOrderTotal : 1;
+          const effWorks = Math.round(worksTotal * ratio * 100) / 100;
+          const effParts = Math.max(0, Math.round((remainingToCharge - effWorks) * 100) / 100);
+
+          if (splitMode && effWorks > 0 && effParts > 0) {
+            const worksDesc = userNote
+              ? `${userNote} — работы (${order.ticket_number})`
+              : `Оплата работ по акту ${order.ticket_number}`;
+            const partsDesc = userNote
+              ? `${userNote} — запчасти (${order.ticket_number})`
+              : `Оплата запчастей по акту ${order.ticket_number}`;
+            await insertIncomeTx(effWorks, worksCat, worksDesc, order);
+            await insertIncomeTx(effParts, partsCat, partsDesc, order);
+          } else if (worksTotal > 0 || partsTotal > 0) {
+            const cat = splitMode
+              ? worksTotal > 0
+                ? worksCat
+                : partsCat
+              : defaultCat;
+            const desc = userNote || `Оплата по акту ${order.ticket_number}`;
+            await insertIncomeTx(remainingToCharge, cat, desc, order);
+          } else if (fallbackAmount > 0) {
+            const desc = userNote || `Оплата по акту ${order.ticket_number}`;
+            await insertIncomeTx(remainingToCharge, worksCat, desc, order);
+          }
         }
 
         await tx.query(

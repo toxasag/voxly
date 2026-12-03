@@ -4846,6 +4846,12 @@ export class WarehouseService {
       return { consumedItemsCount: 0, purchaseRequestsCreated: 0 };
     }
 
+    const settingsRow = await tx.queryOne<{ allow_negative_stock: boolean }>(
+      `SELECT allow_negative_stock FROM warehouse_settings WHERE tenant_id = $1`,
+      [tenantId],
+    );
+    const allowNegativeStock = Boolean(settingsRow?.allow_negative_stock);
+
     let consumedItemsCount = 0;
     let purchaseRequestsCreated = 0;
 
@@ -4960,6 +4966,61 @@ export class WarehouseService {
       const totalConsumedCost = Math.round((alreadyConsumedCost + newlyConsumedCost) * 100) / 100;
 
       if (needed > 0) {
+        if (allowNegativeStock && item.item_id) {
+          const deficitCost = Math.round(needed * warehouseItemCostPrice * 100) / 100;
+          const totalCost = Math.round((totalConsumedCost + deficitCost) * 100) / 100;
+          const effectiveUnitCost =
+            totalQty > 0 ? Math.round((totalCost / totalQty) * 100) / 100 : warehouseItemCostPrice;
+
+          await tx.query(
+            `INSERT INTO warehouse_movements
+               (tenant_id, item_id, deal_id, deal_item_id, type, quantity, cost_price, description, created_by)
+             VALUES ($1, $2, $3, $4, 'write_off', $5, $6, $7, $8)`,
+            [
+              tenantId,
+              item.item_id,
+              dealId,
+              item.id,
+              needed,
+              warehouseItemCostPrice,
+              `Продажа по сделке «${dealRow.title}» (дефицит/продажа в минус: ${item.name})`,
+              userId,
+            ],
+          );
+
+          await tx.query(
+            `INSERT INTO deal_item_batch_allocations
+               (tenant_id, deal_id, deal_item_id, warehouse_item_id, batch_id, quantity, unit_cost, total_cost)
+             VALUES ($1, $2, $3, $4, NULL, $5, $6, $7)`,
+            [
+              tenantId,
+              dealId,
+              item.id,
+              item.item_id,
+              needed,
+              warehouseItemCostPrice,
+              deficitCost,
+            ],
+          );
+
+          await tx.query(
+            `UPDATE deal_items
+             SET cost_price = $1, cost_source = 'negative_stock', consumed_at = now(), updated_at = now()
+             WHERE tenant_id = $2 AND id = $3`,
+            [effectiveUnitCost, tenantId, item.id],
+          );
+
+          await tx.query(
+            `UPDATE warehouse_reservations
+             SET status = 'consumed', updated_at = now()
+             WHERE tenant_id = $1 AND deal_id = $2 AND item_id = $3 AND status = 'reserved'`,
+            [tenantId, dealId, item.item_id],
+          );
+
+          consumedItemsCount++;
+          continue;
+        }
+
         // Нехватка на складе (или товар вне каталога): создаём заявку на закупку на /warehouse, если активной ещё нет
         const existingReq = await tx.queryOne<{ id: string }>(
           `SELECT id
@@ -5016,6 +5077,14 @@ export class WarehouseService {
            WHERE tenant_id = $2 AND id = $3`,
           [effectiveUnitCost, tenantId, item.id],
         );
+        if (item.item_id) {
+          await tx.query(
+            `UPDATE warehouse_reservations
+             SET status = 'consumed', updated_at = now()
+             WHERE tenant_id = $1 AND deal_id = $2 AND item_id = $3 AND status = 'reserved'`,
+            [tenantId, dealId, item.item_id],
+          );
+        }
         consumedItemsCount++;
       }
     }

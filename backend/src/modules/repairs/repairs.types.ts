@@ -918,6 +918,10 @@ export interface DealActDTO {
   worksTotal: number;
   partsTotal: number;
   totalAmount: number;
+  paidAmount: number;
+  remainingAmount: number;
+  unbilledAmount: number;
+  sameDeal: boolean;
   isCurrent: boolean;
   createdAt: string;
 }

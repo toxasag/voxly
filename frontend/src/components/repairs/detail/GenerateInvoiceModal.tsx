@@ -109,16 +109,16 @@ export const GenerateInvoiceModal = memo(function GenerateInvoiceModal({
     if (open) {
       if (acts.length > 0) {
         const pricedActs = acts.filter((a) => a.totalAmount > 0);
-        const unpaidPricedIds = pricedActs
-          .filter((a) => a.paymentStatus !== "paid")
+        const unpaidSameDealIds = pricedActs
+          .filter((a) => a.sameDeal !== false && a.paymentStatus !== "paid")
           .map((a) => a.id);
         const currentIsPriced = pricedActs.some((a) => a.id === repairOrderId);
         setSelectedIds(
-          unpaidPricedIds.length > 0
-            ? unpaidPricedIds
+          unpaidSameDealIds.length > 0
+            ? unpaidSameDealIds
             : currentIsPriced
               ? [repairOrderId]
-              : pricedActs.map((a) => a.id),
+              : pricedActs.filter((a) => a.sameDeal !== false).map((a) => a.id),
         );
       } else {
         setSelectedIds([]);
@@ -178,7 +178,7 @@ export const GenerateInvoiceModal = memo(function GenerateInvoiceModal({
   const subtotal = useMemo(() => {
     return acts
       .filter((a) => selectedIds.includes(a.id))
-      .reduce((sum, a) => sum + a.totalAmount, 0);
+      .reduce((sum, a) => sum + (a.unbilledAmount ?? a.totalAmount), 0);
   }, [acts, selectedIds]);
 
   const vatRate = vatModeToRate(vatMode);
@@ -375,6 +375,16 @@ export const GenerateInvoiceModal = memo(function GenerateInvoiceModal({
                               <span className="text-xs font-semibold text-[#111111] font-mono">
                                 {act.ticketNumber}
                               </span>
+                              {act.isCurrent && (
+                                <span className="rounded bg-[#f0f0f0] px-1.5 py-0.5 text-[10px] font-medium text-[#666666]">
+                                  текущий
+                                </span>
+                              )}
+                              {act.sameDeal === false && (
+                                <span className="rounded border border-[#4a38f5]/20 bg-[#4a38f5]/5 px-1.5 py-0.5 text-[10px] font-medium text-[#4a38f5]">
+                                  Другая сделка клиента
+                                </span>
+                              )}
                               <span className="text-xs text-[#666666] truncate">
                                 {[act.equipmentType, act.equipmentBrand, act.equipmentModel]
                                   .filter(Boolean)
@@ -399,9 +409,16 @@ export const GenerateInvoiceModal = memo(function GenerateInvoiceModal({
                           </div>
                         </div>
 
-                        <span className={cn("text-xs font-semibold font-mono shrink-0", hasPrice ? "text-[#111111]" : "text-[#888888]")}>
-                          {formatCost(act.totalAmount)}
-                        </span>
+                        <div className="text-right shrink-0">
+                          <span className={cn("text-xs font-semibold font-mono block", hasPrice ? "text-[#111111]" : "text-[#888888]")}>
+                            {formatCost(act.unbilledAmount ?? act.totalAmount)}
+                          </span>
+                          {act.unbilledAmount !== undefined && act.unbilledAmount < act.totalAmount && (
+                            <span className="text-[10px] font-mono text-[#888888]">
+                              из {formatCost(act.totalAmount)}
+                            </span>
+                          )}
+                        </div>
                       </label>
                     );
                   })}

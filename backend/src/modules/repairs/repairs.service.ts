@@ -1,5 +1,8 @@
 import { nullIfBlank } from "../../lib/string.utils.js";
-import { recalculateRepairPaymentStatus } from "../finance/invoice-allocations.service.js";
+import {
+  getUnbilledRepairItemsForOrders,
+  recalculateRepairPaymentStatus,
+} from "../finance/invoice-allocations.service.js";
 import {
   appendExcludedIdsCondition,
   buildSortOrderBy,
@@ -4102,8 +4105,15 @@ export class RepairsService {
     const currentOrder = await queryOne<{
       id: string;
       deal_id: string | null;
+      customer_id: string | null;
+      company_id: string | null;
     }>(
-      `SELECT id, deal_id FROM repair_orders WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL`,
+      `SELECT ro.id, ro.deal_id, ro.customer_id,
+              COALESCE(d.company_id, ct.company_id) AS company_id
+       FROM repair_orders ro
+       LEFT JOIN deals d ON d.id = ro.deal_id AND d.tenant_id = ro.tenant_id AND d.deleted_at IS NULL
+       LEFT JOIN contacts ct ON ct.id = ro.customer_id AND ct.tenant_id = ro.tenant_id
+       WHERE ro.tenant_id = $1 AND ro.id = $2 AND ro.deleted_at IS NULL`,
       [tenantId, repairOrderId],
     );
 
@@ -4111,7 +4121,7 @@ export class RepairsService {
       throw new NotFoundError("Repair order not found");
     }
 
-    let rows: {
+    const rows = await query<{
       id: string;
       ticket_number: string;
       deal_id: string | null;
@@ -4127,28 +4137,48 @@ export class RepairsService {
       estimated_cost: number | string;
       final_cost: number | string | null;
       created_at: Date | string;
-    }[];
+    }>(
+      `SELECT DISTINCT ON (ro.id)
+              ro.id, ro.ticket_number, ro.deal_id, ro.customer_id, ro.customer_name, ro.customer_phone,
+              ro.equipment_type, ro.equipment_brand, ro.equipment_model, ro.equipment_serial,
+              ro.status, ro.payment_status, ro.estimated_cost, ro.final_cost, ro.created_at
+       FROM repair_orders ro
+       LEFT JOIN deals d ON d.id = ro.deal_id AND d.tenant_id = ro.tenant_id AND d.deleted_at IS NULL
+       LEFT JOIN contacts ct ON ct.id = ro.customer_id AND ct.tenant_id = ro.tenant_id
+       WHERE ro.tenant_id = $1
+         AND ro.deleted_at IS NULL
+         AND (
+           ro.id = $2
+           OR ($3::uuid IS NOT NULL AND ro.deal_id = $3)
+           OR (
+             ro.status <> 'rejected'
+             AND ro.payment_status <> 'paid'
+             AND (
+               ($4::uuid IS NOT NULL AND ro.customer_id = $4)
+               OR ($5::uuid IS NOT NULL AND COALESCE(d.company_id, ct.company_id) = $5)
+             )
+           )
+         )
+       ORDER BY ro.id, ro.created_at ASC`,
+      [
+        tenantId,
+        repairOrderId,
+        currentOrder.deal_id,
+        currentOrder.customer_id,
+        currentOrder.company_id,
+      ],
+    );
 
-    if (currentOrder.deal_id) {
-      rows = await query(
-        `SELECT id, ticket_number, deal_id, customer_id, customer_name, customer_phone,
-                equipment_type, equipment_brand, equipment_model, equipment_serial,
-                status, payment_status, estimated_cost, final_cost, created_at
-         FROM repair_orders
-         WHERE tenant_id = $1 AND deal_id = $2 AND deleted_at IS NULL
-         ORDER BY created_at ASC`,
-        [tenantId, currentOrder.deal_id],
-      );
-    } else {
-      rows = await query(
-        `SELECT id, ticket_number, deal_id, customer_id, customer_name, customer_phone,
-                equipment_type, equipment_brand, equipment_model, equipment_serial,
-                status, payment_status, estimated_cost, final_cost, created_at
-         FROM repair_orders
-         WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL`,
-        [tenantId, repairOrderId],
-      );
-    }
+    rows.sort((a, b) => {
+      const aSameDeal =
+        a.id === repairOrderId ||
+        (currentOrder.deal_id !== null && a.deal_id === currentOrder.deal_id);
+      const bSameDeal =
+        b.id === repairOrderId ||
+        (currentOrder.deal_id !== null && b.deal_id === currentOrder.deal_id);
+      if (aSameDeal !== bSameDeal) return aSameDeal ? -1 : 1;
+      return new Date(a.created_at).getTime() - new Date(b.created_at).getTime();
+    });
 
     const orderIds = rows.map((r) => r.id);
     const worksTotals = await query<{ repair_order_id: string; total: string }>(
@@ -4165,6 +4195,14 @@ export class RepairsService {
        GROUP BY repair_order_id`,
       [tenantId, orderIds],
     );
+    const paidRows = await query<{ repair_order_id: string; paid_amount: string }>(
+      `SELECT ro.id AS repair_order_id,
+              ${REPAIR_PAID_AMOUNT_CALC}::text AS paid_amount
+       FROM repair_orders ro
+       WHERE ro.tenant_id = $1 AND ro.id = ANY($2)`,
+      [tenantId, orderIds],
+    );
+    const { unbilledByOrder } = await getUnbilledRepairItemsForOrders(tenantId, orderIds);
 
     const worksMap = new Map<string, number>();
     for (const w of worksTotals) {
@@ -4174,6 +4212,10 @@ export class RepairsService {
     for (const p of partsTotals) {
       partsMap.set(p.repair_order_id, Number(p.total));
     }
+    const paidMap = new Map<string, number>();
+    for (const p of paidRows) {
+      paidMap.set(p.repair_order_id, Math.round(Number(p.paid_amount || 0) * 100) / 100);
+    }
 
     return rows.map((r) => {
       const worksTotal = worksMap.get(r.id) ?? 0;
@@ -4182,6 +4224,12 @@ export class RepairsService {
       if (totalAmount === 0) {
         totalAmount = Number(r.final_cost ?? r.estimated_cost ?? 0);
       }
+      const paidAmount = paidMap.get(r.id) ?? 0;
+      const remainingAmount = Math.max(0, Math.round((totalAmount - paidAmount) * 100) / 100);
+      const unbilledAmount = Math.round((unbilledByOrder.get(r.id) ?? totalAmount) * 100) / 100;
+      const sameDeal =
+        r.id === repairOrderId ||
+        (currentOrder.deal_id !== null && r.deal_id === currentOrder.deal_id);
       return {
         id: r.id,
         ticketNumber: r.ticket_number,
@@ -4197,6 +4245,10 @@ export class RepairsService {
         worksTotal,
         partsTotal,
         totalAmount,
+        paidAmount,
+        remainingAmount,
+        unbilledAmount,
+        sameDeal,
         isCurrent: r.id === repairOrderId,
         createdAt: toIso(r.created_at),
       };
