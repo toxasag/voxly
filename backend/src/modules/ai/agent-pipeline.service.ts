@@ -22,6 +22,7 @@ import {
   getChannelLimit,
 } from "./message-refiner.service.js";
 import { detectMessageLanguage } from "./language-detector.js";
+import { analyzeDialogueState } from "./dialogue-guards.js";
 
 // ---------------------------------------------------------------------------
 // Пайплайн ответа агента на входящее сообщение клиента.
@@ -692,11 +693,34 @@ export class AgentPipelineService {
         pageTitle: effectivePageContext.pageTitle,
       });
 
+      const dialogueState = analyzeDialogueState({
+        history: conversationHistory.map((m) => ({
+          direction: m.role === "user" ? "inbound" : "outbound",
+          content: m.content,
+        })),
+        incomingText: effectiveUserText,
+        consultantName: effectiveConsultantName,
+        hasKnownPhone,
+        channelType: input.channelType,
+      });
+
+      // На 4-й+ подряд попытке троллинга/инъекции молчим, чтобы не тратить токены и не кормить тролля
+      if (dialogueState.isCurrentTrollOrInjection && dialogueState.priorTrollTurns >= 3) {
+        return { kind: "agent_paused" };
+      }
+
       // Собираем сообщения для чат-модели с поддержкой роли system для переключения языка
       const chatMessages: Array<{ role: "system" | "user" | "assistant"; content: string }> = [
         { role: "system", content: systemPrompt },
         ...conversationHistory,
       ];
+
+      if (dialogueState.systemDirectives.length > 0) {
+        chatMessages.push({
+          role: "system",
+          content: dialogueState.systemDirectives.join("\n"),
+        });
+      }
 
       // Динамический переключатель языка при смене языка в ходе диалога:
       // Если клиент переключился на другой язык относительно предыдущей истории,

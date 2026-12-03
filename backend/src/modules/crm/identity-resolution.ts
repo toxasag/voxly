@@ -328,7 +328,71 @@ const STOP_WORDS_SET = new Set([
   "system",
   "менеджер",
   "manager",
+  // Частые слова из реплик, ошибочно попадавшие в имя
+  "около",
+  "больше",
+  "меньше",
+  "насколько",
+  "сколько",
+  "ведь",
+  "брала",
+  "брал",
+  "долг",
+  "долги",
+  "кредит",
+  "займ",
+  "принесу",
+  "можно",
+  "можна",
+  "сама",
+  "сам",
+  "один",
+  "одна",
+  "сотрудник",
+  "пенсионер",
+  "пенсионерка",
+  "работающий",
+  "работающая",
+  "мне",
+  "меня",
+  "тебя",
+  "себя",
+  "живу",
+  "частная",
+  "покупка",
+  "вроде",
+  "точечной",
+  "ем",
+  "нормально",
+  "точно",
+  "консультируюсь",
+  "воспитываю",
+  "мфц",
+  "если",
+  "пока",
+  "pak",
+  "hello",
+  "hi",
+  "hey",
 ]);
+
+const NON_NAME_SUFFIX_RE =
+  /(?:ться|тись|ешь|ёшь|ишь|ете|ёте|ите|уют|юют|ать|ять|еть|ить|уть|оть|ыть|ала|яла|ела|ила|али|яли|ели|или|ого|его|ому|ему|ыми|ими|ую|юю|ая|яя|ое|ее|ые|ие)$/i;
+
+const KNOWN_SAFE_NAMES = new Set(Object.values(LATIN_TO_CYRILLIC_NAMES).map((n) => n.toLowerCase()));
+
+/**
+ * Отсекает явные не-имена (глаголы, прилагательные, наречия, местоимения, числительные)
+ * при эвристическом разборе текста и проверке плейсхолдеров.
+ */
+export function isLikelyNonNameWord(word: string | null | undefined): boolean {
+  const w = (word ?? "").trim().toLowerCase();
+  if (!w) return true;
+  if (STOP_WORDS_SET.has(w)) return true;
+  if (KNOWN_SAFE_NAMES.has(w)) return false;
+  if (NON_NAME_SUFFIX_RE.test(w) && w.length >= 4) return true;
+  return false;
+}
 
 /**
  * Проверяет, является ли имя контакта плейсхолдером/заглушкой:
@@ -343,7 +407,7 @@ export function isPlaceholderName(
   const full = `${f} ${l}`.trim();
 
   if (full.length === 0) return true;
-  if (STOP_WORDS_SET.has(f) || STOP_WORDS_SET.has(full)) return true;
+  if (STOP_WORDS_SET.has(f) || STOP_WORDS_SET.has(full) || isLikelyNonNameWord(f)) return true;
   if (
     full === "клиент" ||
     full === "client" ||
@@ -485,18 +549,24 @@ export function extractNameFromText(text: string | null | undefined): {
     }
   }
 
-  // 4. «Я [Имя] [Фамилия]» или «Это [Имя] [Фамилия]» в начале предложения
+  // 4. «Я [Имя] [Фамилия]» в начале предложения (без «это», т.к. «это вроде...» — не представление)
   const iAmMatch = text.match(
-    /(?:^|[.!?\n]\s*)(?:я|это)\s+([А-ЯЁ][а-яё]+)(?:\s+([А-ЯЁ][а-яё]+))?(?:[,\.\s]|$)/i,
+    /(?:^|[.!?\n]\s*)я\s+([А-ЯЁ][а-яё]+)(?:\s+([А-ЯЁ][а-яё]+))?(?:[,\.\s]|$)/i,
   );
   if (iAmMatch && iAmMatch[1]) {
     const rawFirst = iAmMatch[1].trim();
-    if (!stopWords.has(rawFirst.toLowerCase()) && rawFirst.length >= 2) {
+    if (!stopWords.has(rawFirst.toLowerCase()) && !isLikelyNonNameWord(rawFirst) && rawFirst.length >= 2) {
       const firstName = rawFirst.charAt(0).toUpperCase() + rawFirst.slice(1).toLowerCase();
       let lastName: string | undefined;
       if (iAmMatch[2]) {
         const rawLast = iAmMatch[2].trim();
-        if (!stopWords.has(rawLast.toLowerCase()) && rawLast.length >= 2) {
+        const isLastCapitalized = /^[А-ЯЁ]/.test(rawLast);
+        if (
+          isLastCapitalized &&
+          !stopWords.has(rawLast.toLowerCase()) &&
+          !isLikelyNonNameWord(rawLast) &&
+          rawLast.length >= 2
+        ) {
           lastName = rawLast.charAt(0).toUpperCase() + rawLast.slice(1).toLowerCase();
         }
       }
