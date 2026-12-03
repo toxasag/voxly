@@ -1442,6 +1442,7 @@ export class DealsService {
                read_at = COALESCE(read_at, now()),
                delivered_at = COALESCE(delivered_at, now())
            WHERE tenant_id = $1 AND deal_id = $2
+             AND direction = 'inbound'
              AND delivery_status != 'read'
            RETURNING id, deal_id`,
           [tenantId, options.dealId],
@@ -1454,6 +1455,7 @@ export class DealsService {
                delivered_at = COALESCE(delivered_at, now())
            FROM deals d
            WHERE m.tenant_id = $1 AND d.id = m.deal_id AND d.contact_id = $2
+             AND m.direction = 'inbound'
              AND m.delivery_status != 'read'
            RETURNING m.id, m.deal_id`,
           [tenantId, options.contactId],
