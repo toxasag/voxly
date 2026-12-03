@@ -359,7 +359,8 @@ export default function AdminTenantsPage() {
         t.slug === "voxly" ||
         t.id === "c0000000-0000-0000-0000-000000000001";
       const isPartner =
-        (t.is_partner || t.tenant_type === "partner") && !isPlatformRoot;
+        (t.is_partner || t.tenant_type === "partner" || t.tenant_type === "subpartner") &&
+        !isPlatformRoot;
       const hasParentPartner =
         Boolean(t.parent_tenant_id || t.owner_partner_id) &&
         t.parent_tenant_id !== "c0000000-0000-0000-0000-000000000001" &&
@@ -402,12 +403,14 @@ export default function AdminTenantsPage() {
     });
   }, [tenants, search, typeFilter, statusFilter, planFilter, nicheFilter, adoptionFilter]);
 
-  // Иерархическое дерево: Платформа, Партнёры и их клиенты
+  // Иерархическое дерево: Платформа, Партнёры, Субпартнёры и их клиенты
   interface HierarchyItem {
     tenant: AdminTenantDTO;
     isPartner: boolean;
+    isSubPartner: boolean;
     isPlatformRoot: boolean;
     isSubClient: boolean;
+    depth: number;
     parentPartner?: AdminTenantDTO | null;
     parentPartnerName?: string | null;
     childCount?: number;
@@ -423,42 +426,84 @@ export default function AdminTenantsPage() {
     const isPlatformRootTenant = (t: AdminTenantDTO) =>
       isVoxlyIdOrSlug(t.id) || isVoxlyIdOrSlug(t.slug);
 
+    const isPartnerRole = (t: AdminTenantDTO) =>
+      Boolean(t.is_partner || t.tenant_type === "partner" || t.tenant_type === "subpartner");
+
     let platformRootTenant: AdminTenantDTO | null = null;
     const partners: AdminTenantDTO[] = [];
     const directClients: AdminTenantDTO[] = [];
     const childrenByParentId = new Map<string, AdminTenantDTO[]>();
 
     for (const t of filteredTenants) {
+      const parentId = t.parent_tenant_id || t.owner_partner_id;
+      const hasKnownParent =
+        Boolean(parentId) &&
+        (tenantMap.has(parentId!) ||
+          Boolean(t.parent_tenant_name) ||
+          isVoxlyIdOrSlug(parentId) ||
+          t.parent_tenant_slug === "voxly");
+
       if (isPlatformRootTenant(t)) {
         platformRootTenant = t;
-      } else if (t.is_partner || t.tenant_type === "partner") {
+      } else if (t.tenant_type === "subpartner" && hasKnownParent && parentId) {
+        const list = childrenByParentId.get(parentId) || [];
+        list.push(t);
+        childrenByParentId.set(parentId, list);
+      } else if (isPartnerRole(t) && (!hasKnownParent || t.tenant_type === "partner")) {
         partners.push(t);
+      } else if (hasKnownParent && parentId) {
+        const list = childrenByParentId.get(parentId) || [];
+        list.push(t);
+        childrenByParentId.set(parentId, list);
       } else {
-        const parentId = t.parent_tenant_id || t.owner_partner_id;
-        if (
-          parentId &&
-          (tenantMap.has(parentId) ||
-            t.parent_tenant_name ||
-            isVoxlyIdOrSlug(parentId) ||
-            t.parent_tenant_slug === "voxly")
-        ) {
-          const list = childrenByParentId.get(parentId) || [];
-          list.push(t);
-          childrenByParentId.set(parentId, list);
-        } else {
-          directClients.push(t);
-        }
+        directClients.push(t);
       }
     }
 
     const result: HierarchyItem[] = [];
+    const visited = new Set<string>();
+
+    const countDirectChildren = (parentId: string): number =>
+      tenants.filter(
+        (t) =>
+          (t.parent_tenant_id === parentId || t.owner_partner_id === parentId) &&
+          t.id !== parentId,
+      ).length;
+
+    const appendChildren = (
+      parentId: string,
+      parentTenant: AdminTenantDTO | null,
+      parentName: string | null | undefined,
+      depth: number,
+    ) => {
+      const children = childrenByParentId.get(parentId) || [];
+      for (const child of children) {
+        if (visited.has(child.id)) continue;
+        visited.add(child.id);
+
+        const childIsPartner = isPartnerRole(child);
+        const childIsSubPartner = child.tenant_type === "subpartner" || childIsPartner;
+        const childCount = countDirectChildren(child.id);
+
+        result.push({
+          tenant: child,
+          isPartner: childIsPartner,
+          isSubPartner: childIsSubPartner,
+          isPlatformRoot: false,
+          isSubClient: !childIsPartner,
+          depth,
+          parentPartner: parentTenant,
+          parentPartnerName: parentName ?? child.parent_tenant_name ?? null,
+          childCount,
+        });
+
+        appendChildren(child.id, child, child.name, depth + 1);
+      }
+    };
 
     // 1. Корневая платформа Voxly и её дочерние клиенты/порталы (MPRO и др.)
     if (platformRootTenant) {
-      const rootChildren =
-        childrenByParentId.get(platformRootTenant.id) ||
-        childrenByParentId.get("c0000000-0000-0000-0000-000000000001") ||
-        [];
+      visited.add(platformRootTenant.id);
       const totalRootChildrenCount = tenants.filter(
         (t) =>
           (t.parent_tenant_id === platformRootTenant!.id ||
@@ -472,89 +517,83 @@ export default function AdminTenantsPage() {
       result.push({
         tenant: platformRootTenant,
         isPartner: false,
+        isSubPartner: false,
         isPlatformRoot: true,
         isSubClient: false,
+        depth: 0,
         parentPartner: null,
         childCount: totalRootChildrenCount,
       });
 
-      for (const child of rootChildren) {
-        result.push({
-          tenant: child,
-          isPartner: false,
-          isPlatformRoot: false,
-          isSubClient: true,
-          parentPartner: platformRootTenant,
-          parentPartnerName: platformRootTenant.name,
-        });
+      appendChildren(platformRootTenant.id, platformRootTenant, platformRootTenant.name, 1);
+      if (platformRootTenant.id !== "c0000000-0000-0000-0000-000000000001") {
+        appendChildren(
+          "c0000000-0000-0000-0000-000000000001",
+          platformRootTenant,
+          platformRootTenant.name,
+          1,
+        );
       }
     }
 
-    // 2. Внешние партнёры платформы (ЭЛЕРОН и др.) и их суб-клиенты
+    // 2. Внешние корневые партнёры платформы и их субпартнёры/клиенты
     for (const partner of partners) {
-      const children = childrenByParentId.get(partner.id) || [];
-      const totalChildrenCount = tenants.filter(
-        (t) =>
-          (t.parent_tenant_id === partner.id || t.owner_partner_id === partner.id) &&
-          t.id !== partner.id,
-      ).length;
+      if (visited.has(partner.id)) continue;
+      visited.add(partner.id);
 
       result.push({
         tenant: partner,
         isPartner: true,
+        isSubPartner: false,
         isPlatformRoot: false,
         isSubClient: false,
+        depth: 0,
         parentPartner: null,
-        childCount: totalChildrenCount,
+        childCount: countDirectChildren(partner.id),
       });
 
-      for (const child of children) {
-        result.push({
-          tenant: child,
-          isPartner: false,
-          isPlatformRoot: false,
-          isSubClient: true,
-          parentPartner: partner,
-          parentPartnerName: partner.name,
-        });
-      }
+      appendChildren(partner.id, partner, partner.name, 1);
     }
 
-    // 3. Дочерние клиенты, чей родитель был скрыт фильтром (по поиску, нише или статусу)
+    // 3. Дочерние тенанты, чей родитель был скрыт фильтром (по поиску, нише или статусу)
     for (const [parentId, children] of childrenByParentId.entries()) {
-      const parentIsRoot =
-        platformRootTenant &&
-        (parentId === platformRootTenant.id || isVoxlyIdOrSlug(parentId));
-      const parentIsPartner = partners.some((p) => p.id === parentId);
+      const parent = tenantMap.get(parentId) ?? null;
+      const parentName =
+        parent?.name ??
+        (isVoxlyIdOrSlug(parentId) ? "Voxly Platform" : children[0]?.parent_tenant_name);
 
-      if (!parentIsRoot && !parentIsPartner) {
-        const parent = tenantMap.get(parentId);
-        const parentName =
-          parent?.name ??
-          (isVoxlyIdOrSlug(parentId)
-            ? "Voxly Platform"
-            : children[0]?.parent_tenant_name);
+      for (const child of children) {
+        if (visited.has(child.id)) continue;
+        visited.add(child.id);
+        const childIsPartner = isPartnerRole(child);
 
-        for (const child of children) {
-          result.push({
-            tenant: child,
-            isPartner: false,
-            isPlatformRoot: false,
-            isSubClient: true,
-            parentPartner: parent ?? null,
-            parentPartnerName: parentName,
-          });
-        }
+        result.push({
+          tenant: child,
+          isPartner: childIsPartner,
+          isSubPartner: child.tenant_type === "subpartner" || childIsPartner,
+          isPlatformRoot: false,
+          isSubClient: !childIsPartner,
+          depth: 1,
+          parentPartner: parent,
+          parentPartnerName: parentName ?? null,
+          childCount: countDirectChildren(child.id),
+        });
+
+        appendChildren(child.id, child, child.name, 2);
       }
     }
 
     // 4. Прямые независимые клиенты без родителя (remtoua и др.)
     for (const client of directClients) {
+      if (visited.has(client.id)) continue;
+      visited.add(client.id);
       result.push({
         tenant: client,
         isPartner: false,
+        isSubPartner: false,
         isPlatformRoot: false,
         isSubClient: false,
+        depth: 0,
         parentPartner: null,
       });
     }
@@ -908,7 +947,8 @@ export default function AdminTenantsPage() {
                     item.isPlatformRoot ||
                     tenant.slug === "voxly" ||
                     tenant.id === "c0000000-0000-0000-0000-000000000001";
-                  const isRootPartner = item.isPartner && !isPlatformRoot;
+                  const isRootPartner = item.isPartner && !item.isSubPartner && !isPlatformRoot;
+                  const isSubPartner = item.isSubPartner && !isPlatformRoot;
                   const isSubClient = item.isSubClient;
                   const hasCustomPrice = tenant.custom_price_rubles !== null;
                   const isFree = tenant.custom_price_rubles === 0;
@@ -930,9 +970,11 @@ export default function AdminTenantsPage() {
                           ? "bg-[#f8faff] hover:bg-[#f0f4ff]/80 border-l-3 border-l-sky-500"
                           : isRootPartner
                             ? "bg-[#fafbff]/80 hover:bg-[#f0f4ff]/70 border-l-3 border-l-[#4a38f5]"
-                            : isSubClient
-                              ? "bg-[#fafafa]/50 hover:bg-[#fafafa]"
-                              : "hover:bg-[#fafafa]",
+                            : isSubPartner
+                              ? "bg-[#f8f7ff]/70 hover:bg-[#f0f4ff]/60 border-l-2 border-l-indigo-300"
+                              : isSubClient
+                                ? "bg-[#fafafa]/50 hover:bg-[#fafafa]"
+                                : "hover:bg-[#fafafa]",
                       )}
                     >
                       {/* Компания, ниша, контакты владельца */}
@@ -1017,8 +1059,67 @@ export default function AdminTenantsPage() {
                               )}
                             </div>
                           </div>
+                        ) : isSubPartner ? (
+                          <div
+                            className={cn(
+                              "flex items-start gap-2",
+                              item.depth >= 2 ? "pl-12" : "pl-6",
+                            )}
+                          >
+                            <div className="pt-1 shrink-0 text-[#888888]">
+                              <CornerDownRight className="h-4 w-4 text-indigo-400" />
+                            </div>
+                            <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] border border-indigo-200 bg-indigo-50 text-indigo-700">
+                              <Briefcase className="h-3.5 w-3.5" />
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="font-semibold text-xs text-[#111111]">{tenant.name}</span>
+                                <span className="inline-flex items-center gap-1 rounded-[4px] border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700">
+                                  <Briefcase className="h-2.5 w-2.5" />
+                                  Субпартнёр{item.parentPartnerName ? ` (${item.parentPartnerName})` : ""}
+                                </span>
+                                {item.childCount !== undefined && item.childCount > 0 && (
+                                  <span className="inline-flex items-center gap-1 rounded-[4px] border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-700 shadow-2xs">
+                                    <Users className="h-2.5 w-2.5 text-slate-500" />
+                                    {item.childCount}{" "}
+                                    {item.childCount === 1
+                                      ? "клиент"
+                                      : item.childCount < 5
+                                        ? "клиента"
+                                        : "клиентов"}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="mt-0.5 flex items-center gap-2 text-[11px] text-[#666666]">
+                                {tenant.slug && (
+                                  <span className="font-mono text-[#888888]">
+                                    {tenant.slug}.getvoxly.ru
+                                  </span>
+                                )}
+                                {tenant.business_niche && (
+                                  <span className="inline-flex items-center rounded-[4px] bg-[#4a38f5]/10 px-1.5 py-0.2 text-[10px] font-medium text-[#4a38f5]">
+                                    {tenant.business_niche}
+                                  </span>
+                                )}
+                              </div>
+                              {(tenant.owner_email || tenant.owner_name) && (
+                                <div className="mt-1 flex items-center gap-2 text-[11px] text-[#666666]">
+                                  {tenant.owner_name && <span>{tenant.owner_name}</span>}
+                                  {tenant.owner_email && (
+                                    <span className="text-[#888888]">({tenant.owner_email})</span>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          </div>
                         ) : isSubClient ? (
-                          <div className="pl-6 flex items-start gap-2">
+                          <div
+                            className={cn(
+                              "flex items-start gap-2",
+                              item.depth >= 2 ? "pl-12" : "pl-6",
+                            )}
+                          >
                             <div className="pt-0.5 shrink-0 text-[#888888]">
                               <CornerDownRight className="h-4 w-4 text-[#888888]" />
                             </div>

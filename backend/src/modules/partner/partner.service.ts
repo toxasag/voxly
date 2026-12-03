@@ -19,6 +19,8 @@ interface TenantRow {
   slug: string;
   plan: string;
   status: string;
+  is_partner?: boolean;
+  tenant_type?: string | null;
   parent_tenant_id: string | null;
   auth_settings: AuthSettings;
   custom_pricing: Record<string, unknown> | null;
@@ -274,7 +276,7 @@ export class PartnerService {
          JOIN tenant_tree tt ON (t.parent_tenant_id = tt.id OR t.owner_partner_id = tt.id)
          WHERE tt.depth < 20 AND t.id <> tt.id
        )
-       SELECT t.id, t.name, t.slug, t.plan, t.status, t.parent_tenant_id,
+       SELECT t.id, t.name, t.slug, t.plan, t.status, t.is_partner, t.tenant_type, t.parent_tenant_id,
               t.auth_settings, t.custom_pricing, t.custom_price_rubles,
               t.created_at, t.updated_at,
               (SELECT count(*) FROM users u WHERE u.tenant_id = t.id AND u.deleted_at IS NULL)::int AS users_count,
@@ -303,6 +305,8 @@ export class PartnerService {
       slug: r.slug,
       plan: r.plan,
       status: r.status,
+      is_partner: Boolean(r.is_partner || r.tenant_type === "partner" || r.tenant_type === "subpartner"),
+      tenant_type: r.tenant_type ?? (r.is_partner ? "partner" : "client"),
       parent_tenant_id: r.parent_tenant_id,
       auth_settings: r.auth_settings ?? {
         require_telegram_auth: false,
@@ -336,11 +340,11 @@ export class PartnerService {
     isPlatformOwner = false,
   ): Promise<PartnerChildTenantDTO> {
     const tenant = await queryOne<TenantRow>(
-      `SELECT t.id, t.name, t.slug, t.plan, t.status, t.parent_tenant_id,
+      `SELECT t.id, t.name, t.slug, t.plan, t.status, t.is_partner, t.tenant_type, t.parent_tenant_id,
               t.auth_settings, t.custom_pricing, t.custom_price_rubles,
               t.created_at, t.updated_at
        FROM tenants t
-       WHERE t.id = $1 AND ($2 = true OR t.parent_tenant_id = $3 OR t.owner_partner_id = $3)`,
+       WHERE t.id = $1 AND ($2 = true OR is_tenant_descendant($3, t.id))`,
       [targetTenantId, isPlatformOwner, parentTenantId],
     );
 

@@ -60,6 +60,8 @@ export interface PartnerChildTenantDTO {
   slug: string;
   plan: string;
   status: string;
+  is_partner?: boolean;
+  tenant_type?: string;
   parent_tenant_id: string | null;
   auth_settings: AuthSettings;
   custom_pricing: Record<string, unknown> | null;

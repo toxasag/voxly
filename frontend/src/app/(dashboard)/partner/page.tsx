@@ -132,6 +132,7 @@ export default function PartnerPage() {
   }
 
   const list = childTenants ?? [];
+  const tenantById = new Map(list.map((t) => [t.id, t]));
   const filteredList = list.filter((item) => {
     if (!search.trim()) return true;
     const query = search.toLowerCase();
@@ -142,6 +143,45 @@ export default function PartnerPage() {
       (item.admin?.name || "").toLowerCase().includes(query)
     );
   });
+
+  // Сортируем в дерево: прямые потомки текущего партнёра, затем их дочерние клиенты (2-й уровень и глубже)
+  const orderedList = (() => {
+    const currentTenantId = tenant?.tenantId;
+    const filteredIds = new Set(filteredList.map((i) => i.id));
+    const childrenByParent = new Map<string, PartnerChildTenantDTO[]>();
+    const roots: PartnerChildTenantDTO[] = [];
+
+    for (const item of filteredList) {
+      const parentId = item.parent_tenant_id;
+      if (parentId && parentId !== currentTenantId && filteredIds.has(parentId)) {
+        const arr = childrenByParent.get(parentId) ?? [];
+        arr.push(item);
+        childrenByParent.set(parentId, arr);
+      } else {
+        roots.push(item);
+      }
+    }
+
+    const result: Array<{ item: PartnerChildTenantDTO; depth: number; parentName?: string }> = [];
+    const visited = new Set<string>();
+    const walk = (node: PartnerChildTenantDTO, depth: number, parentName?: string) => {
+      if (visited.has(node.id)) return;
+      visited.add(node.id);
+      result.push({ item: node, depth, parentName });
+      for (const child of childrenByParent.get(node.id) ?? []) {
+        walk(child, depth + 1, node.name);
+      }
+    };
+
+    for (const root of roots) {
+      const directParent =
+        root.parent_tenant_id && root.parent_tenant_id !== currentTenantId
+          ? tenantById.get(root.parent_tenant_id)?.name
+          : undefined;
+      walk(root, directParent ? 1 : 0, directParent);
+    }
+    return result;
+  })();
 
   const totalClients = list.length;
   const activeClients = list.filter((t) => t.status === "active").length;
@@ -282,22 +322,41 @@ export default function PartnerPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#f0f0f0] text-[13px]">
-                  {filteredList.map((client) => {
+                  {orderedList.map(({ item: client, depth, parentName }) => {
                     const isEntering = impersonatingId === client.id;
+                    const isSubPartner =
+                      client.is_partner === true ||
+                      client.tenant_type === "subpartner" ||
+                      client.tenant_type === "partner";
                     return (
                       <tr
                         key={client.id}
                         className="transition-colors hover:bg-black/[0.02]"
                       >
                         <td className="px-4 py-3">
-                          <div className="flex items-center gap-2.5">
+                          <div
+                            className="flex items-center gap-2.5"
+                            style={depth > 0 ? { paddingLeft: `${depth * 20}px` } : undefined}
+                          >
                             <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] bg-black/[0.06] text-xs font-semibold text-[#111111]">
                               {client.name.charAt(0)}
                             </div>
                             <div className="min-w-0">
-                              <span className="block font-medium text-[#111111] truncate">
-                                {client.name}
-                              </span>
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="font-medium text-[#111111] truncate">
+                                  {client.name}
+                                </span>
+                                {isSubPartner && (
+                                  <span className="rounded-[4px] border border-[#4a38f5]/30 bg-[#4a38f5]/10 px-1.5 py-0.5 text-[10px] font-semibold text-[#4a38f5]">
+                                    Субпартнёр
+                                  </span>
+                                )}
+                                {parentName && (
+                                  <span className="rounded-[4px] border border-[#e5e5e5] bg-[#fafafa] px-1.5 py-0.5 text-[10px] text-[#666666]">
+                                    от {parentName}
+                                  </span>
+                                )}
+                              </div>
                               <a
                                 href={`https://${client.slug}.getvoxly.ru`}
                                 target="_blank"

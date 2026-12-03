@@ -2196,3 +2196,11 @@
 - **Что изменено:**
   - `backend/src/modules/warehouse/warehouse.service.ts`: удалены оба некорректных `UPDATE warehouse_reservations ... WHERE deal_id = $2` из `consumeDealItemsInTx`.
 - **Верификация:** `tsc --noEmit` (backend + frontend) — без деплоя на прод.
+
+### 2026-12-03 — Поддержка субпартнёров (`subpartner`) и 2-уровневой иерархии `partner → subpartner → client`
+- **Первопричина:** В БД (`0108_partner_multilevel_hierarchy_and_tenants.sql`) уже существовали `tenant_type = 'subpartner'` и `is_tenant_descendant`, а `/partner` и `/auth/impersonate` уже работали рекурсивно, но `PATCH /api/v1/admin/tenants/:id` и `TenantManageModal.tsx` поддерживали только `partner` и `client` и принудительно сбрасывали `parent_tenant_id = NULL` для партнёров. `PartnerService.updateAuthSettings` проверял только 1 уровень иерархии.
+- **Что изменено:**
+  - `backend/src/modules/admin/admin.types.ts`, `admin-tenants.routes.ts`: добавлен `tenant_type: "subpartner"` с сохранением `is_partner = true` и `parent_tenant_id`/`owner_partner_id`, добавлена защита от циклических связей через `is_tenant_descendant`.
+  - `backend/src/modules/partner/partner.types.ts`, `partner.service.ts`: в `PartnerChildTenantDTO` возвращаются `is_partner` и `tenant_type`; `updateAuthSettings` использует `is_tenant_descendant($3, t.id)`.
+  - `frontend/src/lib/api/use-admin.ts`, `TenantManageModal.tsx`, `frontend/src/app/(dashboard)/admin/tenants/page.tsx`: добавлен выбор роли «Субпартнёр» с родительским партнёром, защита от циклов в селекте, многоуровневое дерево и инвалидация кэшей `partner` и `workspaces`.
+  - `frontend/src/lib/api/use-partner.ts`, `frontend/src/app/(dashboard)/partner/page.tsx`: древовидная сортировка и бейджи «Субпартнёр» / родителя в кабинете партнёра. `GET /api/v1/tenant/workspaces` оставлен только для прямых потомков по решению пользователя.

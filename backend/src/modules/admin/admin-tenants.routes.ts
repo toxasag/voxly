@@ -61,7 +61,7 @@ export default async function adminTenantRoutes(app: FastifyInstance): Promise<v
       owner_name: string | null;
       owner_phone: string | null;
       is_partner: boolean;
-      tenant_type: "partner" | "client" | null;
+      tenant_type: "partner" | "subpartner" | "client" | null;
       parent_tenant_id: string | null;
       owner_partner_id: string | null;
       parent_tenant_name: string | null;
@@ -133,14 +133,23 @@ export default async function adminTenantRoutes(app: FastifyInstance): Promise<v
           aiStatus = aiActiveAgentsCount > 0 ? "active" : "paused";
         }
 
+        const resolvedTenantType: "partner" | "subpartner" | "client" =
+          row.tenant_type === "subpartner"
+            ? "subpartner"
+            : row.is_partner || row.tenant_type === "partner"
+              ? "partner"
+              : "client";
+
         return {
           id: row.id,
           name: row.name,
           slug: row.slug,
           plan: row.plan,
           status: row.status,
-          is_partner: Boolean(row.is_partner || row.tenant_type === "partner"),
-          tenant_type: ((row.is_partner || row.tenant_type === "partner") ? "partner" : "client") as "partner" | "client",
+          is_partner: Boolean(
+            row.is_partner || resolvedTenantType === "partner" || resolvedTenantType === "subpartner",
+          ),
+          tenant_type: resolvedTenantType,
           parent_tenant_id: row.parent_tenant_id || row.owner_partner_id || null,
           owner_partner_id: row.owner_partner_id || row.parent_tenant_id || null,
           parent_tenant_name: row.parent_tenant_name ?? null,
@@ -217,22 +226,49 @@ export default async function adminTenantRoutes(app: FastifyInstance): Promise<v
       sets.push(`ai_balance_kopecks = $${params.length}`);
     }
     const hasTypeOrPartner = body.tenant_type !== undefined || body.is_partner !== undefined;
-    const isPartner =
-      body.tenant_type === "partner" ||
-      (body.tenant_type === undefined && body.is_partner === true);
+    const resolvedType: "partner" | "subpartner" | "client" =
+      body.tenant_type === "subpartner"
+        ? "subpartner"
+        : body.tenant_type === "partner" || (body.tenant_type === undefined && body.is_partner === true)
+          ? "partner"
+          : "client";
+    const isPartnerAccount = resolvedType === "partner" || resolvedType === "subpartner";
 
     if (hasTypeOrPartner) {
-      params.push(isPartner ? "partner" : "client");
+      params.push(resolvedType);
       sets.push(`tenant_type = $${params.length}`);
-      params.push(isPartner);
+      params.push(isPartnerAccount);
       sets.push(`is_partner = $${params.length}`);
     }
 
-    if (isPartner && hasTypeOrPartner) {
+    if (resolvedType === "partner" && hasTypeOrPartner) {
       sets.push(`parent_tenant_id = NULL`);
       sets.push(`owner_partner_id = NULL`);
     } else if (body.parent_tenant_id !== undefined || body.owner_partner_id !== undefined) {
       const parentId = body.parent_tenant_id ?? body.owner_partner_id ?? null;
+      if (parentId !== null) {
+        if (parentId === tenantId) {
+          throw new AppError(400, "INVALID_PARENT_TENANT", "Нельзя назначить компанию родителем самой себя");
+        }
+        const parentExists = await queryOne<{ id: string }>(
+          `SELECT id FROM tenants WHERE id = $1`,
+          [parentId],
+        );
+        if (parentExists === null) {
+          throw new AppError(404, "PARENT_TENANT_NOT_FOUND", "Родительская организация не найдена");
+        }
+        const cycleCheck = await queryOne<{ is_cycle: boolean }>(
+          `SELECT is_tenant_descendant($1, $2) AS is_cycle`,
+          [tenantId, parentId],
+        );
+        if (cycleCheck?.is_cycle) {
+          throw new AppError(
+            400,
+            "HIERARCHY_CYCLE",
+            "Нельзя назначить дочернюю организацию родителем (циклическая связь)",
+          );
+        }
+      }
       params.push(parentId);
       sets.push(`parent_tenant_id = $${params.length}`);
       params.push(parentId);
@@ -250,7 +286,11 @@ export default async function adminTenantRoutes(app: FastifyInstance): Promise<v
       params.push(body.custom_plan_name);
       sets.push(`custom_plan_name = $${params.length}`);
     } else if (body.custom_price_rubles === 0) {
-      const partnerPlan = isPartner || body.tenant_type === "partner" || body.is_partner === true;
+      const partnerPlan =
+        isPartnerAccount ||
+        body.tenant_type === "partner" ||
+        body.tenant_type === "subpartner" ||
+        body.is_partner === true;
       params.push(partnerPlan ? "Партнёрский тариф" : "Бесплатный (Клиент)");
       sets.push(`custom_plan_name = $${params.length}`);
     }
@@ -282,7 +322,7 @@ export default async function adminTenantRoutes(app: FastifyInstance): Promise<v
       plan: string;
       status: string;
       is_partner: boolean;
-      tenant_type: "partner" | "client";
+      tenant_type: "partner" | "subpartner" | "client";
       parent_tenant_id: string | null;
       owner_partner_id: string | null;
       custom_price_rubles: number | null;
@@ -329,7 +369,9 @@ export default async function adminTenantRoutes(app: FastifyInstance): Promise<v
     if (row === null) throw new NotFoundError("Tenant not found");
 
     if (body.tenant_type !== undefined || body.is_partner !== undefined) {
-      const isPartner = Boolean(row.is_partner || row.tenant_type === "partner");
+      const isPartner = Boolean(
+        row.is_partner || row.tenant_type === "partner" || row.tenant_type === "subpartner",
+      );
       if (isPartner) {
         await query(`UPDATE users SET is_partner = true WHERE tenant_id = $1`, [tenantId]);
       } else {

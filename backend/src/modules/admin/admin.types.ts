@@ -32,8 +32,8 @@ export const updateTenantSchema = z.object({
   /** Внутренние заметки менеджера платформы (допродажи, договоренности). */
   custom_notes: z.string().max(4000).nullable().optional(),
 
-  /** Режим тенанта: партнер или клиент */
-  tenant_type: z.enum(["partner", "client"]).optional(),
+  /** Режим тенанта: партнер, субпартнер или клиент */
+  tenant_type: z.enum(["partner", "subpartner", "client"]).optional(),
 
   /** Флаг партнера платформы */
   is_partner: z.boolean().optional(),
