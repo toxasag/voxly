@@ -20,6 +20,7 @@ export type SupportedLang =
   | "zh"
   | "tr"
   | "kk"
+  | "id"
   | "other";
 
 export interface LanguageDetectionResult {
@@ -43,6 +44,73 @@ const TR_WORDS = /\b(merhaba|selam|gunaydin|iyi\s+(?:gunler|aksamlar)|tesekkurle
 const TR_SPECIFIC = /[ğĞıİşŞ]/;
 
 const KK_SPECIFIC = /[әіңғүұқөһӘІҢҒҮҰҚӨҺ]/;
+const KK_CYRILLIC_WORDS = /\b(?:казахша|қазақша|сойлемен|сойлейсиз|сөйлейсіз|салем|сәлем|калайсын|қалайсың|рахмет)\b/i;
+
+const ID_WORDS = /\b(?:saya|berapa|bisa|apakah|untuk|sewa|halo|hari|minggu|harga|terima\s+kasih|selamat|boleh|tolong|dimana|kapan)\b/i;
+
+const QWERTY_TO_RU: Record<string, string> = {
+  q: "й", w: "ц", e: "у", r: "к", t: "е", y: "н", u: "г", i: "ш", o: "щ", p: "з", "[": "х", "]": "ъ",
+  a: "ф", s: "ы", d: "в", f: "а", g: "п", h: "р", j: "о", k: "л", l: "д", ";": "ж", "'": "э",
+  z: "я", x: "ч", c: "с", v: "м", b: "и", n: "т", m: "ь", ",": "б", ".": "ю",
+};
+
+const RU_LAYOUT_WORDS = /\b(?:привет|здравствуйте|здравствуй|добрый|доброе|подскажите|скажите|сколько|стоит|цена|можно|нужно|хочу|помогите|помощь|спасибо|пожалуйста|как|где|что|есть|нет|да)\b/i;
+
+function isRussianInWrongLayout(text: string): boolean {
+  if (EN_WORDS.test(text)) return false;
+  const converted = text
+    .toLowerCase()
+    .split("")
+    .map((ch) => QWERTY_TO_RU[ch] ?? ch)
+    .join("");
+  return RU_LAYOUT_WORDS.test(converted);
+}
+
+function detectExplicitLanguageSwitch(text: string): SupportedLang | null {
+  if (/(?:speak|talk|write|reply|answer|chat|communicate|continue)?\s*(?:in|on)\s+russian\b|(?:на\s+русском|по-русски|по\s+русски)/i.test(text)) {
+    return "ru";
+  }
+  if (/(?:speak|talk|write|reply|answer|chat|communicate|continue)?\s*(?:in|on)\s+english\b|(?:на\s+английском|по-английски|по\s+английски)/i.test(text)) {
+    return "en";
+  }
+  if (/(?:казахша|қазақша|на\s+казахском|по-казахски|speak\s+kazakh|in\s+kazakh)/i.test(text)) {
+    return "kk";
+  }
+  return null;
+}
+
+function makeRuResult(): LanguageDetectionResult {
+  return {
+    lang: "ru",
+    label: "Russian",
+    isCyrillic: true,
+    isLatin: false,
+    directive:
+      "ДИРЕКТИВА ЯЗЫКА: Сообщение пользователя на РУССКОМ языке. Твой ответ ('message1', 'message2') должен быть строго на РУССКОМ языке.",
+  };
+}
+
+function makeEnResult(): LanguageDetectionResult {
+  return {
+    lang: "en",
+    label: "English",
+    isCyrillic: false,
+    isLatin: true,
+    directive:
+      "CRITICAL LANGUAGE DIRECTIVE: The user's incoming message is in ENGLISH. Your entire response ('message1', 'message2') MUST BE WRITTEN STRICTLY IN ENGLISH. You are strictly forbidden from answering in Russian, even if the system prompt or knowledge base is in Russian. Translate all necessary facts into natural English.",
+  };
+}
+
+function makeKkResult(): LanguageDetectionResult {
+  return {
+    lang: "kk",
+    label: "Kazakh",
+    isCyrillic: true,
+    isLatin: false,
+    directive:
+      "МІНДЕТТІ ТІЛДІК НҰСҚАУЛЫҚ: Пайдаланушының хабарламасы ҚАЗАҚ ТІЛІНДЕ. Сіздің барлық жауабыңыз ('message1', 'message2') қатаң түрде ҚАЗАҚ ТІЛІНДЕ жазылуы тиіс.",
+  };
+}
 
 /**
  * Определяет язык сообщения пользователя по скрипту (Unicode) и словарям,
@@ -56,6 +124,12 @@ export function detectMessageLanguage(
   if (trimmed.length === 0) {
     return makeNeutralResult(context);
   }
+
+  // 0. Явный запрос пользователя на переключение языка
+  const explicitLang = detectExplicitLanguageSwitch(trimmed);
+  if (explicitLang === "ru") return makeRuResult();
+  if (explicitLang === "en") return makeEnResult();
+  if (explicitLang === "kk") return makeKkResult();
 
   // Считаем символы различных систем письменности
   const cyrillicMatches = trimmed.match(/[\u0400-\u04FF]/g) || [];
@@ -94,28 +168,28 @@ export function detectMessageLanguage(
 
   // 3. Кириллица (русский / казахский)
   if (cyrillicCount > 0 && cyrillicCount >= latinCount) {
-    if (KK_SPECIFIC.test(trimmed)) {
-      return {
-        lang: "kk",
-        label: "Kazakh",
-        isCyrillic: true,
-        isLatin: false,
-        directive:
-          "МІНДЕТТІ ТІЛДІК НҰСҚАУЛЫҚ: Пайдаланушының хабарламасы ҚАЗАҚ ТІЛІНДЕ. Сіздің барлық жауабыңыз ('message1', 'message2') қатаң түрде ҚАЗАҚ ТІЛІНДЕ жазылуы тиіс.",
-      };
+    if (KK_SPECIFIC.test(trimmed) || KK_CYRILLIC_WORDS.test(trimmed)) {
+      return makeKkResult();
     }
-    return {
-      lang: "ru",
-      label: "Russian",
-      isCyrillic: true,
-      isLatin: false,
-      directive:
-        "ДИРЕКТИВА ЯЗЫКА: Сообщение пользователя на РУССКОМ языке. Твой ответ ('message1', 'message2') должен быть строго на РУССКОМ языке.",
-    };
+    return makeRuResult();
   }
 
-  // 4. Латиница (английский, испанский, немецкий, французский, турецкий)
+  // 4. Латиница (ошибочная русская раскладка, индонезийский, турецкий, испанский, немецкий, французский, английский)
   if (latinCount > 0) {
+    if (isRussianInWrongLayout(trimmed)) {
+      return makeRuResult();
+    }
+
+    if (ID_WORDS.test(trimmed)) {
+      return {
+        lang: "id",
+        label: "Indonesian",
+        isCyrillic: false,
+        isLatin: true,
+        directive:
+          "CRITICAL LANGUAGE DIRECTIVE: The user's message is in INDONESIAN (Bahasa Indonesia). Your entire response ('message1', 'message2') MUST BE WRITTEN STRICTLY IN INDONESIAN. Do NOT reply in Russian or English.",
+      };
+    }
     // Проверяем турецкие специфические буквы и слова
     if (TR_SPECIFIC.test(trimmed) || TR_WORDS.test(trimmed)) {
       return {
@@ -163,14 +237,7 @@ export function detectMessageLanguage(
 
     // Проверяем английские слова или любую латиницу по умолчанию
     if (EN_WORDS.test(trimmed) || latinCount > 0) {
-      return {
-        lang: "en",
-        label: "English",
-        isCyrillic: false,
-        isLatin: true,
-        directive:
-          "CRITICAL LANGUAGE DIRECTIVE: The user's incoming message is in ENGLISH. Your entire response ('message1', 'message2') MUST BE WRITTEN STRICTLY IN ENGLISH. You are strictly forbidden from answering in Russian, even if the system prompt or knowledge base is in Russian. Translate all necessary facts into natural English.",
-      };
+      return makeEnResult();
     }
   }
 

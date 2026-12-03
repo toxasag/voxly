@@ -2229,3 +2229,13 @@
   - `backend/src/modules/warehouse/warehouse.service.ts`: в `consumeDealItemsInTx` добавлена очистка устаревших `pending`-заявок `purchase_requests` (`supplier_order_id IS NULL`) через `clearPendingDealItemPurchaseRequestsInTx` при списании позиции (`consumed_at = now()`, включая `negative_stock` и `fifo_batch`).
   - `backend/src/tests/warehouse-deal-realization.test.ts`: добавлен unit-тест сценария `СД-2026-9ECE85` (`allow_negative_stock = true` и `false`).
 - **Осталось:** Задеплоить актуальный `master` на VPS (`150.241.98.135`), чтобы фикс `consumeDealItemsInTx` попал в `getvoxly-backend-1`.
+
+### 2026-12-03 — Глобальный фикс имён клиентов, рода, языка, цикла телефона и защиты от троллей в AI-агентах
+- **Первопричина:** Аудит 252 AI-диалогов на всех порталах выявил: (1) эвристика `я|это <слово>` в `identity-resolution.ts` сохраняла слова из фраз (`Около`, `Больше`, `Живу`, `Сама`, `Ем`, `Вроде`) в `contacts.first_name`, а `agent-pipeline.service.ts` заставлял бота к ним обращаться; (2) в шаблоне `<director_system_prompt>` захардкожен мужской род («открыл прайс»); (3) у модели не было счётчика попыток/отказа по телефону; (4) `language-detector.ts` путал латинскую раскладку (`ghbdtn`) с `en`, перебивал явный запрос смены языка (`speak in Russian`) и не ловил казахский без спецбукв / индонезийский; (5) не было серверного отсечения затяжного троллинга и смены роли (`POZOVI MATILDY`).
+- **Что изменено:**
+  - `backend/src/modules/crm/identity-resolution.ts`: добавлен `isLikelyNonNameWord`, расширен `STOP_WORDS_SET`, убран захват после `это` и строчных слов-неимён после `я` в `extractNameFromText`, а также `isPlaceholderName` отсекает накопленные мусорные слова.
+  - `backend/src/modules/ai/language-detector.ts`: добавлен детектор явного переключения языка, конвертер русской раскладки QWERTY→ЙЦУКЕН, казахские словарные маркеры и индонезийский (`id`).
+  - `backend/src/modules/ai/dialogue-guards.ts` и `backend/src/modules/ai/agent-pipeline.service.ts`: добавлены `inferConsultantGender` и `analyzeDialogueState` (директива грамматического рода, cooldown/отказ по телефону, защита от смены роли и авто-пауза на 4-м подряд тролль-сообщении).
+  - `backend/src/modules/ai/ai.service.ts`: нейтрализован род в шаблоне (`посмотрю по прайсу`), добавлены правила уважения отказа от звонка и запрета смены персонажа.
+  - `backend/src/tests/identity-resolution.test.ts` и `backend/src/tests/dialogue-guards.test.ts`: добавлены unit-тесты на все 5 сценариев.
+- **Верификация:** `git diff --check` и проверка на `any`/`@ts-ignore` пройдены чисто; `tsc`/`vitest` в worktree не запускались из-за отсутствия `node_modules`. Деплой не выполнялся.
