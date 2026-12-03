@@ -21,6 +21,12 @@ import {
 } from "./billing.types.js";
 
 import { platformConfigService } from "../../admin/platform-config.service.js";
+import { effectiveMonthly, monthlyPrice } from "../../marketplace/pricing.js";
+import type { BillingKind } from "../../marketplace/marketplace.types.js";
+
+function isAiTopupProduct(productCode: string): boolean {
+  return productCode === PRODUCT_CODES.AI_TOPUP || productCode === "ai_balance_topup";
+}
 
 export class BillingService {
   private readonly customClient: RobokassaClient | null = null;
@@ -58,6 +64,117 @@ export class BillingService {
   }
 
   /**
+   * Серверный расчёт суммы платежа: произвольная сумма допустима только для
+   * пополнения AI-баланса; для любых подписок сумма вычисляется по БД.
+   */
+  private async resolveCheckoutAmount(
+    tenantId: string,
+    payload: CreateCheckoutPayload,
+  ): Promise<{ amountRubles: number; periodMonths: number | null }> {
+    if (isAiTopupProduct(payload.product_code)) {
+      return {
+        amountRubles: payload.amount_rubles,
+        periodMonths: null,
+      };
+    }
+
+    const periodMonths =
+      payload.product_code === "subscription_yearly" ? 12 : (payload.period_months ?? 1);
+
+    const monthlyAmount = await withTenant(tenantId, async (tx) => {
+      const tenant = await tx.queryOne<{
+        plan: string;
+        custom_price_rubles: number | null;
+      }>(
+        `SELECT plan, custom_price_rubles FROM tenants WHERE id = $1`,
+        [tenantId],
+      );
+
+      const hasCustomPrice =
+        tenant?.custom_price_rubles !== null && tenant?.custom_price_rubles !== undefined;
+      const customPrice = hasCustomPrice ? Number(tenant.custom_price_rubles) : null;
+      const isFreeCustomPlan =
+        (hasCustomPrice && customPrice === 0) || tenant?.plan === "custom_free";
+
+      if (isFreeCustomPlan) {
+        throw new AppError(
+          400,
+          "FREE_PLAN_NO_PAYMENT",
+          "Для бесплатного тарифа оплата не требуется",
+        );
+      }
+
+      if (hasCustomPrice && customPrice !== null && customPrice > 0) {
+        return customPrice;
+      }
+
+      const usersRow = await tx.queryOne<{ count: string }>(
+        `SELECT count(*)::text AS count
+         FROM users
+         WHERE tenant_id = $1 AND deleted_at IS NULL AND activated_at IS NOT NULL`,
+        [tenantId],
+      );
+      const usersCount = Number(usersRow?.count ?? 0);
+
+      const rows = await tx.query<{
+        billing_kind: BillingKind;
+        base_price: string | number;
+        unit_price: string | number;
+        included_units: number;
+        quantity: number | null;
+        trial_ends_at: Date | string | null;
+      }>(
+        `SELECT m.billing_kind,
+                m.base_price,
+                COALESCE(
+                  CASE WHEN i.locked_unit_price IS NOT NULL AND (i.next_billing_date IS NULL OR i.next_billing_date > now())
+                       THEN i.locked_unit_price
+                       ELSE m.unit_price
+                  END,
+                  m.unit_price
+                ) AS unit_price,
+                m.included_units,
+                i.quantity,
+                i.trial_ends_at
+         FROM installed_modules i
+         JOIN marketplace_modules m ON m.slug = i.slug
+         WHERE i.tenant_id = $1`,
+        [tenantId],
+      );
+
+      let calculatedMonthly = 0;
+      let calculatedAfterTrials = 0;
+
+      for (const row of rows) {
+        const pricing = {
+          billingKind: row.billing_kind,
+          basePrice: Number(row.base_price),
+          unitPrice: Number(row.unit_price),
+          includedUnits: row.included_units,
+          quantity: row.quantity ?? 1,
+          usersCount,
+        };
+        calculatedMonthly += effectiveMonthly(
+          pricing,
+          row.included_units > 0 ? null : row.trial_ends_at,
+        );
+        calculatedAfterTrials += monthlyPrice(pricing);
+      }
+
+      if (calculatedMonthly > 0) return calculatedMonthly;
+      if (calculatedAfterTrials > 0) return calculatedAfterTrials;
+      return 600;
+    });
+
+    const total = Math.round(monthlyAmount * periodMonths * 100) / 100;
+    if (!Number.isFinite(total) || total < 1) {
+      throw new AppError(400, "INVALID_SUBSCRIPTION_AMOUNT", "Некорректная сумма подписки");
+    }
+
+    return { amountRubles: total, periodMonths };
+  }
+
+  /**
    * Создание платежа и генерация платёжной ссылки Robokassa.
    */
   async createCheckout(input: {
@@ -77,6 +194,9 @@ export class BillingService {
     const { tenantId, payload } = input;
     const env = getEnv();
 
+    // 0. Вычисляем сумму на сервере (игнорируем клиентский amount_rubles для подписок)
+    const { amountRubles, periodMonths } = await this.resolveCheckoutAmount(tenantId, payload);
+
     // 1. Атомарно получаем уникальный номер счета через PostgreSQL sequence
     const seqRow = await queryOne<{ inv_id: number }>(
       "SELECT nextval('robokassa_inv_id_seq')::int AS inv_id",
@@ -88,21 +208,16 @@ export class BillingService {
 
     // 2. Идемпотентность и описание
     const idempotencyKey = payload.idempotency_key ?? crypto.randomUUID();
-    const description =
-      payload.description ??
-      (payload.product_code === PRODUCT_CODES.AI_TOPUP
-        ? `Пополнение AI-баланса Voxly (${payload.amount_rubles} руб.)`
-        : `Подписка на тариф Voxly (${payload.period_months ?? 1} мес.)`);
-
-    const periodMonths =
-      payload.product_code === PRODUCT_CODES.AI_TOPUP ? null : (payload.period_months ?? 1);
+    const description = isAiTopupProduct(payload.product_code)
+      ? (payload.description ?? `Пополнение AI-баланса Voxly (${amountRubles} руб.)`)
+      : `Подписка на тариф Voxly (${periodMonths ?? 1} мес.)`;
 
     // 3. Формируем позицию чека по 54-ФЗ
     const checkoutItems: CheckoutItem[] = [
       {
         name: description.slice(0, 100),
         quantity: 1,
-        price: payload.amount_rubles,
+        price: amountRubles,
         tax: env.ROBOKASSA_TAX,
         paymentMethod: "full_payment",
         paymentObject: "service",
@@ -128,7 +243,7 @@ export class BillingService {
         [
           tenantId,
           invId,
-          payload.amount_rubles,
+          amountRubles,
           payload.product_code,
           periodMonths,
           description,
@@ -146,7 +261,7 @@ export class BillingService {
 
     const paymentUrl = robokassaClient.generatePaymentUrl({
       invId,
-      amount: payload.amount_rubles,
+      amount: amountRubles,
       description,
       email: payload.customer_email,
       items: checkoutItems,
@@ -157,7 +272,7 @@ export class BillingService {
       paymentId: payment.id,
       invId,
       paymentUrl,
-      amountRubles: payload.amount_rubles,
+      amountRubles,
       status: payment.status,
       productCode: payment.product_code,
     };
@@ -254,7 +369,7 @@ export class BillingService {
       const amountKopecks = Math.round(Number(payment.amount) * 100);
 
       // Исполнение для AI-баланса
-      if (payment.product_code === PRODUCT_CODES.AI_TOPUP) {
+      if (isAiTopupProduct(payment.product_code)) {
         await tx.query(
           `INSERT INTO ai_balance_topups (tenant_id, amount_kopecks, source, comment)
            VALUES ($1, $2, 'robokassa', $3)`,
