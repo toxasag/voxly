@@ -2,7 +2,7 @@ import type { FastifyInstance } from "fastify";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
-import { query, queryOne, transaction } from "../../db/client.js";
+import { query, queryOne, transaction, withTenant } from "../../db/client.js";
 import { updateTenantSchema } from "./admin.types.js";
 import { AppError, NotFoundError, PermissionDeniedError, UnauthorizedError } from "../../plugins/errorHandler.js";
 import { authenticatePlugin } from "../../plugins/authenticate.js";
@@ -383,12 +383,14 @@ export default async function adminTenantRoutes(app: FastifyInstance): Promise<v
       await invalidateTenantAuthCache(tenantId);
     }
 
-    await query(
-      `INSERT INTO tenant_audit_log
-         (tenant_id, actor_user_id, action, entity_type, entity_id, details)
-       VALUES ($1, $2, 'tenant.update', 'tenant', $3, $4::jsonb)`,
-      [tenantId, request.authUser.id, tenantId, JSON.stringify(body)],
-    );
+    await withTenant(tenantId, async (tx) => {
+      await tx.query(
+        `INSERT INTO tenant_audit_log
+           (tenant_id, actor_user_id, action, entity_type, entity_id, details)
+         VALUES ($1, $2, 'tenant.update', 'tenant', $3, $4::jsonb)`,
+        [tenantId, request.authUser.id, tenantId, JSON.stringify(body)],
+      );
+    });
 
     return reply.send({
       data: {
