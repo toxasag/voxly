@@ -361,13 +361,12 @@ export class ContactsService {
     const contact = await this.get(tenantId, id);
     if (contact === null) throw new Error(`Contact ${id} disappeared right after insert`);
 
-    // Автоматический запуск кросс-канального обогащения при наличии телефона (Single Ingestion Pipeline)
-    const phoneToEnrich = contact.phone || primaryPhone;
-    if (phoneToEnrich && phoneToEnrich.replace(/\D/g, "").length >= 10) {
+    // Автоматический запуск кросс-канального обогащения при наличии хотя бы одного валидного телефона (основного или дополнительного)
+    const hasValidPhone = contact.phones.some((p) => p.number.replace(/\D/g, "").length >= 10);
+    if (hasValidPhone) {
       const enrichment = new CrmEnrichmentService();
       void enrichment
         .enrichContact(tenantId, id, {
-          phoneOverride: phoneToEnrich,
           channels: ["telegram", "max", "whatsapp"],
         })
         .catch(() => {});
@@ -601,11 +600,15 @@ export class ContactsService {
     // возвращала бы DTO без автора, и группа «Система» на карточке очищалась бы.
     const contact = await this.get(tenantId, updatedId);
 
-    if (payload.phones !== undefined && contact?.phone && contact.phone.replace(/\D/g, "").length >= 10) {
+    const hasValidPhoneForEnrichment =
+      payload.phones !== undefined &&
+      contact !== null &&
+      contact.phones.some((p) => p.number.replace(/\D/g, "").length >= 10);
+
+    if (hasValidPhoneForEnrichment) {
       const enrichment = new CrmEnrichmentService();
       void enrichment
         .enrichContact(tenantId, updatedId, {
-          phoneOverride: contact.phone,
           channels: ["telegram", "max", "whatsapp"],
         })
         .catch(() => {});
