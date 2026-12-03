@@ -5,7 +5,7 @@ import { hashToken } from "../../lib/crypto.utils.js";
 import { toDate } from "../../lib/date.utils.js";
 import { maskEmail, maskPhone } from "../../lib/mask.utils.js";
 export { maskEmail, maskPhone };
-import { query, queryOne, transaction, setRequestTenant, type TransactionClient } from "../../db/client.js";
+import { query, queryOne, transaction, setRequestTenant, withTenant, type TransactionClient } from "../../db/client.js";
 import { AppError, UnauthorizedError } from "../../plugins/errorHandler.js";
 import { getEnv } from "../../config/env.js";
 import { OWNER_PERMISSIONS, toPermissions } from "../../config/permissions.js";
@@ -759,11 +759,13 @@ export class AuthService {
       const defaultName = `${tenant.name} Owner`;
       const placeholderPasswordHash = await argon2.hash(randomBytes(16).toString("hex"));
 
-      const createdUser = await queryOne<{ id: string }>(
-        `INSERT INTO users (tenant_id, email, phone, name, role, password_hash, permissions, activated_at)
-         VALUES ($1, $2, null, $3, 'owner', $4, $5, now())
-         RETURNING id`,
-        [tenant.id, defaultEmail, defaultName, placeholderPasswordHash, [...OWNER_PERMISSIONS]],
+      const createdUser = await withTenant(tenant.id, async (tx) =>
+        tx.queryOne<{ id: string }>(
+          `INSERT INTO users (tenant_id, email, phone, name, role, password_hash, permissions, activated_at)
+           VALUES ($1, $2, null, $3, 'owner', $4, $5, now())
+           RETURNING id`,
+          [tenant.id, defaultEmail, defaultName, placeholderPasswordHash, [...OWNER_PERMISSIONS]],
+        ),
       );
 
       if (createdUser === null) {
@@ -823,21 +825,23 @@ export class AuthService {
       };
     }
 
-    await query(
-      `INSERT INTO tenant_audit_log
-         (tenant_id, actor_user_id, action, entity_type, entity_id, details)
-       VALUES ($1, $2, 'tenant.impersonate', 'user', $3, $4::jsonb)`,
-      [
-        tenantId,
-        actorUserId,
-        user.id,
-        JSON.stringify({
-          impersonated_user_id: user.id,
-          impersonated_user_email: user.email,
-          impersonated_user_role: user.role,
-        }),
-      ],
-    );
+    await withTenant(tenantId, async (tx) => {
+      await tx.query(
+        `INSERT INTO tenant_audit_log
+           (tenant_id, actor_user_id, action, entity_type, entity_id, details)
+         VALUES ($1, $2, 'tenant.impersonate', 'user', $3, $4::jsonb)`,
+        [
+          tenantId,
+          actorUserId,
+          user.id,
+          JSON.stringify({
+            impersonated_user_id: user.id,
+            impersonated_user_email: user.email,
+            impersonated_user_role: user.role,
+          }),
+        ],
+      );
+    });
 
     return tokens;
   }

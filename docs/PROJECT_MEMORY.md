@@ -2204,3 +2204,10 @@
   - `backend/src/modules/partner/partner.types.ts`, `partner.service.ts`: в `PartnerChildTenantDTO` возвращаются `is_partner` и `tenant_type`; `updateAuthSettings` использует `is_tenant_descendant($3, t.id)`.
   - `frontend/src/lib/api/use-admin.ts`, `TenantManageModal.tsx`, `frontend/src/app/(dashboard)/admin/tenants/page.tsx`: добавлен выбор роли «Субпартнёр» с родительским партнёром, защита от циклов в селекте, многоуровневое дерево и инвалидация кэшей `partner` и `workspaces`.
   - `frontend/src/lib/api/use-partner.ts`, `frontend/src/app/(dashboard)/partner/page.tsx`: древовидная сортировка и бейджи «Субпартнёр» / родителя в кабинете партнёра. `GET /api/v1/tenant/workspaces` оставлен только для прямых потомков по решению пользователя.
+
+### 2026-12-03 — Фикс 500 RLS-ошибки `tenant_audit_log` при имперсонации и переключении портала
+- **Первопричина:** После включения `FORCE ROW LEVEL SECURITY` на `tenant_audit_log` в миграции `0147_rls_missing_business_tables.sql` (`WITH CHECK (tenant_id = current_tenant_id() OR platform_scope())`), метод `AuthService.impersonateTenant` (`backend/src/modules/auth/auth.service.ts`) выполнял `INSERT INTO tenant_audit_log` (и `INSERT INTO users` при автосоздании владельца) через обычный `query()`, без переключения RLS-контекста на целевой `tenantId`. Поскольку роуты имперсонации (`/api/v1/admin/tenants/:id/impersonate`, `/api/v1/admin/tenants/by-slug/:slug/impersonate`, `/api/v1/partner/switch-tenant`, `/api/v1/auth/impersonate`) работают в контексте исходного тенанта (`voxly` или `bankrotstvo`) с `platform_scope = off`, PostgreSQL отклонял вставку с кодом `42501` (`new row violates row-level security policy for table "tenant_audit_log"`).
+- **Что изменено:**
+  - `backend/src/modules/auth/auth.service.ts`: в `impersonateTenant` вставки в `users` и `tenant_audit_log` обёрнуты в `withTenant(tenantId, ...)`.
+  - `backend/src/modules/admin/admin-tenants.routes.ts`: в `PATCH /tenants/:id` запись в `tenant_audit_log` также обёрнута в `withTenant(tenantId, ...)`.
+- **Верификация:** `tsc --noEmit` (backend + frontend) пройдены без ошибок; деплой на прод не выполнялся.
