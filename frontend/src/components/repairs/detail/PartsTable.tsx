@@ -345,9 +345,14 @@ export function PartsTable({ orderId, items, onChange, onDraftStateChange }: Par
               const whItem = item.warehouse_item_id
                 ? warehouseItems.find((w) => w.id === item.warehouse_item_id)
                 : warehouseItems.find((w) => w.name.toLowerCase().trim() === item.name.toLowerCase().trim());
-              const isOutOfStock = whItem
-                ? (whItem.availableStock <= 0 || whItem.totalStock <= 0)
-                : (item.status === "needs_purchase" || item.status === "out_of_stock");
+              const isConsumed = Boolean(item.consumed_at);
+              const isReservedForOrder = item.status === "reserved" || Boolean(item.is_reserved);
+              const isOutOfStock =
+                isConsumed || isReservedForOrder
+                  ? false
+                  : whItem
+                    ? (whItem.availableStock <= 0 || whItem.totalStock <= 0)
+                    : (item.status === "needs_purchase" || item.status === "out_of_stock");
               const purchaseReq = purchaseRequests.find(
                 (pr) =>
                   (item.warehouse_item_id && pr.itemId === item.warehouse_item_id) ||
@@ -365,7 +370,7 @@ export function PartsTable({ orderId, items, onChange, onDraftStateChange }: Par
                           Склад
                         </span>
                       )}
-                      {item.status === "reserved" && (
+                      {isReservedForOrder && !isConsumed && (
                         <span className="inline-flex items-center rounded-[4px] bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 border border-amber-200">
                           Резерв
                         </span>
@@ -575,6 +580,9 @@ export function PartsTable({ orderId, items, onChange, onDraftStateChange }: Par
                               )}
                             >
                               Доступно: {wi.availableStock} {wi.unit}
+                              {isOutOfStock && (wi.reservedStock ?? 0) > 0
+                                ? ` (в резерве: ${wi.reservedStock})`
+                                : ""}
                             </span>
                             <div className="flex items-center justify-end gap-2 text-[11px] font-mono mt-0.5">
                               <span className="text-[#111111] font-medium">Розница: {formatCost(wi.retailPrice)}</span>

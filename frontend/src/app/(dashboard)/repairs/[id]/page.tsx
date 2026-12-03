@@ -549,6 +549,7 @@ export default function RepairDetailPage() {
           cost_price: p.costPrice,
           consumed_at: p.consumedAt ?? null,
           cost_source: p.costSource ?? "manual",
+          is_reserved: Boolean(p.isReserved),
           batch_allocations: p.batchAllocations ?? [],
         })),
         nextStatus: detail.nextStatus,

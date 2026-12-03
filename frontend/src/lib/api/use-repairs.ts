@@ -64,6 +64,7 @@ export interface RepairPartDTO {
   marginPercent?: number;
   consumedAt?: string | null;
   costSource?: string;
+  isReserved?: boolean;
   batchAllocations?: RepairPartBatchAllocationDTO[];
   createdAt: string;
 }
