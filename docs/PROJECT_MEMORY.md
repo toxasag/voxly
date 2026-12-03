@@ -11,6 +11,17 @@
 - Внешний домен: https://getvoxly.com / https://vibecode.team-big.ru/.
 - Интеграции: Telegram bot / user api, CRM deals & contacts pipeline.
 
+## 2026-12-03: Проверка мессенджеров по дополнительным номерам телефона контакта (`additional_phones`)
+- **Root Cause:**
+  1. `CrmEnrichmentService.enrichContactInTenant` (`backend/src/modules/crm/enrichment.service.ts`) выбирал только `phone` (без `additional_phones`) и выполнял проверку каналов (`Telegram`, `MAX`, `WhatsApp`) только для одного номера (`options?.phoneOverride ?? contact.phone`).
+  2. `ContactsService.create` и `ContactsService.update` (`backend/src/modules/crm/contacts/contacts.service.ts`) при сохранении массива `phones` передавали `phoneOverride: contact.phone`, ограничивая фоновую проверку только основным номером.
+- **Что изменено:**
+  1. `backend/src/modules/crm/enrichment.service.ts`: в выборку `contacts` добавлена колонка `additional_phones`; при отсутствии `phoneOverride` собирается дедуплицированный список всех валидных номеров (`phone` + `additional_phones`), по которому последовательно проверяются Telegram, MAX и WhatsApp; в `enrichmentMeta` добавлено `checked_phones`, а в `whatsapp`/`auditMessage` фиксируется реально совпавший номер.
+  2. `backend/src/modules/crm/contacts/contacts.service.ts`: в `create()` и `update()` убран `phoneOverride: contact.phone`, проверка запускается по всем валидным номерам `contact.phones`.
+  3. `backend/src/tests/crm-enrichment.test.ts`: добавлен тест `checks additional_phones when primary phone has no messengers`.
+- **Где ещё используется:** `sites.service.ts`, `contacts-io.service.ts`, `contacts.routes.ts` (`POST /:id/enrich`), `deals.service.ts` (`create` с `skipIfAlreadyChecked: true`), `repairs.service.ts` (`lookupClientByPhone`).
+- **Осталось / ограничения среды:** в worktree отсутствуют локальные `node_modules` (запуск `vitest` из внешнего каталога заблокирован `worktree-guard`); проверена типизация `tsc --noEmit` в `enrichment.service.ts` и `contacts.service.ts` (0 ошибок).
+
 ## 2026-11-23: Интеграция Telegram-ботов: Bot API (@BotFather) и Telegram Managed Bots (Bot API 8.0)
 - **Root Cause & Задачи:**
   1. **Остановка соло-агента из-за лимита модели:**

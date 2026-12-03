@@ -1,5 +1,5 @@
 import { query, queryOne, transaction, runWithPlatformScope, runWithTenantContext } from "../../db/client.js";
-import type { ContactSocialJson } from "./contacts/contacts.types.js";
+import type { ContactPhoneJson, ContactSocialJson } from "./contacts/contacts.types.js";
 import { MaxBridgeService } from "../channels/max-bridge.service.js";
 import { WhatsappEvolutionService } from "../channels/whatsapp-evolution.service.js";
 import { resolveTelegramPhone } from "../channels/outbound-registry.js";
@@ -148,6 +148,7 @@ export class CrmEnrichmentService {
       first_name: string;
       last_name: string | null;
       phone: string;
+      additional_phones?: ContactPhoneJson[] | null;
       telegram_username: string | null;
       telegram_chat_id: string | null;
       whatsapp: string | null;
@@ -155,7 +156,7 @@ export class CrmEnrichmentService {
       messenger_id?: string | null;
       custom_fields?: Record<string, unknown> | null;
     }>(
-      `SELECT id, first_name, last_name, phone, telegram_username,
+      `SELECT id, first_name, last_name, phone, additional_phones, telegram_username,
               telegram_chat_id::text, whatsapp, socials, messenger_id, custom_fields
        FROM contacts
        WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL`,
@@ -198,14 +199,32 @@ export class CrmEnrichmentService {
     const enrichedFields: string[] = [];
     const channelsChecked: string[] = [];
 
-    let rawPhone = options?.phoneOverride ?? contact.phone ?? "";
-    let phoneDigits = normalizePhoneDigits(rawPhone);
+    const rawCandidates = options?.phoneOverride
+      ? [options.phoneOverride]
+      : [
+          contact.phone ?? "",
+          ...(Array.isArray(contact.additional_phones)
+            ? contact.additional_phones.map((p) => (typeof p?.number === "string" ? p.number : ""))
+            : []),
+        ];
+
+    const candidatePhoneDigits: string[] = [];
+    const seenDigits = new Set<string>();
+    for (const candidate of rawCandidates) {
+      const digits = normalizePhoneDigits(candidate);
+      if (digits.length >= 10 && digits.length <= 15 && !seenDigits.has(digits)) {
+        seenDigits.add(digits);
+        candidatePhoneDigits.push(digits);
+      }
+    }
+
+    let rawPhone = options?.phoneOverride ?? contact.phone ?? (candidatePhoneDigits[0] ? `+${candidatePhoneDigits[0]}` : "");
     let resolvedMaxPhone: string | null = null;
     let maxByContactRes: MaxProfileResolved | null = null;
 
     // Если телефон ещё не заполнен, но у контакта есть MAX ID — сначала получаем реальный номер из MAX CONTACT_INFO
     if (
-      (phoneDigits.length < 10 || phoneDigits.length > 15) &&
+      candidatePhoneDigits.length === 0 &&
       !options?.phoneOverride &&
       selectedChannels.includes("max") &&
       (maxUserId || maxChatId) &&
@@ -217,7 +236,7 @@ export class CrmEnrichmentService {
         if (maxByContactRes.exists && maxByContactRes.phone) {
           const fromMaxDigits = normalizePhoneDigits(maxByContactRes.phone);
           if (fromMaxDigits.length >= 10 && fromMaxDigits.length <= 15) {
-            phoneDigits = fromMaxDigits;
+            candidatePhoneDigits.push(fromMaxDigits);
             rawPhone = `+${fromMaxDigits}`;
             if (!contact.phone || !contact.phone.trim()) {
               resolvedMaxPhone = rawPhone;
@@ -230,7 +249,8 @@ export class CrmEnrichmentService {
       }
     }
 
-    const hasValidPhone = phoneDigits.length >= 10 && phoneDigits.length <= 15;
+    const primaryPhoneDigits = candidatePhoneDigits[0] ?? "";
+    const hasValidPhone = candidatePhoneDigits.length > 0;
     if (!hasValidPhone && !maxByContactRes?.exists) {
       return {
         contactId,
@@ -254,44 +274,94 @@ export class CrmEnrichmentService {
     let tgRes: TelegramProfileResolved | null = null;
     let maxRes: MaxProfileResolved | null = maxByContactRes;
     let waRes: WhatsAppProfileResolved | null = null;
+    let maxMatchedDigits = primaryPhoneDigits;
+    let waMatchedDigits = "";
 
-    // 1. Проверка Telegram (через GramJS bridge/MTProto)
-    if (hasValidPhone && selectedChannels.includes("telegram")) {
-      channelsChecked.push("telegram");
-      try {
-        tgRes = await this.providers.checkTelegram(phoneDigits, tenantId);
-        if (tgRes.exists) {
-          if (tgRes.username && !updatedTgUsername) {
-            updatedTgUsername = tgRes.username;
-            enrichedFields.push("telegram_username");
-          }
-          if (tgRes.userId && !updatedTgChatId) {
-            updatedTgChatId = tgRes.userId;
-            enrichedFields.push("telegram_chat_id");
-          }
-          const hasTgSocial = existingSocials.some((s) => s.kind === "telegram");
-          if (!hasTgSocial && (tgRes.username || tgRes.userId)) {
-            existingSocials.push({
-              kind: "telegram",
-              value: tgRes.username ? `@${tgRes.username.replace(/^@/, "")}` : `tg://user?id=${tgRes.userId}`,
-            });
-            enrichedFields.push("socials:telegram");
-          }
+    // Проверяем все валидные номера контакта (основной + дополнительные)
+    for (const phoneDigits of candidatePhoneDigits) {
+      // 1. Проверка Telegram (через GramJS bridge/MTProto)
+      if (selectedChannels.includes("telegram") && !tgRes?.exists) {
+        if (!channelsChecked.includes("telegram")) {
+          channelsChecked.push("telegram");
         }
-      } catch (err) {
-        // Ошибка проверки одного канала не должна ломать остальные
+        try {
+          const res = await this.providers.checkTelegram(phoneDigits, tenantId);
+          tgRes = res;
+          if (res.exists) {
+            if (res.username && !updatedTgUsername) {
+              updatedTgUsername = res.username;
+              enrichedFields.push("telegram_username");
+            }
+            if (res.userId && !updatedTgChatId) {
+              updatedTgChatId = res.userId;
+              enrichedFields.push("telegram_chat_id");
+            }
+            const hasTgSocial = existingSocials.some((s) => s.kind === "telegram");
+            if (!hasTgSocial && (res.username || res.userId)) {
+              existingSocials.push({
+                kind: "telegram",
+                value: res.username ? `@${res.username.replace(/^@/, "")}` : `tg://user?id=${res.userId}`,
+              });
+              enrichedFields.push("socials:telegram");
+            }
+          }
+        } catch {
+          // Ошибка проверки одного канала не должна ломать остальные
+        }
+      }
+
+      // 2. Проверка MAX по текущему номеру
+      if (selectedChannels.includes("max") && !maxRes?.exists) {
+        if (!channelsChecked.includes("max")) {
+          channelsChecked.push("max");
+        }
+        try {
+          const res = await this.providers.checkMax(phoneDigits, tenantId);
+          maxRes = res;
+          if (res.exists) {
+            maxMatchedDigits = phoneDigits;
+          }
+        } catch {
+          // пропускаем ошибку канала
+        }
+      }
+
+      // 3. Проверка WhatsApp
+      if (selectedChannels.includes("whatsapp") && !waRes?.exists) {
+        if (!channelsChecked.includes("whatsapp")) {
+          channelsChecked.push("whatsapp");
+        }
+        try {
+          const res = await this.providers.checkWhatsApp(phoneDigits, tenantId);
+          waRes = res;
+          if (res.exists) {
+            waMatchedDigits = phoneDigits;
+            const waValue = `+${phoneDigits}`;
+            if (!updatedWhatsapp) {
+              updatedWhatsapp = waValue;
+              enrichedFields.push("whatsapp");
+            }
+            const hasWaSocial = existingSocials.some((s) => s.kind === "whatsapp");
+            if (!hasWaSocial) {
+              existingSocials.push({
+                kind: "whatsapp",
+                value: waValue,
+              });
+              enrichedFields.push("socials:whatsapp");
+            }
+          }
+        } catch {
+          // пропускаем ошибку канала
+        }
       }
     }
 
-    // 2. Проверка MAX (сначала по телефону, затем при privacy-скрытии fallback по max_user_id / max_chat_id)
+    // Fallback для MAX по max_user_id / max_chat_id при privacy-скрытии по всем номерам
     if (selectedChannels.includes("max")) {
       if (!channelsChecked.includes("max")) {
         channelsChecked.push("max");
       }
       try {
-        if (hasValidPhone) {
-          maxRes = await this.providers.checkMax(phoneDigits, tenantId);
-        }
         if ((!maxRes || !maxRes.exists || !maxRes.userId) && (maxUserId || maxChatId) && this.providers.checkMaxByContact) {
           if (!maxByContactRes) {
             maxByContactRes = await this.providers.checkMaxByContact({ tenantId, maxUserId, maxChatId });
@@ -313,11 +383,13 @@ export class CrmEnrichmentService {
               }
             }
           }
-          const maxVal = maxRes.link ?? (maxRes.username ? `@${maxRes.username}` : (phoneDigits ? `+${phoneDigits}` : ""));
+          const maxVal =
+            maxRes.link ??
+            (maxRes.username ? `@${maxRes.username}` : maxMatchedDigits ? `+${maxMatchedDigits}` : "");
           if (maxVal) {
             const existingMax = existingSocials.find((s) => s.kind === "max");
             if (existingMax) {
-              if (existingMax.value.startsWith("max://user") && (phoneDigits || maxRes.username || maxRes.link)) {
+              if (existingMax.value.startsWith("max://user") && (maxMatchedDigits || maxRes.username || maxRes.link)) {
                 existingMax.value = maxVal;
                 enrichedFields.push("socials:max");
               }
@@ -330,32 +402,7 @@ export class CrmEnrichmentService {
             }
           }
         }
-      } catch (err) {
-        // пропускаем ошибку канала
-      }
-    }
-
-    // 3. Проверка WhatsApp
-    if (hasValidPhone && selectedChannels.includes("whatsapp")) {
-      channelsChecked.push("whatsapp");
-      try {
-        waRes = await this.providers.checkWhatsApp(phoneDigits, tenantId);
-        if (waRes.exists) {
-          const waValue = `+${phoneDigits}`;
-          if (!updatedWhatsapp) {
-            updatedWhatsapp = waValue;
-            enrichedFields.push("whatsapp");
-          }
-          const hasWaSocial = existingSocials.some((s) => s.kind === "whatsapp");
-          if (!hasWaSocial) {
-            existingSocials.push({
-              kind: "whatsapp",
-              value: waValue,
-            });
-            enrichedFields.push("socials:whatsapp");
-          }
-        }
-      } catch (err) {
+      } catch {
         // пропускаем ошибку канала
       }
     }
@@ -411,10 +458,10 @@ export class CrmEnrichmentService {
     }
 
     // 3.5. Нормализация legacy socials (если ранее туда попал служебный max://user?id=...)
-    if (phoneDigits) {
+    if (primaryPhoneDigits) {
       for (const social of existingSocials) {
         if (social.kind === "max" && social.value.startsWith("max://user")) {
-          social.value = `+${phoneDigits}`;
+          social.value = `+${primaryPhoneDigits}`;
           if (!enrichedFields.includes("socials:max")) {
             enrichedFields.push("socials:max");
           }
@@ -478,6 +525,7 @@ export class CrmEnrichmentService {
     const enrichmentMeta = {
       status: "completed",
       checked_at: new Date().toISOString(),
+      checked_phones: candidatePhoneDigits.map((d) => `+${d}`),
       channels: {
         telegram: {
           exists: tgRes?.exists ?? false,
@@ -494,7 +542,7 @@ export class CrmEnrichmentService {
         },
         whatsapp: {
           exists: waRes?.exists ?? false,
-          phone: waRes?.exists ? `+${phoneDigits}` : null,
+          phone: waRes?.exists && waMatchedDigits ? `+${waMatchedDigits}` : null,
           error: waRes?.error ?? null,
         },
       },
@@ -527,12 +575,15 @@ export class CrmEnrichmentService {
       }
 
       if (targetDealId) {
-        const displayTarget = hasValidPhone ? `+${phoneDigits}` : `MAX ID ${maxUserId || maxChatId || contactId}`;
-        const isDummy = hasValidPhone ? isFakeOrDummyPhone(phoneDigits) : false;
+        const displayTarget = hasValidPhone
+          ? candidatePhoneDigits.map((d) => `+${d}`).join(", ")
+          : `MAX ID ${maxUserId || maxChatId || contactId}`;
+        const isDummy = hasValidPhone ? candidatePhoneDigits.every((d) => isFakeOrDummyPhone(d)) : false;
         const tgLabel = tgRes?.exists
           ? `Telegram: найден (${tgRes.username ? `@${tgRes.username}` : `ID: ${tgRes.userId}`})`
           : "Telegram: не найден";
-        const waLabel = waRes?.exists && hasValidPhone ? `WhatsApp: активен (+${phoneDigits})` : "WhatsApp: не найден";
+        const waLabel =
+          waRes?.exists && waMatchedDigits ? `WhatsApp: активен (+${waMatchedDigits})` : "WhatsApp: не найден";
         const maxLabel = maxRes?.exists
           ? `MAX: найден (${maxRes.username ? `@${maxRes.username}` : maxRes.phone || maxRes.userId || "активен"})`
           : "MAX: не найден";
@@ -540,7 +591,7 @@ export class CrmEnrichmentService {
         const dummyHeader = isDummy ? "⚠️ Внимание: номер определен как фиктивный/тестовый!\n" : "";
         const auditMessage = `${dummyHeader}Результат проверки мессенджеров для ${displayTarget}:\n• ${tgLabel}\n• ${waLabel}\n• ${maxLabel}`;
 
-        const auditMetaPhone = hasValidPhone ? `+${phoneDigits}` : displayTarget;
+        const auditMetaPhone = hasValidPhone ? `+${primaryPhoneDigits}` : displayTarget;
         const auditMeta = JSON.stringify({
           event: "messenger_verification",
           phone: auditMetaPhone,

@@ -174,4 +174,55 @@ describe("CrmEnrichmentService (Block 4.2 Cross-Channel Enrichment)", () => {
     expect(updateParams?.[4]).toBe("+79257002262");
     expect(updateParams?.[8]).toBe("+79257002262");
   });
+
+  it("checks additional_phones when primary phone has no messengers", async () => {
+    mockQueryOne.mockResolvedValueOnce({
+      id: "contact-multi-1",
+      first_name: "Станислав",
+      last_name: "Дьяков",
+      phone: "+79164735257",
+      additional_phones: [
+        { number: "+79939071910", countryCode: "RU", callingCode: "+7" },
+      ],
+      telegram_username: null,
+      telegram_chat_id: null,
+      whatsapp: null,
+      socials: [],
+    });
+
+    const mockTelegram = vi.fn(async (phone: string) =>
+      phone === "79939071910"
+        ? { exists: true, userId: "99887766", username: "stanislav_2" }
+        : { exists: false },
+    );
+    const mockMax = vi.fn().mockResolvedValue({ exists: false });
+    const mockWhatsApp = vi.fn(async (phone: string) =>
+      phone === "79939071910"
+        ? { exists: true, jid: "79939071910@s.whatsapp.net" }
+        : { exists: false },
+    );
+
+    const service = new CrmEnrichmentService({
+      checkTelegram: mockTelegram,
+      checkMax: mockMax,
+      checkWhatsApp: mockWhatsApp,
+    });
+
+    const res = await service.enrichContact("tenant-1", "contact-multi-1");
+
+    expect(res.ok).toBe(true);
+    expect(mockTelegram).toHaveBeenCalledTimes(2);
+    expect(mockTelegram).toHaveBeenNthCalledWith(1, "79164735257", "tenant-1");
+    expect(mockTelegram).toHaveBeenNthCalledWith(2, "79939071910", "tenant-1");
+    expect(mockWhatsApp).toHaveBeenCalledTimes(2);
+    expect(mockWhatsApp).toHaveBeenNthCalledWith(2, "79939071910", "tenant-1");
+    expect(mockMax).toHaveBeenCalledTimes(2);
+
+    expect(res.enrichedFields).toContain("telegram_username");
+    expect(res.enrichedFields).toContain("telegram_chat_id");
+    expect(res.enrichedFields).toContain("whatsapp");
+    const updateParams = mockTxQuery.mock.calls[0]?.[1];
+    expect(updateParams?.[2]).toBe("stanislav_2");
+    expect(updateParams?.[4]).toBe("+79939071910");
+  });
 });
