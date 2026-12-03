@@ -379,7 +379,7 @@ const STOP_WORDS_SET = new Set([
 const NON_NAME_SUFFIX_RE =
   /(?:ться|тись|ешь|ёшь|ишь|ете|ёте|ите|уют|юют|ать|ять|еть|ить|уть|оть|ыть|ала|яла|ела|ила|али|яли|ели|или|ого|его|ому|ему|ыми|ими|ую|юю|ая|яя|ое|ее|ые|ие)$/i;
 
-const KNOWN_SAFE_NAMES = new Set(Object.values(LATIN_TO_CYRILLIC_NAMES).map((n) => n.toLowerCase()));
+const KNOWN_SAFE_NAMES = new Set(Object.values(COMMON_NAMES_DICT).map((n) => n.toLowerCase()));
 
 /**
  * Отсекает явные не-имена (глаголы, прилагательные, наречия, местоимения, числительные)
