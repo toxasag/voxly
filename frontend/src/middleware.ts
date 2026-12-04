@@ -34,6 +34,9 @@ const PROTECTED_PREFIXES = [
   "/dashboard",
   "/analytics",
   "/modules",
+  "/menu",
+  "/partner",
+  "/services",
   "/superadmin",
   // Разделы управления платформой. Наличие сессии проверяется здесь, а роль
   // platform_owner — на бэкенде (403) и в PlatformOwnerGuard: JWT на Edge не

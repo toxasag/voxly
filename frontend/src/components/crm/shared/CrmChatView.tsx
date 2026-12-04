@@ -1612,8 +1612,8 @@ export function CrmChatView({
       )}
 
       {/* Шапка: статус AI-автопилота и управление */}
-      <div className="flex shrink-0 items-center justify-between border-b border-[#e5e5e5] bg-[#fbfbfb] px-4 py-2.5">
-        <div className="flex items-center gap-3">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[#e5e5e5] bg-[#fbfbfb] px-3 py-2 md:px-4 md:py-2.5">
+        <div className="flex flex-wrap items-center gap-2 md:gap-3 min-w-0">
           <div className="flex items-center gap-2">
             <span className="relative flex h-2.5 w-2.5">
               {isAiActive ? (
@@ -1677,7 +1677,7 @@ export function CrmChatView({
         </div>
 
         {/* Кнопки переключения режима AI и пометки личного контакта */}
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5 md:gap-2">
           {isPersonal ? (
             <div className="flex items-center gap-1.5">
               <span className="inline-flex items-center gap-1 rounded-[4px] border border-[#fef08a] bg-[#fefce8] px-2 py-0.5 text-[11px] font-medium text-[#854d0e]">

@@ -649,14 +649,14 @@ function FinancePageContent() {
   return (
     <Guard requiredPermission="finance:read" requiredModule="finance">
       <div className="space-y-5">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
           <div><h1 className="text-xl font-bold text-[#111111]">Финансы</h1><p className="mt-1 text-sm text-[#666666]">Счета, операции, выставленные счета и прибыль</p></div>
-          <div className="flex items-center gap-2">
-            <button type="button" onClick={() => setCategoriesModalOpen(true)} className="flex items-center gap-1.5 rounded-lg border border-[#e5e5e5] bg-white px-3 py-2 text-xs font-medium text-[#111111] hover:bg-[#fafafa] transition-colors"><FolderTree className="h-3.5 w-3.5 text-[#666666]" />Статьи</button>
-            <button type="button" onClick={() => setTransferOpen(true)} className="flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-xs font-medium text-sky-700 hover:bg-sky-100 transition-colors"><ArrowRightLeft className="h-3.5 w-3.5" />Перевод</button>
-            <button type="button" onClick={() => setInvoiceCreateOpen(true)} className="flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-700 hover:bg-emerald-100 transition-colors"><Receipt className="h-3.5 w-3.5" />Новый счёт</button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button type="button" onClick={() => setCategoriesModalOpen(true)} className="flex items-center gap-1.5 rounded-lg border border-[#e5e5e5] bg-white px-3 py-2 text-xs font-medium text-[#111111] hover:bg-[#fafafa] transition-colors"><FolderTree className="h-3.5 w-3.5 shrink-0 text-[#666666]" />Статьи</button>
+            <button type="button" onClick={() => setTransferOpen(true)} className="flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-xs font-medium text-sky-700 hover:bg-sky-100 transition-colors"><ArrowRightLeft className="h-3.5 w-3.5 shrink-0" />Перевод</button>
+            <button type="button" onClick={() => setInvoiceCreateOpen(true)} className="flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-700 hover:bg-emerald-100 transition-colors"><Receipt className="h-3.5 w-3.5 shrink-0" />Новый счёт</button>
             <button type="button" onClick={() => setTxModalOpen(true)}
-              className={cn("flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-medium transition-colors bg-[#4a38f5] text-white hover:bg-[#3d2ee0]")}><Plus className="h-4 w-4" />Операция</button>
+              className={cn("flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-medium transition-colors bg-[#4a38f5] text-white hover:bg-[#3d2ee0]")}><Plus className="h-4 w-4 shrink-0" />Операция</button>
           </div>
         </div>
 
@@ -670,8 +670,8 @@ function FinancePageContent() {
         <BalanceCards accounts={accounts} onAddAccount={() => setAccountModalOpen(true)} />
 
         {/* Tab Switcher */}
-        <div className="flex items-center gap-1 rounded-lg bg-white border border-[#e5e5e5] p-1 w-fit">
-          {TABS.map(t => { const Icon = t.icon; return (<button key={t.key} type="button" onClick={() => setTab(t.key)} className={cn("flex items-center gap-2 rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer", tab === t.key ? "bg-[#4a38f5] text-white" : "text-[#666666] hover:text-[#111111]")}><Icon className="h-3.5 w-3.5" />{t.label}</button>); })}
+        <div className="flex w-full max-w-full items-center gap-1 overflow-x-auto no-scrollbar rounded-lg border border-[#e5e5e5] bg-white p-1 md:w-fit">
+          {TABS.map(t => { const Icon = t.icon; return (<button key={t.key} type="button" onClick={() => setTab(t.key)} className={cn("flex shrink-0 whitespace-nowrap items-center gap-2 rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer", tab === t.key ? "bg-[#4a38f5] text-white" : "text-[#666666] hover:text-[#111111]")}><Icon className="h-3.5 w-3.5 shrink-0" />{t.label}</button>); })}
         </div>
 
         {/* Tab Content */}
