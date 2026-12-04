@@ -1,0 +1,31 @@
+- generic [ref=f9e1]:
+  - generic [ref=f9e3]:
+    - generic [ref=f9e4]:
+      - link "GETVOXLY" [ref=f9e5] [cursor=pointer]:
+        - /url: /
+      - paragraph [ref=f9e12]: Вход в рабочее пространство
+    - generic [ref=f9e14]:
+      - generic [ref=f9e15]:
+        - generic [ref=f9e16]: E-mail
+        - textbox "E-mail" [active] [ref=f9e18]:
+          - /placeholder: you@company.ru
+      - generic [ref=f9e19]:
+        - generic [ref=f9e20]: Пароль
+        - generic [ref=f9e21]:
+          - textbox "Пароль" [ref=f9e22]:
+            - /placeholder: ••••••••
+          - button "Показать пароль" [ref=f9e23]
+      - group "Доставка одноразового кода" [ref=f9e27]:
+        - generic [ref=f9e29]:
+          - button "Telegram" [ref=f9e30]
+          - button "MAX" [ref=f9e34]
+        - paragraph [ref=f9e37]: Код придёт в Telegram. Если бот ещё не привязан, появится ссылка на подключение.
+      - button "Войти" [ref=f9e38]
+      - paragraph [ref=f9e41]:
+        - button "Забыли пароль?" [ref=f9e42]
+      - paragraph [ref=f9e43]:
+        - text: Нет аккаунта?
+        - link "Зарегистрировать компанию" [ref=f9e44] [cursor=pointer]:
+          - /url: /register
+  - region "Notifications alt+T"
+  - alert [ref=f9e45]

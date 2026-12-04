@@ -1,0 +1,97 @@
+- generic [active] [ref=e1]:
+  - main [ref=e2]:
+    - generic [ref=e4]:
+      - link "GETVOXLY" [ref=e5] [cursor=pointer]:
+        - /url: /
+      - link "Регистрация" [ref=e13] [cursor=pointer]:
+        - /url: /register
+    - generic [ref=e15]:
+      - generic [ref=e16]:
+        - generic [ref=e17]: GETVOXLY
+        - text: CRM нового поколения
+      - heading "Управляйте клиентами, продажами и сервисом в одном месте" [level=1] [ref=e22]
+      - paragraph [ref=e23]: Модульная B2B-платформа с AI-ботами, омниканальными чатами и встроенным сервисным центром. Подключите нужные модули и начните работать за минуты.
+      - generic [ref=e24]:
+        - link "Попробовать бесплатно" [ref=e25] [cursor=pointer]:
+          - /url: /login
+        - link "Войти" [ref=e28] [cursor=pointer]:
+          - /url: /login
+    - generic [ref=e33]:
+      - generic [ref=e34]:
+        - heading "Всё, что нужно вашему бизнесу" [level=2] [ref=e35]
+        - paragraph [ref=e36]: Каждый модуль работает самостоятельно и интегрируется с другими. Подключайте то, что нужно сейчас — остальное добавите позже.
+      - generic [ref=e37]:
+        - generic [ref=e38]:
+          - heading "AI-боты" [level=3] [ref=e43]
+          - paragraph [ref=e44]: Плагинные LLM-ассистенты для продаж, поддержки и автоматизации рутинных задач. Настройте промпт — бот работает 24/7.
+        - generic [ref=e45]:
+          - heading "Омниканальные чаты" [level=3] [ref=e49]
+          - paragraph [ref=e50]: WhatsApp, Telegram и другие каналы в едином интерфейсе. Клиент пишет откуда удобно — вы отвечаете в CRM.
+        - generic [ref=e51]:
+          - heading "CRM" [level=3] [ref=e58]
+          - paragraph [ref=e59]: Контакты, компании, сделки с Kanban-доской и таймлайном. Полная история коммуникаций по каждому клиенту.
+        - generic [ref=e60]:
+          - heading "Сервисный центр" [level=3] [ref=e64]
+          - paragraph [ref=e65]: Ремонтные заказы, склад запчастей, учёт устройств. Модуль для сервисных бизнесов из коробки.
+        - generic [ref=e66]:
+          - heading "Финансы" [level=3] [ref=e70]
+          - paragraph [ref=e71]: Счета, транзакции, кассовые счета и аналитика. Интеграция с бухгалтерией через универсальный API.
+        - generic [ref=e72]:
+          - heading "Модульная архитектура" [level=3] [ref=e76]
+          - paragraph [ref=e77]: Подключайте только нужные модули через маркетплейс. Изолированные данные, единая база клиентов.
+    - generic [ref=e79]:
+      - generic [ref=e80]:
+        - heading "Простые и прозрачные тарифы" [level=2] [ref=e81]
+        - paragraph [ref=e82]: Начните бесплатно. Масштабируйтесь, когда будете готовы.
+      - generic [ref=e83]:
+        - generic [ref=e84]:
+          - heading "Старт" [level=3] [ref=e85]
+          - paragraph [ref=e86]: Для знакомства с платформой
+          - generic [ref=e87]:
+            - generic [ref=e88]: Бесплатно
+            - generic [ref=e89]: / мес
+          - link "Начать" [ref=e90] [cursor=pointer]:
+            - /url: /login
+          - list [ref=e91]:
+            - listitem [ref=e92]: До 100 контактов
+            - listitem [ref=e95]: CRM-модуль
+            - listitem [ref=e98]: 1 пользователь
+            - listitem [ref=e101]: Email-поддержка
+        - generic [ref=e104]:
+          - generic [ref=e105]: Популярный
+          - heading "Бизнес" [level=3] [ref=e106]
+          - paragraph [ref=e107]: Для растущих команд
+          - generic [ref=e108]:
+            - generic [ref=e109]: 4 990
+            - generic [ref=e110]: / мес
+          - link "Подключить" [ref=e111] [cursor=pointer]:
+            - /url: /login
+          - list [ref=e112]:
+            - listitem [ref=e113]: Неограниченные контакты
+            - listitem [ref=e116]: CRM + Сервисный центр
+            - listitem [ref=e119]: WhatsApp и Telegram
+            - listitem [ref=e122]: AI-бот (базовый)
+            - listitem [ref=e125]: До 5 пользователей
+            - listitem [ref=e128]: Приоритетная поддержка
+        - generic [ref=e131]:
+          - heading "Enterprise" [level=3] [ref=e132]
+          - paragraph [ref=e133]: Полный контроль и кастомизация
+          - generic [ref=e134]: Индивидуально
+          - link "Подключить" [ref=e136] [cursor=pointer]:
+            - /url: /login
+          - list [ref=e137]:
+            - listitem [ref=e138]: Все модули включены
+            - listitem [ref=e141]: Неограниченные пользователи
+            - listitem [ref=e144]: AI-боты (продвинутые)
+            - listitem [ref=e147]: SLA 99.9%
+            - listitem [ref=e150]: Выделенный менеджер
+            - listitem [ref=e153]: Кастомные интеграции
+    - generic [ref=e157]:
+      - generic [ref=e158]:
+        - link "GETVOXLY" [ref=e159] [cursor=pointer]:
+          - /url: /
+        - generic [ref=e166]: — модульная CRM-платформа
+      - link "Войти в аккаунт" [ref=e167] [cursor=pointer]:
+        - /url: /login
+  - region "Notifications alt+T"
+  - alert [ref=e171]
