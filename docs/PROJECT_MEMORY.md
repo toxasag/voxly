@@ -11,6 +11,23 @@
 - Внешний домен: https://getvoxly.com / https://vibecode.team-big.ru/.
 - Интеграции: Telegram bot / user api, CRM deals & contacts pipeline.
 
+## 2026-12-04: Выбор сделки клиента в карточке наряда и итоги во вкладке «Работы и запчасти»
+- **Что изменено:**
+  1. `backend/src/modules/repairs/repairs.service.ts` (`RepairsService.update`):
+     - Добавлена проверка принадлежности выбранного `deal_id` текущему `tenant_id` (`NotFoundError`, если сделка не найдена/удалена).
+     - При смене `deal_id` пересчитываются бюджет (`syncDealBudgetFromRepairs`) и статус завершения (`syncDealCompletionFromRepairs`) не только новой, но и прежней сделки.
+     - Предотвращено случайное переименование новой сделки по `deal_title` при смене `deal_id`.
+  2. `frontend/src/app/(dashboard)/repairs/[id]/page.tsx`:
+     - В блоке «Сделка CRM» при редактировании наряда текстовый ввод «Название сделки» заменён на выбор сделки текущего клиента через `useContactDealsHistory(detail?.customerId)` + `CreatableCombobox` с передачей `deal_id` и обработкой отсутствия клиента / загрузки / пустого списка сделок.
+     - Во вкладке «Работы и запчасти» в `<PartsTable>` передаётся `worksTotal` (реактивная сумма работ из `ticket.work_items`).
+  3. `frontend/src/components/repairs/detail/PartsTable.tsx`:
+     - Метка `Итого розница:` переименована в `Итого запчасти:`.
+     - Добавлена строка `Итого сумма:` (`worksTotal + totalRetail`) с реактивным пересчётом при изменении работ и запчастей.
+  4. `frontend/src/lib/api/use-repairs.ts`:
+     - В `useUpdateRepair` добавлена инвалидация кэша `["contacts", order.customerId, "deals-history"]`.
+- **Где ещё используется:** `PartsTable` также покрыт тестом `PartsTable.test.tsx` (обратная совместимость сохранена за счёт опционального `worksTotal`).
+- **Ограничения среды:** в worktree отсутствуют локальные `node_modules`, проверка `tsc --noEmit` запускалась через системный `node` с `--typeRoots` внешнего `node_modules`. Деплой не выполнялся.
+
 ## 2026-12-03: Проверка мессенджеров по дополнительным номерам телефона контакта (`additional_phones`)
 - **Root Cause:**
   1. `CrmEnrichmentService.enrichContactInTenant` (`backend/src/modules/crm/enrichment.service.ts`) выбирал только `phone` (без `additional_phones`) и выполнял проверку каналов (`Telegram`, `MAX`, `WhatsApp`) только для одного номера (`options?.phoneOverride ?? contact.phone`).
