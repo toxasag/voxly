@@ -21,6 +21,7 @@ import { useClickOutside } from "@/lib/hooks/use-click-outside";
 interface PartsTableProps {
   orderId?: string;
   items: PartItem[];
+  worksTotal?: number;
   onChange?: (items: PartItem[]) => void;
   onDraftStateChange?: (draftLabel: string | null) => void;
 }
@@ -33,7 +34,7 @@ function formatCost(amount: number): string {
   }).format(amount);
 }
 
-export function PartsTable({ orderId, items, onChange, onDraftStateChange }: PartsTableProps) {
+export function PartsTable({ orderId, items, worksTotal, onChange, onDraftStateChange }: PartsTableProps) {
   const [newName, setNewName] = useState("");
   const [newArticle, setNewArticle] = useState("");
   const [newQty, setNewQty] = useState("1");
@@ -770,17 +771,29 @@ export function PartsTable({ orderId, items, onChange, onDraftStateChange }: Par
         )}
       </div>
 
-      {/* Итого по запчастям */}
-      {items.length > 0 && (
-        <div className="border-t border-[#e5e5e5] bg-[#fafafa] px-4 py-3 flex items-center justify-between text-xs">
-          <div className="flex items-center gap-4 text-[#666666]">
-            <span>Закупка: <b className="font-mono text-[#111111]">{formatCost(totalCost)}</b></span>
-            <span>Маржа: <b className="font-mono text-emerald-700">{formatCost(totalMargin)}</b></span>
-          </div>
-          <div className="flex items-center gap-2">
-            <span className="text-[#666666]">Итого розница:</span>
-            <span className="text-sm font-bold text-[#111111] font-mono">{formatCost(totalRetail)}</span>
-          </div>
+      {/* Итого по запчастям и общая сумма наряда */}
+      {(items.length > 0 || (worksTotal !== undefined && worksTotal > 0)) && (
+        <div className="border-t border-[#e5e5e5] bg-[#fafafa] px-4 py-3 space-y-1.5 text-xs">
+          {items.length > 0 && (
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-4 text-[#666666]">
+                <span>Закупка: <b className="font-mono text-[#111111]">{formatCost(totalCost)}</b></span>
+                <span>Маржа: <b className="font-mono text-emerald-700">{formatCost(totalMargin)}</b></span>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="text-[#666666]">Итого запчасти:</span>
+                <span className="text-sm font-bold text-[#111111] font-mono">{formatCost(totalRetail)}</span>
+              </div>
+            </div>
+          )}
+          {worksTotal !== undefined && (
+            <div className="flex items-center justify-end gap-2 pt-1 border-t border-[#ececec]">
+              <span className="text-[#666666]">Итого сумма:</span>
+              <span className="text-sm font-bold text-[#111111] font-mono">
+                {formatCost(worksTotal + totalRetail)}
+              </span>
+            </div>
+          )}
         </div>
       )}
 

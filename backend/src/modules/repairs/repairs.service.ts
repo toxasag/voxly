@@ -1540,6 +1540,7 @@ export class RepairsService {
     payload: UpdateRepairPayload,
   ): Promise<RepairOrderDTO | null> {
     const existing = await queryOne<{
+      deal_id: string | null;
       equipment_type: string;
       equipment_brand: string;
       equipment_model: string;
@@ -1548,7 +1549,7 @@ export class RepairsService {
       defect_description: string;
       malfunctions: string[] | null;
     }>(
-      `SELECT equipment_type, equipment_brand, equipment_model,
+      `SELECT deal_id, equipment_type, equipment_brand, equipment_model,
               package_contents, package_contents_items,
               defect_description, malfunctions
        FROM repair_orders
@@ -1569,7 +1570,17 @@ export class RepairsService {
     if (payload.customer_name !== undefined) push("customer_name", payload.customer_name);
     if (payload.customer_phone !== undefined) push("customer_phone", payload.customer_phone);
     if (payload.deal_id !== undefined) {
-      push("deal_id", nullIfBlank(payload.deal_id));
+      const nextDealId = nullIfBlank(payload.deal_id);
+      if (nextDealId !== null) {
+        const targetDeal = await queryOne<{ id: string }>(
+          `SELECT id FROM deals WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL`,
+          [tenantId, nextDealId],
+        );
+        if (targetDeal === null) {
+          throw new NotFoundError("Выбранная сделка не найдена");
+        }
+      }
+      push("deal_id", nextDealId);
     }
     if (payload.customer_id !== undefined) {
       const custId = nullIfBlank(payload.customer_id);
@@ -1810,7 +1821,9 @@ export class RepairsService {
     }
 
     // Синхронизация названия и заметки сделки CRM
-    if (current.dealId && payload.deal_title && payload.deal_title.trim()) {
+    const isSameDeal =
+      payload.deal_id === undefined || nullIfBlank(payload.deal_id) === existing.deal_id;
+    if (isSameDeal && current.dealId && payload.deal_title && payload.deal_title.trim()) {
       await query(
         `UPDATE deals SET title = $1 WHERE tenant_id = $2 AND id = $3`,
         [payload.deal_title.trim(), tenantId, current.dealId],
@@ -1835,6 +1848,10 @@ export class RepairsService {
     }
 
     const updated = await this.get(tenantId, id);
+    if (existing.deal_id && existing.deal_id !== updated?.dealId) {
+      void this.syncDealBudgetFromRepairs(tenantId, existing.deal_id);
+      void dealsService.syncDealCompletionFromRepairs(tenantId, existing.deal_id);
+    }
     if (updated?.dealId) {
       void this.syncDealBudgetFromRepairs(tenantId, updated.dealId);
       if (updated.status !== "rejected") {
