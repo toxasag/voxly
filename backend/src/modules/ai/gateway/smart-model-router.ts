@@ -99,6 +99,28 @@ export class SmartModelRouter {
   }
 
   /**
+   * Объединяет все сообщения с role: "system" в одно ведущее system-сообщение,
+   * чтобы адаптеры провайдеров (например, Gemini) не затирали основной промпт последним.
+   */
+  private mergeSystemMessages(
+    messages: SmartModelRouterInput["messages"],
+  ): Array<{ role: "system" | "user" | "assistant"; content: string }> {
+    const systemParts: string[] = [];
+    const rest: Array<{ role: "system" | "user" | "assistant"; content: string }> = [];
+
+    for (const msg of messages) {
+      if (msg.role === "system") {
+        if (msg.content.trim().length > 0) systemParts.push(msg.content);
+      } else {
+        rest.push(msg);
+      }
+    }
+
+    if (systemParts.length === 0) return rest;
+    return [{ role: "system", content: systemParts.join("\n\n") }, ...rest];
+  }
+
+  /**
    * Разбор OpenAI-совместимого ответа completion.
    */
   private parseCompletion(body: unknown, fallbackModel: string): { content: string; tokensIn: number; tokensOut: number; model: string } {
@@ -243,7 +265,7 @@ export class SmartModelRouter {
           },
           body: JSON.stringify({
             model: selectedSlot.model,
-            messages: input.messages,
+            messages: this.mergeSystemMessages(input.messages),
             temperature: input.temperature ?? 0.7,
             max_tokens: input.maxTokens ?? 1024,
             stream: false,

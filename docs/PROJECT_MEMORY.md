@@ -2277,3 +2277,11 @@
   - `backend/src/modules/ai/ai.service.ts`: нейтрализован род в шаблоне (`посмотрю по прайсу`), добавлены правила уважения отказа от звонка и запрета смены персонажа.
   - `backend/src/tests/identity-resolution.test.ts` и `backend/src/tests/dialogue-guards.test.ts`: добавлены unit-тесты на все 5 сценариев.
 - **Верификация:** `git diff --check` и проверка на `any`/`@ts-ignore` пройдены чисто; `tsc`/`vitest` в worktree не запускались из-за отсутствия `node_modules`. Деплой не выполнялся.
+
+### 2026-12-04 — Фикс затирания system_prompt вторым system-сообщением и чистка триггеров рода
+- **Первопричина:** В `prepareReply` (`agent-pipeline.service.ts`) директивы `dialogueState.systemDirectives` и `LANGUAGE SWITCH DIRECTIVE` передавались отдельными сообщениями с `role: "system"`, из-за чего Gemini-адаптер перезаписывал `systemInstruction` последним `system`-сообщением и стирал основной `systemPrompt` (`tokens_in` падал с `11 000` до `1 638`). Кроме того, слова-примеры из `[GRAMMAR GENDER]` («уточнила», «зафиксировала», «готова», «рада») вызывали канцелярит.
+- **Что изменено:**
+  - `backend/src/modules/ai/agent-pipeline.service.ts`: все директивы объединены в одно ведущее сообщение `role: "system"`.
+  - `backend/src/modules/ai/gateway/smart-model-router.ts`: добавлен `mergeSystemMessages()` на уровне шлюза для защиты любых вызовов от множественных `role: "system"`.
+  - `backend/src/modules/ai/dialogue-guards.ts`: убраны слова-триггеры из директивы `[GRAMMAR GENDER]`.
+  - `backend/src/modules/crm/identity-resolution.ts` и `backend/src/tests/identity-resolution.test.ts`: добавлены `нет`, `да`, `через`, `дрлг`, `еже` в `STOP_WORDS_SET` и тесты.
