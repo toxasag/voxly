@@ -1,6 +1,13 @@
 import { getEnv } from "../../config/env.js";
-import { maskApiKey } from "../../lib/mask.utils.js";
-import { query, queryOne, runWithPlatformScope } from "../../db/client.js";
+import { getApiKeyFingerprint, maskApiKey } from "../../lib/mask.utils.js";
+import { queryOne, runWithPlatformScope, transaction } from "../../db/client.js";
+import {
+  dedupeKeys,
+  filterOutInvalidStoredKeys,
+  isValidAsciiApiKeyFormat,
+  resolveMaskedKey,
+  sanitizeApiKey,
+} from "./api-key-pool.utils.js";
 
 export type LlmProviderType = "gemini" | "openai" | "openrouter" | "deepseek" | "custom";
 
@@ -23,6 +30,7 @@ export interface LlmProviderDTO {
   baseUrl: string;
   apiKeysCount: number;
   maskedKeys: string[];
+  keyFingerprints: string[];
   chatModel: string;
   embeddingModel: string;
   isActive: boolean;
@@ -35,6 +43,7 @@ export interface LlmProviderPayload {
   providerType: LlmProviderType;
   baseUrl: string;
   apiKeys?: string[];
+  keyFingerprints?: (string | null)[];
   chatModel: string;
   embeddingModel: string;
   isActive: boolean;
@@ -81,7 +90,8 @@ export interface AvailableModelItem {
 export interface KeyVerificationResult {
   index: number;
   maskedKey: string;
-  status: "valid" | "invalid" | "pending_activation";
+  fingerprint?: string;
+  status: "valid" | "invalid" | "pending_activation" | "rate_limited";
   statusCode?: number;
   message: string;
   modelsCount?: number;
@@ -95,6 +105,7 @@ export interface VerifyProviderKeysResult {
     valid: number;
     invalid: number;
     pendingActivation?: number;
+    rateLimited?: number;
   };
   results: KeyVerificationResult[];
   models?: AvailableModelItem[];
@@ -267,7 +278,8 @@ export class PlatformConfigService {
       providerType: p.providerType,
       baseUrl: p.baseUrl,
       apiKeysCount: p.apiKeys.length,
-      maskedKeys: p.apiKeys.map(maskApiKey),
+      maskedKeys: p.apiKeys.map((k) => maskApiKey(k)),
+      keyFingerprints: p.apiKeys.map((k) => getApiKeyFingerprint(k)),
       chatModel: p.chatModel,
       embeddingModel: p.embeddingModel,
       isActive: p.isActive,
@@ -284,6 +296,7 @@ export class PlatformConfigService {
           baseUrl: effective.llm.baseUrl ?? "",
           apiKeysCount: effective.llm.apiKey ? 1 : 0,
           maskedKeys: effective.llm.apiKey ? [maskApiKey(effective.llm.apiKey)] : [],
+          keyFingerprints: effective.llm.apiKey ? [getApiKeyFingerprint(effective.llm.apiKey)] : [],
           chatModel: effective.llm.chatModel,
           embeddingModel: effective.llm.embeddingModel,
           isActive: true,
@@ -476,176 +489,182 @@ export class PlatformConfigService {
     this.cacheExpiresAt = 0;
 
     await runWithPlatformScope(async () => {
-      const current = await queryOne<PlatformIntegrationsRow>(
-        `SELECT * FROM platform_integrations_config WHERE id = 'default'`,
-      );
+      await transaction(async (tx) => {
+        const current = await tx.queryOne<PlatformIntegrationsRow>(
+          `SELECT * FROM platform_integrations_config WHERE id = 'default' FOR UPDATE`,
+        );
 
-      // Robokassa values
-      let nextLogin = current?.robokassa_login ?? null;
-      let nextPass1 = current?.robokassa_password_1 ?? null;
-      let nextPass2 = current?.robokassa_password_2 ?? null;
-      let nextIsTest = current?.robokassa_is_test ?? true;
-      let nextHashAlgo = current?.robokassa_hash_algo ?? "SHA256";
-      let nextTax = current?.robokassa_tax ?? "none";
+        // Robokassa values
+        let nextLogin = current?.robokassa_login ?? null;
+        let nextPass1 = current?.robokassa_password_1 ?? null;
+        let nextPass2 = current?.robokassa_password_2 ?? null;
+        let nextIsTest = current?.robokassa_is_test ?? true;
+        let nextHashAlgo = current?.robokassa_hash_algo ?? "SHA256";
+        let nextTax = current?.robokassa_tax ?? "none";
 
-      if (payload.robokassa) {
-        if (payload.robokassa.merchantLogin !== undefined) {
-          nextLogin = payload.robokassa.merchantLogin.trim() || null;
+        if (payload.robokassa) {
+          if (payload.robokassa.merchantLogin !== undefined) {
+            nextLogin = payload.robokassa.merchantLogin.trim() || null;
+          }
+          if (
+            payload.robokassa.password1 !== undefined &&
+            payload.robokassa.password1.trim() &&
+            !payload.robokassa.password1.includes("•")
+          ) {
+            nextPass1 = payload.robokassa.password1.trim();
+          }
+          if (
+            payload.robokassa.password2 !== undefined &&
+            payload.robokassa.password2.trim() &&
+            !payload.robokassa.password2.includes("•")
+          ) {
+            nextPass2 = payload.robokassa.password2.trim();
+          }
+          if (payload.robokassa.isTest !== undefined) {
+            nextIsTest = payload.robokassa.isTest;
+          }
+          if (payload.robokassa.hashAlgo !== undefined) {
+            nextHashAlgo = payload.robokassa.hashAlgo;
+          }
+          if (payload.robokassa.tax !== undefined) {
+            nextTax = payload.robokassa.tax;
+          }
         }
-        if (
-          payload.robokassa.password1 !== undefined &&
-          payload.robokassa.password1.trim() &&
-          !payload.robokassa.password1.includes("•")
-        ) {
-          nextPass1 = payload.robokassa.password1.trim();
-        }
-        if (
-          payload.robokassa.password2 !== undefined &&
-          payload.robokassa.password2.trim() &&
-          !payload.robokassa.password2.includes("•")
-        ) {
-          nextPass2 = payload.robokassa.password2.trim();
-        }
-        if (payload.robokassa.isTest !== undefined) {
-          nextIsTest = payload.robokassa.isTest;
-        }
-        if (payload.robokassa.hashAlgo !== undefined) {
-          nextHashAlgo = payload.robokassa.hashAlgo;
-        }
-        if (payload.robokassa.tax !== undefined) {
-          nextTax = payload.robokassa.tax;
-        }
-      }
 
-      // Existing stored providers for unmasking
-      const existingProviders = Array.isArray(current?.llm_providers)
-        ? (current.llm_providers as LlmProviderStoredItem[])
-        : [];
+        // Existing stored providers for unmasking
+        const existingProviders = Array.isArray(current?.llm_providers)
+          ? (current.llm_providers as LlmProviderStoredItem[])
+          : [];
 
-      // LLM values
-      let nextLlmUrl = current?.llm_api_base_url ?? null;
-      let nextLlmKey = current?.llm_api_key ?? null;
-      let nextLlmEmbedModel = current?.llm_embedding_model ?? "text-embedding-3-small";
-      let nextLlmChatModel = current?.llm_chat_model ?? "openai/gpt-4o-mini";
-      let nextProviders: LlmProviderStoredItem[] = existingProviders;
+        // LLM values
+        let nextLlmUrl = current?.llm_api_base_url ?? null;
+        let nextLlmKey = current?.llm_api_key ?? null;
+        let nextLlmEmbedModel = current?.llm_embedding_model ?? "text-embedding-3-small";
+        let nextLlmChatModel = current?.llm_chat_model ?? "openai/gpt-4o-mini";
+        let nextProviders: LlmProviderStoredItem[] = existingProviders;
 
-      if (payload.llmProviders !== undefined) {
-        nextProviders = payload.llmProviders.map((p) => {
-          const prevMatch = existingProviders.find((ep) => ep.id === p.id);
-          const rawKeys = p.apiKeys ?? [];
+        if (payload.llmProviders !== undefined) {
+          nextProviders = payload.llmProviders.map((p) => {
+            const prevMatch = existingProviders.find((ep) => ep.id === p.id);
+            const storedKeys = prevMatch?.apiKeys ?? [];
+            const rawKeys = p.apiKeys ?? [];
+            const usedIndices = new Set<number>();
 
-          // Восстанавливаем оригинальные ключи для тех строк, которые пришли замаскированными
-          const unmaskedKeys: string[] = [];
-          for (let i = 0; i < rawKeys.length; i++) {
-            const raw = rawKeys[i];
-            if (!raw) continue;
-            const k = raw.trim();
-            if (!k) continue;
+            // Восстанавливаем оригинальные ключи строго по отпечатку или точному совпадению маски
+            const unmaskedKeys: string[] = [];
+            for (let i = 0; i < rawKeys.length; i++) {
+              const raw = rawKeys[i];
+              if (!raw) continue;
+              const k = sanitizeApiKey(raw);
+              if (!k) continue;
 
-            if (k.includes("•")) {
-              // Ищем исходный ключ из базы
-              let restored = prevMatch?.apiKeys[i];
-              if (!restored && prevMatch?.apiKeys) {
-                // Если индекс сместился, ищем по соответствию маске
-                restored = prevMatch.apiKeys.find((orig) => maskApiKey(orig) === k);
+              const fp = p.keyFingerprints?.[i] ?? null;
+              if (fp || k.includes("•")) {
+                const restored = resolveMaskedKey({
+                  rawKey: k,
+                  index: i,
+                  fingerprint: fp,
+                  storedKeys,
+                  usedIndices,
+                });
+                if (restored) {
+                  unmaskedKeys.push(restored);
+                }
+              } else {
+                unmaskedKeys.push(k);
               }
-              if (restored) {
-                unmaskedKeys.push(restored.trim());
-              }
-            } else {
-              unmaskedKeys.push(k);
+            }
+
+            return {
+              id: p.id,
+              name: p.name.trim() || "AI Provider",
+              providerType: p.providerType,
+              baseUrl: p.baseUrl.trim(),
+              apiKeys: dedupeKeys(unmaskedKeys),
+              chatModel: p.chatModel.trim() || "openai/gpt-4o-mini",
+              embeddingModel: p.embeddingModel.trim() || "text-embedding-3-small",
+              isActive: p.isActive,
+              isDefault: p.isDefault,
+            };
+          });
+
+          // Гарантируем, что ровно один активный провайдер отмечен как дефолтный
+          const defaultIndex = nextProviders.findIndex((p) => p.isDefault && p.isActive);
+          if (defaultIndex === -1 && nextProviders.length > 0) {
+            const firstActive = nextProviders.findIndex((p) => p.isActive);
+            if (firstActive !== -1 && nextProviders[firstActive]) {
+              nextProviders[firstActive]!.isDefault = true;
+            } else if (nextProviders[0]) {
+              nextProviders[0]!.isDefault = true;
             }
           }
 
-          return {
-            id: p.id,
-            name: p.name.trim() || "AI Provider",
-            providerType: p.providerType,
-            baseUrl: p.baseUrl.trim(),
-            apiKeys: unmaskedKeys,
-            chatModel: p.chatModel.trim() || "openai/gpt-4o-mini",
-            embeddingModel: p.embeddingModel.trim() || "text-embedding-3-small",
-            isActive: p.isActive,
-            isDefault: p.isDefault,
-          };
-        });
-
-        // Гарантируем, что ровно один активный провайдер отмечен как дефолтный
-        const defaultIndex = nextProviders.findIndex((p) => p.isDefault && p.isActive);
-        if (defaultIndex === -1 && nextProviders.length > 0) {
-          const firstActive = nextProviders.findIndex((p) => p.isActive);
-          if (firstActive !== -1 && nextProviders[firstActive]) {
-            nextProviders[firstActive]!.isDefault = true;
-          } else if (nextProviders[0]) {
-            nextProviders[0]!.isDefault = true;
+          // Синхронизируем старые скалярные колонки с дефолтным провайдером для 100% обратной совместимости
+          const defProv = nextProviders.find((p) => p.isDefault) || nextProviders[0];
+          if (defProv) {
+            nextLlmUrl = defProv.baseUrl || null;
+            nextLlmKey = defProv.apiKeys[0] || null;
+            nextLlmEmbedModel = defProv.embeddingModel || "text-embedding-3-small";
+            nextLlmChatModel = defProv.chatModel || "openai/gpt-4o-mini";
           }
         }
 
-        // Синхронизируем старые скалярные колонки с дефолтным провайдером для 100% обратной совместимости
-        const defProv = nextProviders.find((p) => p.isDefault) || nextProviders[0];
-        if (defProv) {
-          nextLlmUrl = defProv.baseUrl || null;
-          nextLlmKey = defProv.apiKeys[0] || null;
-          nextLlmEmbedModel = defProv.embeddingModel || "text-embedding-3-small";
-          nextLlmChatModel = defProv.chatModel || "openai/gpt-4o-mini";
+        // Legacy direct `llm` payload support
+        if (payload.llm) {
+          if (payload.llm.baseUrl !== undefined) {
+            nextLlmUrl = payload.llm.baseUrl.trim() || null;
+          }
+          if (
+            payload.llm.apiKey !== undefined &&
+            payload.llm.apiKey.trim() &&
+            !payload.llm.apiKey.includes("•")
+          ) {
+            nextLlmKey = payload.llm.apiKey.trim();
+          }
+          if (payload.llm.embeddingModel !== undefined) {
+            nextLlmEmbedModel = payload.llm.embeddingModel.trim() || "text-embedding-3-small";
+          }
+          if (payload.llm.chatModel !== undefined) {
+            nextLlmChatModel = payload.llm.chatModel.trim() || "openai/gpt-4o-mini";
+          }
         }
-      }
 
-      // Legacy direct `llm` payload support
-      if (payload.llm) {
-        if (payload.llm.baseUrl !== undefined) {
-          nextLlmUrl = payload.llm.baseUrl.trim() || null;
-        }
-        if (
-          payload.llm.apiKey !== undefined &&
-          payload.llm.apiKey.trim() &&
-          !payload.llm.apiKey.includes("•")
-        ) {
-          nextLlmKey = payload.llm.apiKey.trim();
-        }
-        if (payload.llm.embeddingModel !== undefined) {
-          nextLlmEmbedModel = payload.llm.embeddingModel.trim() || "text-embedding-3-small";
-        }
-        if (payload.llm.chatModel !== undefined) {
-          nextLlmChatModel = payload.llm.chatModel.trim() || "openai/gpt-4o-mini";
-        }
-      }
-
-      await queryOne(
-        `INSERT INTO platform_integrations_config (
-          id, robokassa_login, robokassa_password_1, robokassa_password_2,
-          robokassa_is_test, robokassa_hash_algo, robokassa_tax,
-          llm_api_base_url, llm_api_key, llm_embedding_model, llm_chat_model,
-          llm_providers, updated_at
-        ) VALUES (
-          'default', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now()
-        ) ON CONFLICT (id) DO UPDATE SET
-          robokassa_login = EXCLUDED.robokassa_login,
-          robokassa_password_1 = EXCLUDED.robokassa_password_1,
-          robokassa_password_2 = EXCLUDED.robokassa_password_2,
-          robokassa_is_test = EXCLUDED.robokassa_is_test,
-          robokassa_hash_algo = EXCLUDED.robokassa_hash_algo,
-          robokassa_tax = EXCLUDED.robokassa_tax,
-          llm_api_base_url = EXCLUDED.llm_api_base_url,
-          llm_api_key = EXCLUDED.llm_api_key,
-          llm_embedding_model = EXCLUDED.llm_embedding_model,
-          llm_chat_model = EXCLUDED.llm_chat_model,
-          llm_providers = EXCLUDED.llm_providers,
-          updated_at = now()`,
-        [
-          nextLogin,
-          nextPass1,
-          nextPass2,
-          nextIsTest,
-          nextHashAlgo,
-          nextTax,
-          nextLlmUrl,
-          nextLlmKey,
-          nextLlmEmbedModel,
-          nextLlmChatModel,
-          JSON.stringify(nextProviders),
-        ],
-      );
+        await tx.queryOne(
+          `INSERT INTO platform_integrations_config (
+            id, robokassa_login, robokassa_password_1, robokassa_password_2,
+            robokassa_is_test, robokassa_hash_algo, robokassa_tax,
+            llm_api_base_url, llm_api_key, llm_embedding_model, llm_chat_model,
+            llm_providers, updated_at
+          ) VALUES (
+            'default', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now()
+          ) ON CONFLICT (id) DO UPDATE SET
+            robokassa_login = EXCLUDED.robokassa_login,
+            robokassa_password_1 = EXCLUDED.robokassa_password_1,
+            robokassa_password_2 = EXCLUDED.robokassa_password_2,
+            robokassa_is_test = EXCLUDED.robokassa_is_test,
+            robokassa_hash_algo = EXCLUDED.robokassa_hash_algo,
+            robokassa_tax = EXCLUDED.robokassa_tax,
+            llm_api_base_url = EXCLUDED.llm_api_base_url,
+            llm_api_key = EXCLUDED.llm_api_key,
+            llm_embedding_model = EXCLUDED.llm_embedding_model,
+            llm_chat_model = EXCLUDED.llm_chat_model,
+            llm_providers = EXCLUDED.llm_providers,
+            updated_at = now()`,
+          [
+            nextLogin,
+            nextPass1,
+            nextPass2,
+            nextIsTest,
+            nextHashAlgo,
+            nextTax,
+            nextLlmUrl,
+            nextLlmKey,
+            nextLlmEmbedModel,
+            nextLlmChatModel,
+            JSON.stringify(nextProviders),
+          ],
+        );
+      });
     });
 
     return this.getIntegrationsConfig();
@@ -666,13 +685,24 @@ export class PlatformConfigService {
 
     const url = (override?.baseUrl?.trim() || provider?.baseUrl || effective.llm.baseUrl)?.replace(/\/+$/, "");
 
-    let key = override?.apiKey?.trim();
-    if (!key || key.includes("•")) {
-      key = provider?.apiKeys[0] || effective.llm.apiKey || undefined;
+    const candidateKeys: string[] = [];
+    const overrideKey = override?.apiKey?.trim();
+    if (overrideKey && !overrideKey.includes("•")) {
+      candidateKeys.push(overrideKey);
+    } else {
+      const poolKeys = provider?.apiKeys ?? [];
+      const validPoolKeys = poolKeys.filter((k) => isValidAsciiApiKeyFormat(k) && !this.isKeyInvalid(k));
+      const fallbackPoolKeys = poolKeys.filter(
+        (k) => isValidAsciiApiKeyFormat(k) && !validPoolKeys.includes(k),
+      );
+      candidateKeys.push(...validPoolKeys, ...fallbackPoolKeys);
+      if (effective.llm.apiKey && isValidAsciiApiKeyFormat(effective.llm.apiKey) && !candidateKeys.includes(effective.llm.apiKey)) {
+        candidateKeys.push(effective.llm.apiKey);
+      }
     }
 
-    if (!url || !key) {
-      return { success: false, message: "Не указан базовый URL или API-ключ провайдера" };
+    if (!url || candidateKeys.length === 0) {
+      return { success: false, message: "Не указан базовый URL или валидный API-ключ провайдера" };
     }
 
     try {
@@ -687,38 +717,43 @@ export class PlatformConfigService {
       return { success: false, message: "Указан некорректный URL провайдера" };
     }
 
-    try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 8000);
+    let lastFailureMessage = "Не удалось установить соединение с провайдером";
+    const keysToTry = candidateKeys.slice(0, 5);
 
-      const res = await fetch(`${url}/models`, {
-        headers: {
-          Authorization: `Bearer ${key}`,
-        },
-        signal: controller.signal,
-      });
-      clearTimeout(timeout);
+    for (const key of keysToTry) {
+      try {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 8000);
 
-      if (!res.ok) {
-        const text = await res.text().catch(() => "");
+        const res = await fetch(`${url}/models`, {
+          headers: {
+            Authorization: `Bearer ${key}`,
+          },
+          signal: controller.signal,
+        });
+        clearTimeout(timeout);
+
+        if (!res.ok) {
+          const text = await res.text().catch(() => "");
+          lastFailureMessage = `Провайдер вернул HTTP ${res.status}: ${text.slice(0, 150) || res.statusText}`;
+          continue;
+        }
+
+        const data = (await res.json().catch(() => ({}))) as { data?: unknown[] };
+        const count = Array.isArray(data?.data) ? data.data.length : undefined;
+
         return {
-          success: false,
-          message: `Провайдер вернул HTTP ${res.status}: ${text.slice(0, 150) || res.statusText}`,
+          success: true,
+          message: "Соединение успешно установлено",
+          modelsCount: count,
         };
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        lastFailureMessage = `Ошибка сети при запросе к ${url}: ${msg}`;
       }
-
-      const data = (await res.json().catch(() => ({}))) as { data?: unknown[] };
-      const count = Array.isArray(data?.data) ? data.data.length : undefined;
-
-      return {
-        success: true,
-        message: "Соединение успешно установлено",
-        modelsCount: count,
-      };
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return { success: false, message: `Ошибка сети при запросе к ${url}: ${msg}` };
     }
+
+    return { success: false, message: lastFailureMessage };
   }
 
   /**
@@ -813,13 +848,18 @@ export class PlatformConfigService {
     const url = (override?.baseUrl?.trim() || provider?.baseUrl || effective.llm.baseUrl)?.replace(/\/+$/, "");
 
     const candidateKeys: string[] = [];
-    if (override?.apiKey && !override.apiKey.includes("•")) {
-      candidateKeys.push(override.apiKey.trim());
+    if (override?.apiKey && !override.apiKey.includes("•") && isValidAsciiApiKeyFormat(override.apiKey)) {
+      candidateKeys.push(sanitizeApiKey(override.apiKey));
     } else {
-      if (provider?.apiKeys && provider.apiKeys.length > 0) {
-        candidateKeys.push(...provider.apiKeys);
-      }
-      if (effective.llm.apiKey && !candidateKeys.includes(effective.llm.apiKey)) {
+      const poolKeys = (provider?.apiKeys ?? []).filter((k) => isValidAsciiApiKeyFormat(k));
+      const preferredKeys = poolKeys.filter((k) => !this.isKeyInvalid(k));
+      const fallbackKeys = poolKeys.filter((k) => !preferredKeys.includes(k));
+      candidateKeys.push(...preferredKeys, ...fallbackKeys);
+      if (
+        effective.llm.apiKey &&
+        isValidAsciiApiKeyFormat(effective.llm.apiKey) &&
+        !candidateKeys.includes(effective.llm.apiKey)
+      ) {
         candidateKeys.push(effective.llm.apiKey);
       }
     }
@@ -888,6 +928,7 @@ export class PlatformConfigService {
     baseUrl?: string;
     providerId?: string;
     keys?: string[];
+    keyFingerprints?: (string | null)[];
   }): Promise<VerifyProviderKeysResult> {
     const effective = await this.getEffectiveIntegrations();
     const provider = payload.providerId
@@ -899,7 +940,7 @@ export class PlatformConfigService {
     if (!url) {
       return {
         success: false,
-        summary: { total: 0, valid: 0, invalid: 0 },
+        summary: { total: 0, valid: 0, invalid: 0, rateLimited: 0 },
         results: [],
         message: "Не указан базовый URL провайдера",
       };
@@ -910,7 +951,7 @@ export class PlatformConfigService {
       if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
         return {
           success: false,
-          summary: { total: 0, valid: 0, invalid: 0 },
+          summary: { total: 0, valid: 0, invalid: 0, rateLimited: 0 },
           results: [],
           message: "Поддерживаются только протоколы http:// и https://",
         };
@@ -918,7 +959,7 @@ export class PlatformConfigService {
       if (parsed.hostname === "169.254.169.254" || parsed.hostname === "metadata.google.internal") {
         return {
           success: false,
-          summary: { total: 0, valid: 0, invalid: 0 },
+          summary: { total: 0, valid: 0, invalid: 0, rateLimited: 0 },
           results: [],
           message: "Запрос к адресам метаданных запрещен",
         };
@@ -926,7 +967,7 @@ export class PlatformConfigService {
     } catch {
       return {
         success: false,
-        summary: { total: 0, valid: 0, invalid: 0 },
+        summary: { total: 0, valid: 0, invalid: 0, rateLimited: 0 },
         results: [],
         message: "Указан некорректный URL провайдера",
       };
@@ -940,28 +981,39 @@ export class PlatformConfigService {
     if (keysToCheck.length === 0) {
       return {
         success: false,
-        summary: { total: 0, valid: 0, invalid: 0 },
+        summary: { total: 0, valid: 0, invalid: 0, rateLimited: 0 },
         results: [],
         message: "В пуле нет ключей для проверки",
       };
     }
 
+    const storedKeys = provider?.apiKeys ?? [];
+    const usedIndices = new Set<number>();
+
     const unmaskedPairs = keysToCheck.map((rawKey, index) => {
-      const trimmed = rawKey.trim();
-      if (trimmed.includes("•")) {
-        let restored = provider?.apiKeys[index];
-        if (!restored && provider?.apiKeys) {
-          restored = provider.apiKeys.find((orig) => maskApiKey(orig) === trimmed);
-        }
+      const trimmed = sanitizeApiKey(rawKey);
+      const fp = payload.keyFingerprints?.[index] ?? null;
+
+      if (fp || trimmed.includes("•")) {
+        const restored = resolveMaskedKey({
+          rawKey: trimmed,
+          index,
+          fingerprint: fp,
+          storedKeys,
+          usedIndices,
+        });
+        const resolvedSecret = restored ?? "";
         return {
           index,
-          masked: maskApiKey(restored || trimmed),
-          secret: restored?.trim() || "",
+          masked: resolvedSecret ? maskApiKey(resolvedSecret) : trimmed,
+          fingerprint: resolvedSecret ? getApiKeyFingerprint(resolvedSecret) : undefined,
+          secret: resolvedSecret,
         };
       }
       return {
         index,
         masked: maskApiKey(trimmed),
+        fingerprint: trimmed ? getApiKeyFingerprint(trimmed) : undefined,
         secret: trimmed,
       };
     });
@@ -969,7 +1021,7 @@ export class PlatformConfigService {
     const results: KeyVerificationResult[] = [];
     let fetchedModels: AvailableModelItem[] | undefined;
 
-    const chunkSize = 4;
+    const chunkSize = 10;
     for (let c = 0; c < unmaskedPairs.length; c += chunkSize) {
       const chunk = unmaskedPairs.slice(c, c + chunkSize);
       await Promise.all(
@@ -978,15 +1030,29 @@ export class PlatformConfigService {
             results.push({
               index: item.index,
               maskedKey: item.masked,
+              fingerprint: item.fingerprint,
               status: "invalid",
               message: "Ключ не найден в хранилище",
             });
             return;
           }
 
+          if (!isValidAsciiApiKeyFormat(item.secret)) {
+            this.markKeyInvalid(item.secret);
+            results.push({
+              index: item.index,
+              maskedKey: item.masked,
+              fingerprint: item.fingerprint,
+              status: "invalid",
+              statusCode: 400,
+              message: "Недопустимые символы в API-ключе (пробелы, переносы или кириллица)",
+            });
+            return;
+          }
+
           try {
             const controller = new AbortController();
-            const timeout = setTimeout(() => controller.abort(), 7000);
+            const timeout = setTimeout(() => controller.abort(), 6000);
 
             const res = await fetch(`${url}/models`, {
               headers: {
@@ -1006,6 +1072,7 @@ export class PlatformConfigService {
               results.push({
                 index: item.index,
                 maskedKey: item.masked,
+                fingerprint: item.fingerprint,
                 status: "valid",
                 statusCode: 200,
                 message: `Работает (${count} моделей)`,
@@ -1032,19 +1099,33 @@ export class PlatformConfigService {
                 results.push({
                   index: item.index,
                   maskedKey: item.masked,
+                  fingerprint: item.fingerprint,
                   status: "pending_activation",
                   statusCode: res.status,
                   isTemporary: true,
                   message: `Активация в Google Cloud (синхронизация API 2–5 мин). Ключ сохранён, не удаляйте.`,
                 });
+              } else if (res.status === 429) {
+                // HTTP 429 означает временный лимит квоты (ключ живой, его нельзя удалять как битый)
+                this.markKeyValid(item.secret);
+                results.push({
+                  index: item.index,
+                  maskedKey: item.masked,
+                  fingerprint: item.fingerprint,
+                  status: "rate_limited",
+                  statusCode: 429,
+                  isTemporary: true,
+                  message: "Превышена квота или лимит RPM (429) — ключ рабочий, защищён от удаления",
+                });
               } else {
+                if (res.status === 400 || res.status === 401 || res.status === 403) {
+                  this.markKeyInvalid(item.secret);
+                }
                 let msg = `HTTP ${res.status}`;
                 if (res.status === 400) {
                   msg = `Неверный API-ключ (400)${errDetail ? `: ${errDetail}` : ""}`;
                 } else if (res.status === 401 || res.status === 403) {
                   msg = `Доступ запрещён (HTTP ${res.status})${errDetail ? `: ${errDetail}` : ""}`;
-                } else if (res.status === 429) {
-                  msg = `Превышена квота или лимит RPM (429)`;
                 } else if (errDetail) {
                   msg = `HTTP ${res.status}: ${errDetail}`;
                 }
@@ -1052,6 +1133,7 @@ export class PlatformConfigService {
                 results.push({
                   index: item.index,
                   maskedKey: item.masked,
+                  fingerprint: item.fingerprint,
                   status: "invalid",
                   statusCode: res.status,
                   message: msg,
@@ -1063,6 +1145,7 @@ export class PlatformConfigService {
             results.push({
               index: item.index,
               maskedKey: item.masked,
+              fingerprint: item.fingerprint,
               status: "invalid",
               message: `Ошибка сети: ${msg}`,
             });
@@ -1075,6 +1158,7 @@ export class PlatformConfigService {
 
     const validCount = results.filter((r) => r.status === "valid").length;
     const pendingCount = results.filter((r) => r.status === "pending_activation").length;
+    const rateLimitedCount = results.filter((r) => r.status === "rate_limited").length;
     const invalidCount = results.filter((r) => r.status === "invalid").length;
 
     return {
@@ -1084,6 +1168,7 @@ export class PlatformConfigService {
         valid: validCount,
         invalid: invalidCount,
         pendingActivation: pendingCount,
+        rateLimited: rateLimitedCount,
       },
       results,
       models: fetchedModels,
@@ -1099,56 +1184,58 @@ export class PlatformConfigService {
     this.markKeyValid(key);
 
     await runWithPlatformScope(async () => {
-      const current = await queryOne<PlatformIntegrationsRow>(
-        `SELECT * FROM platform_integrations_config WHERE id = 'default'`,
-      );
+      await transaction(async (tx) => {
+        const current = await tx.queryOne<PlatformIntegrationsRow>(
+          `SELECT * FROM platform_integrations_config WHERE id = 'default' FOR UPDATE`,
+        );
 
-      let providers: LlmProviderStoredItem[] = [];
-      if (Array.isArray(current?.llm_providers)) {
-        providers = [...(current.llm_providers as LlmProviderStoredItem[])];
-      }
-
-      const existingIdx = providers.findIndex(
-        (p) => p.providerType === providerType || p.id === `prov-${providerType}`,
-      );
-      const cleanKey = key.trim();
-
-      if (existingIdx >= 0) {
-        const target = providers[existingIdx]!;
-        const keys = target.apiKeys ? [...target.apiKeys] : [];
-        if (!keys.includes(cleanKey)) {
-          keys.unshift(cleanKey);
+        let providers: LlmProviderStoredItem[] = [];
+        if (Array.isArray(current?.llm_providers)) {
+          providers = [...(current.llm_providers as LlmProviderStoredItem[])];
         }
-        providers[existingIdx] = {
-          ...target,
-          apiKeys: keys,
-          isActive: true,
-          isDefault: true,
-          baseUrl: baseUrl || target.baseUrl,
-        };
-      } else {
-        providers.unshift({
-          id: `prov-${providerType}`,
-          name: providerType === "gemini" ? "Google Gemini" : providerType,
-          providerType,
-          baseUrl: baseUrl || "https://generativelanguage.googleapis.com/v1beta/openai",
-          apiKeys: [cleanKey],
-          chatModel: "gemini-3.5-flash",
-          embeddingModel: "gemini-embedding-001",
-          isActive: true,
-          isDefault: true,
-        });
-      }
 
-      await query(
-        `UPDATE platform_integrations_config
-         SET llm_providers = $1,
-             llm_api_key = $2,
-             llm_api_base_url = COALESCE($3, llm_api_base_url),
-             updated_at = now()
-         WHERE id = 'default'`,
-        [JSON.stringify(providers), cleanKey, baseUrl ?? null],
-      );
+        const existingIdx = providers.findIndex(
+          (p) => p.providerType === providerType || p.id === `prov-${providerType}`,
+        );
+        const cleanKey = sanitizeApiKey(key);
+
+        if (existingIdx >= 0) {
+          const target = providers[existingIdx]!;
+          const keys = target.apiKeys ? [...target.apiKeys] : [];
+          if (!keys.includes(cleanKey)) {
+            keys.unshift(cleanKey);
+          }
+          providers[existingIdx] = {
+            ...target,
+            apiKeys: dedupeKeys(keys),
+            isActive: true,
+            isDefault: true,
+            baseUrl: baseUrl || target.baseUrl,
+          };
+        } else {
+          providers.unshift({
+            id: `prov-${providerType}`,
+            name: providerType === "gemini" ? "Google Gemini" : providerType,
+            providerType,
+            baseUrl: baseUrl || "https://generativelanguage.googleapis.com/v1beta/openai",
+            apiKeys: [cleanKey],
+            chatModel: "gemini-3.5-flash",
+            embeddingModel: "gemini-embedding-001",
+            isActive: true,
+            isDefault: true,
+          });
+        }
+
+        await tx.query(
+          `UPDATE platform_integrations_config
+           SET llm_providers = $1,
+               llm_api_key = $2,
+               llm_api_base_url = COALESCE($3, llm_api_base_url),
+               updated_at = now()
+           WHERE id = 'default'`,
+          [JSON.stringify(providers), cleanKey, baseUrl ?? null],
+        );
+      });
     });
 
     this.cachedEffective = null;
@@ -1159,57 +1246,87 @@ export class PlatformConfigService {
    * Удаление неработающих/битых ключей из пула.
    * Ключи в состоянии pending_activation (ожидающие синхронизации Google Cloud) защищены от удаления.
    */
-  async removeInvalidKeys(providerId: string, invalidKeys: string[]): Promise<number> {
+  async removeInvalidKeys(
+    providerId: string,
+    invalidKeys: string[],
+    options?: {
+      invalidFingerprints?: string[];
+      invalidIndices?: number[];
+    },
+  ): Promise<{
+    removedCount: number;
+    remainingCount: number;
+    remainingMaskedKeys: string[];
+    remainingKeyFingerprints: string[];
+  }> {
     this.cachedEffective = null;
     this.cacheExpiresAt = 0;
 
-    // Никогда не удаляем ключи, которые находятся в стадии активации/синхронизации IAM
-    const trulyInvalidKeys = invalidKeys.filter((k) => !this.isKeyPendingActivation(k));
-    const invalidSet = new Set(trulyInvalidKeys.map((k) => k.trim()));
-    for (const k of trulyInvalidKeys) {
-      this.markKeyInvalid(k);
-    }
+    let result = {
+      removedCount: 0,
+      remainingCount: 0,
+      remainingMaskedKeys: [] as string[],
+      remainingKeyFingerprints: [] as string[],
+    };
 
-    let removedCount = 0;
     await runWithPlatformScope(async () => {
-      const current = await queryOne<PlatformIntegrationsRow>(
-        `SELECT * FROM platform_integrations_config WHERE id = 'default'`,
-      );
+      await transaction(async (tx) => {
+        const current = await tx.queryOne<PlatformIntegrationsRow>(
+          `SELECT * FROM platform_integrations_config WHERE id = 'default' FOR UPDATE`,
+        );
 
-      let providers: LlmProviderStoredItem[] = [];
-      if (Array.isArray(current?.llm_providers)) {
-        providers = [...(current.llm_providers as LlmProviderStoredItem[])];
-      }
+        let providers: LlmProviderStoredItem[] = [];
+        if (Array.isArray(current?.llm_providers)) {
+          providers = [...(current.llm_providers as LlmProviderStoredItem[])];
+        }
 
-      const idx = providers.findIndex(
-        (p) => p.id === providerId || (providerId === "gemini" && p.providerType === "gemini"),
-      );
-      if (idx >= 0) {
+        const idx = providers.findIndex(
+          (p) => p.id === providerId || (providerId === "gemini" && p.providerType === "gemini"),
+        );
+        if (idx < 0) return;
+
         const target = providers[idx]!;
-        const initialLen = target.apiKeys.length;
-        const remainingKeys = target.apiKeys.filter(
-          (k) => !invalidSet.has(k.trim()) && !invalidSet.has(maskApiKey(k)),
-        );
-        removedCount = initialLen - remainingKeys.length;
+        const { remainingKeys, removedKeys } = filterOutInvalidStoredKeys({
+          storedKeys: target.apiKeys,
+          invalidKeys,
+          invalidFingerprints: options?.invalidFingerprints,
+          invalidIndices: options?.invalidIndices,
+          isProtected: (realKey) => this.isKeyPendingActivation(realKey),
+        });
 
-        providers[idx] = {
-          ...target,
-          apiKeys: remainingKeys,
+        for (const removed of removedKeys) {
+          this.markKeyInvalid(removed);
+        }
+
+        if (removedKeys.length > 0) {
+          providers[idx] = {
+            ...target,
+            apiKeys: remainingKeys,
+          };
+
+          const shouldSyncScalarKey = target.isDefault || providers.length === 1;
+          await tx.query(
+            `UPDATE platform_integrations_config
+             SET llm_providers = $1,
+                 llm_api_key = CASE WHEN $2 THEN $3 ELSE llm_api_key END,
+                 updated_at = now()
+             WHERE id = 'default'`,
+            [JSON.stringify(providers), shouldSyncScalarKey, remainingKeys[0] ?? null],
+          );
+        }
+
+        result = {
+          removedCount: removedKeys.length,
+          remainingCount: remainingKeys.length,
+          remainingMaskedKeys: remainingKeys.map((k) => maskApiKey(k)),
+          remainingKeyFingerprints: remainingKeys.map((k) => getApiKeyFingerprint(k)),
         };
-
-        await query(
-          `UPDATE platform_integrations_config
-           SET llm_providers = $1,
-               updated_at = now()
-           WHERE id = 'default'`,
-          [JSON.stringify(providers)],
-        );
-      }
+      });
     });
 
     this.cachedEffective = null;
     this.cacheExpiresAt = 0;
-    return removedCount;
+    return result;
   }
 }
 

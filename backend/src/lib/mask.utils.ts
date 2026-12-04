@@ -1,3 +1,5 @@
+import crypto from "node:crypto";
+
 // ---------------------------------------------------------------------------
 // Единые утилиты маскирования PII и секретов для безопасного логирования и UI.
 // ---------------------------------------------------------------------------
@@ -28,10 +30,21 @@ export function maskToken(token: string): string {
 /**
  * Маскирование API-ключа (LLM / интеграции).
  * По умолчанию сохраняет 4 символа префикса и 4 суффикса (`AIza••••1234`).
+ * Безопасно ограничивает `prefixLen`, чтобы при передаче индекса через `.map(maskApiKey)`
+ * секрет никогда не раскрывался целиком.
  */
 export function maskApiKey(key: string, prefixLen = 4): string {
   const trimmed = key.trim();
   if (!trimmed) return "";
   if (trimmed.length <= 8) return "••••••••";
-  return `${trimmed.slice(0, prefixLen)}••••${trimmed.slice(-4)}`;
+  const safePrefixLen = Math.min(Math.max(0, Math.floor(prefixLen)), 8, trimmed.length - 4);
+  return `${trimmed.slice(0, safePrefixLen)}••••${trimmed.slice(-4)}`;
+}
+
+/**
+ * Стабильный криптографический отпечаток API-ключа (16 hex-символов SHA-256).
+ * Позволяет однозначно идентифицировать ключ без раскрытия секрета на фронтенде.
+ */
+export function getApiKeyFingerprint(key: string): string {
+  return crypto.createHash("sha256").update(key.trim()).digest("hex").slice(0, 16);
 }

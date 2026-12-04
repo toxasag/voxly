@@ -1,19 +1,16 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   AlertCircle,
   CheckCircle2,
   Clock,
-  Copy,
   CreditCard,
   Eye,
   EyeOff,
   FileText,
   Key,
-  Layers,
   Loader2,
   Plus,
   RefreshCw,
@@ -24,7 +21,6 @@ import {
   Zap,
 } from "lucide-react";
 import {
-  type AdminIntegrationsConfigDTO,
   type AdminLlmProviderDTO,
   type AdminLlmProviderPayload,
   type LlmModelItem,
@@ -37,14 +33,30 @@ import {
   useVerifySingleGeminiKey,
   useRemoveInvalidLlmKeys,
 } from "@/lib/api/use-admin";
+import { parseApiKeyBatch, sanitizeSingleApiKeyInput } from "@/lib/admin/parse-api-key-pool";
 import { cn } from "@/lib/utils";
+
+interface LocalKeyStatus {
+  status: "valid" | "invalid" | "pending_activation" | "rate_limited";
+  message: string;
+  statusCode?: number;
+  isTemporary?: boolean;
+}
+
+interface LocalKeyItem {
+  localId: string;
+  value: string;
+  isSaved: boolean;
+  fingerprint?: string;
+  status?: LocalKeyStatus;
+}
 
 interface LocalProviderItem {
   id: string;
   name: string;
   providerType: LlmProviderType;
   baseUrl: string;
-  keys: string[];
+  keys: LocalKeyItem[];
   chatModel: string;
   embeddingModel: string;
   isActive: boolean;
@@ -55,17 +67,68 @@ interface LocalProviderItem {
   customEmbeddingModel?: boolean;
   availableModels?: LlmModelItem[];
   isLoadingModels?: boolean;
-  keyStatuses?: Record<
-    number,
-    {
-      status: "valid" | "invalid" | "pending_activation";
-      message: string;
-      statusCode?: number;
-      isTemporary?: boolean;
-    }
-  >;
   isVerifyingKeys?: boolean;
-  verifyingKeyIndex?: number | null;
+  verifyingKeyId?: string | null;
+}
+
+let keySeqCounter = 0;
+function nextLocalKeyId(): string {
+  keySeqCounter += 1;
+  return `lk-${Date.now().toString(36)}-${keySeqCounter}`;
+}
+
+function mapDtoProvidersToLocal(
+  dtoProviders: AdminLlmProviderDTO[],
+  prevProviders: LocalProviderItem[],
+): LocalProviderItem[] {
+  const prevMap = new Map(prevProviders.map((p) => [p.id, p]));
+  return dtoProviders.map((p) => {
+    const prev = prevMap.get(p.id);
+    const statusByFingerprint = new Map<string, LocalKeyStatus>();
+    if (prev) {
+      for (const item of prev.keys) {
+        if (item.fingerprint && item.status) {
+          statusByFingerprint.set(item.fingerprint, item.status);
+        }
+      }
+    }
+
+    const isGemini = p.providerType === "gemini";
+    const chatModel =
+      isGemini && (p.chatModel === "gemini-2.0-flash" || p.chatModel === "gemini-2.5-flash")
+        ? "gemini-3.5-flash-lite"
+        : p.chatModel;
+    const embeddingModel =
+      isGemini && p.embeddingModel === "text-embedding-004"
+        ? "gemini-embedding-001"
+        : p.embeddingModel;
+
+    const keys: LocalKeyItem[] = (p.maskedKeys || []).map((masked, idx) => {
+      const fp = p.keyFingerprints?.[idx];
+      return {
+        localId: nextLocalKeyId(),
+        value: masked,
+        isSaved: true,
+        fingerprint: fp,
+        status: fp ? statusByFingerprint.get(fp) : undefined,
+      };
+    });
+
+    return {
+      id: p.id,
+      name: p.name,
+      providerType: p.providerType,
+      baseUrl: p.baseUrl,
+      keys,
+      chatModel,
+      embeddingModel,
+      isActive: p.isActive,
+      isDefault: p.isDefault,
+      availableModels: prev?.availableModels,
+      customChatModel: prev?.customChatModel,
+      customEmbeddingModel: prev?.customEmbeddingModel,
+    };
+  });
 }
 
 const PROVIDER_PRESETS: Record<
@@ -199,8 +262,12 @@ export function AdminIntegrationsEditor() {
   // Multi-provider LLM state
   const [providers, setProviders] = useState<LocalProviderItem[]>([]);
   const [testingProviderId, setTestingProviderId] = useState<string | null>(null);
+  const [hasUnsavedLlmChanges, setHasUnsavedLlmChanges] = useState(false);
+  const lastSyncedUpdatedAtRef = useRef<string | null>(null);
+  const providersRef = useRef<LocalProviderItem[]>([]);
+  providersRef.current = providers;
 
-  // Sync state from query data
+  // Sync state from query data (не перезаписываем несохранённый локальный пул)
   useEffect(() => {
     if (!data) return;
 
@@ -212,35 +279,26 @@ export function AdminIntegrationsEditor() {
     setHashAlgo(data.robokassa.hashAlgo === "MD5" ? "MD5" : "SHA256");
     setTax(data.robokassa.tax || "none");
 
+    const isInitialLoad = lastSyncedUpdatedAtRef.current === null;
+    if (!isInitialLoad && (hasUnsavedLlmChanges || data.updatedAt === lastSyncedUpdatedAtRef.current)) {
+      return;
+    }
+
+    lastSyncedUpdatedAtRef.current = data.updatedAt;
+
     // LLM Providers
     if (data.llmProviders && data.llmProviders.length > 0) {
-      setProviders(
-        data.llmProviders.map((p) => {
-          const isGemini = p.providerType === "gemini";
-          const chatModel =
-            isGemini && (p.chatModel === "gemini-2.0-flash" || p.chatModel === "gemini-2.5-flash")
-              ? "gemini-3.5-flash-lite"
-              : p.chatModel;
-          const embeddingModel =
-            isGemini && p.embeddingModel === "text-embedding-004"
-              ? "gemini-embedding-001"
-              : p.embeddingModel;
-
-          return {
-            id: p.id,
-            name: p.name,
-            providerType: p.providerType,
-            baseUrl: p.baseUrl,
-            keys: p.maskedKeys.length > 0 ? p.maskedKeys : [],
-            chatModel,
-            embeddingModel,
-            isActive: p.isActive,
-            isDefault: p.isDefault,
-          };
-        }),
-      );
+      setProviders((prev) => mapDtoProvidersToLocal(data.llmProviders, prev));
     } else {
-      const initialKeys = data.llm.hasApiKey ? ["••••••••••••••••••••"] : [];
+      const initialKeys: LocalKeyItem[] = data.llm.hasApiKey
+        ? [
+            {
+              localId: nextLocalKeyId(),
+              value: "••••••••••••••••••••",
+              isSaved: true,
+            },
+          ]
+        : [];
       setProviders([
         {
           id: "prov-gemini",
@@ -266,14 +324,13 @@ export function AdminIntegrationsEditor() {
         },
       ]);
     }
-  }, [data]);
+  }, [data, hasUnsavedLlmChanges]);
 
   // Автоматическая фоновая перепроверка ключей, ожидающих активации в Google Cloud
   useEffect(() => {
-    const pendingProviders = providers.filter((p) => {
-      const statuses = p.keyStatuses ? Object.values(p.keyStatuses) : [];
-      return statuses.some((s) => s.status === "pending_activation");
-    });
+    const pendingProviders = providers.filter((p) =>
+      p.keys.some((k) => k.status?.status === "pending_activation"),
+    );
 
     if (pendingProviders.length === 0) return;
 
@@ -320,19 +377,25 @@ export function AdminIntegrationsEditor() {
 
   const handleSaveLlmProviders = async () => {
     try {
-      const payloadProviders: AdminLlmProviderPayload[] = providers.map((p) => ({
+      const payloadProviders: AdminLlmProviderPayload[] = providersRef.current.map((p) => ({
         id: p.id,
         name: p.name,
         providerType: p.providerType,
         baseUrl: p.baseUrl,
-        apiKeys: p.keys,
+        apiKeys: p.keys.map((k) => k.value),
+        keyFingerprints: p.keys.map((k) => (k.isSaved ? (k.fingerprint ?? null) : null)),
         chatModel: p.chatModel,
         embeddingModel: p.embeddingModel,
         isActive: p.isActive,
         isDefault: p.isDefault,
       }));
 
-      await updateMutation.mutateAsync({ llmProviders: payloadProviders });
+      const res = await updateMutation.mutateAsync({ llmProviders: payloadProviders });
+      lastSyncedUpdatedAtRef.current = res.updatedAt;
+      setHasUnsavedLlmChanges(false);
+      if (res.llmProviders && res.llmProviders.length > 0) {
+        setProviders((prev) => mapDtoProvidersToLocal(res.llmProviders, prev));
+      }
       toast.success("Настройки ИИ-провайдеров и пулов ключей успешно сохранены");
     } catch (err: unknown) {
       toast.error(err instanceof Error ? err.message : "Не удалось сохранить ИИ-провайдеров");
@@ -342,14 +405,14 @@ export function AdminIntegrationsEditor() {
   const handleTestProvider = async (provider: LocalProviderItem) => {
     setTestingProviderId(provider.id);
     try {
-      const firstKey = provider.keys[0];
+      const rawUnsavedKey = provider.keys.find((k) => !k.isSaved && !k.value.includes("•"))?.value;
       const payload: { baseUrl?: string; apiKey?: string; providerId?: string } = {
         baseUrl: provider.baseUrl,
         providerId: provider.id,
       };
 
-      if (firstKey && !firstKey.includes("•")) {
-        payload.apiKey = firstKey;
+      if (rawUnsavedKey) {
+        payload.apiKey = rawUnsavedKey;
       }
 
       const res = await testLlmMutation.mutateAsync(payload);
@@ -372,7 +435,7 @@ export function AdminIntegrationsEditor() {
   };
 
   const handleFetchModels = async (providerId: string) => {
-    const provider = providers.find((p) => p.id === providerId);
+    const provider = providersRef.current.find((p) => p.id === providerId);
     if (!provider) return;
 
     setProviders((prev) =>
@@ -380,13 +443,13 @@ export function AdminIntegrationsEditor() {
     );
 
     try {
-      const firstKey = provider.keys[0];
+      const rawUnsavedKey = provider.keys.find((k) => !k.isSaved && !k.value.includes("•"))?.value;
       const payload: { baseUrl?: string; apiKey?: string; providerId?: string } = {
         baseUrl: provider.baseUrl,
         providerId: provider.id,
       };
-      if (firstKey && !firstKey.includes("•")) {
-        payload.apiKey = firstKey;
+      if (rawUnsavedKey) {
+        payload.apiKey = rawUnsavedKey;
       }
 
       const res = await fetchModelsMutation.mutateAsync(payload);
@@ -418,13 +481,15 @@ export function AdminIntegrationsEditor() {
   };
 
   const handleVerifyAllKeys = async (providerId: string) => {
-    const provider = providers.find((p) => p.id === providerId);
+    const provider = providersRef.current.find((p) => p.id === providerId);
     if (!provider) return;
 
     if (provider.keys.length === 0) {
       toast.error("В пуле нет ни одного ключа для проверки");
       return;
     }
+
+    const verifiedKeyIds = provider.keys.map((k) => k.localId);
 
     setProviders((prev) =>
       prev.map((p) => (p.id === providerId ? { ...p, isVerifyingKeys: true } : p)),
@@ -434,27 +499,28 @@ export function AdminIntegrationsEditor() {
       const payload = {
         baseUrl: provider.baseUrl,
         providerId: provider.id,
-        keys: provider.keys,
+        keys: provider.keys.map((k) => k.value),
+        keyFingerprints: provider.keys.map((k) => (k.isSaved ? (k.fingerprint ?? null) : null)),
       };
 
       const res = await verifyKeysMutation.mutateAsync(payload);
 
-      const statusMap: Record<
-        number,
-        {
-          status: "valid" | "invalid" | "pending_activation";
-          message: string;
-          statusCode?: number;
-          isTemporary?: boolean;
-        }
-      > = {};
+      const statusByLocalId = new Map<
+        string,
+        { status: LocalKeyStatus; fingerprint?: string }
+      >();
       for (const r of res.results) {
-        statusMap[r.index] = {
-          status: r.status,
-          message: r.message,
-          statusCode: r.statusCode,
-          isTemporary: r.isTemporary,
-        };
+        const localId = verifiedKeyIds[r.index];
+        if (!localId) continue;
+        statusByLocalId.set(localId, {
+          status: {
+            status: r.status,
+            message: r.message,
+            statusCode: r.statusCode,
+            isTemporary: r.isTemporary,
+          },
+          fingerprint: r.fingerprint,
+        });
       }
 
       setProviders((prev) =>
@@ -462,7 +528,15 @@ export function AdminIntegrationsEditor() {
           if (p.id !== providerId) return p;
           return {
             ...p,
-            keyStatuses: statusMap,
+            keys: p.keys.map((item) => {
+              const matched = statusByLocalId.get(item.localId);
+              if (!matched) return item;
+              return {
+                ...item,
+                fingerprint: matched.fingerprint ?? item.fingerprint,
+                status: matched.status,
+              };
+            }),
             isVerifyingKeys: false,
             availableModels:
               res.models && res.models.length > 0 ? res.models : p.availableModels,
@@ -470,10 +544,18 @@ export function AdminIntegrationsEditor() {
         }),
       );
 
+      const rateLimitedCount = res.summary.rateLimited ?? 0;
       if (res.summary.invalid === 0) {
-        if ((res.summary.pendingActivation ?? 0) > 0) {
+        if ((res.summary.pendingActivation ?? 0) > 0 || rateLimitedCount > 0) {
+          const extras: string[] = [];
+          if ((res.summary.pendingActivation ?? 0) > 0) {
+            extras.push(`${res.summary.pendingActivation} ожидают синхронизации в Google Cloud`);
+          }
+          if (rateLimitedCount > 0) {
+            extras.push(`${rateLimitedCount} временно ограничены по RPM (429)`);
+          }
           toast.info(
-            `Проверено: ${res.summary.valid} активны, ${res.summary.pendingActivation} ожидают синхронизации в Google Cloud (~2–5 мин). Ключи в пуле и защищены.`,
+            `Проверено: ${res.summary.valid} активны, ${extras.join(", ")}. Рабочие ключи в пуле и защищены.`,
           );
         } else {
           toast.success(
@@ -488,7 +570,7 @@ export function AdminIntegrationsEditor() {
             (res.summary.pendingActivation ?? 0) > 0
               ? `, ${res.summary.pendingActivation} ожидают активации`
               : ""
-          }`,
+          }${rateLimitedCount > 0 ? `, ${rateLimitedCount} с лимитом 429` : ""}`,
         );
       }
     } catch (err: unknown) {
@@ -499,21 +581,22 @@ export function AdminIntegrationsEditor() {
     }
   };
 
-  const handleVerifySingleKey = async (providerId: string, keyIndex: number) => {
-    const provider = providers.find((p) => p.id === providerId);
+  const handleVerifySingleKey = async (providerId: string, localKeyId: string) => {
+    const provider = providersRef.current.find((p) => p.id === providerId);
     if (!provider) return;
-    const keyToTest = provider.keys[keyIndex];
-    if (!keyToTest) return;
+    const keyItem = provider.keys.find((k) => k.localId === localKeyId);
+    if (!keyItem) return;
 
     setProviders((prev) =>
-      prev.map((p) => (p.id === providerId ? { ...p, verifyingKeyIndex: keyIndex } : p)),
+      prev.map((p) => (p.id === providerId ? { ...p, verifyingKeyId: localKeyId } : p)),
     );
 
     try {
       const payload = {
         baseUrl: provider.baseUrl,
         providerId: provider.id,
-        keys: [keyToTest],
+        keys: [keyItem.value],
+        keyFingerprints: [keyItem.isSaved ? (keyItem.fingerprint ?? null) : null],
       };
 
       const res = await verifyKeysMutation.mutateAsync(payload);
@@ -523,35 +606,45 @@ export function AdminIntegrationsEditor() {
         setProviders((prev) =>
           prev.map((p) => {
             if (p.id !== providerId) return p;
-            const updatedStatuses = { ...(p.keyStatuses || {}) };
-            updatedStatuses[keyIndex] = {
-              status: singleRes.status,
-              message: singleRes.message,
-              statusCode: singleRes.statusCode,
-            };
             return {
               ...p,
-              keyStatuses: updatedStatuses,
-              verifyingKeyIndex: null,
+              keys: p.keys.map((item) =>
+                item.localId === localKeyId
+                  ? {
+                      ...item,
+                      fingerprint: singleRes.fingerprint ?? item.fingerprint,
+                      status: {
+                        status: singleRes.status,
+                        message: singleRes.message,
+                        statusCode: singleRes.statusCode,
+                        isTemporary: singleRes.isTemporary,
+                      },
+                    }
+                  : item,
+              ),
+              verifyingKeyId: null,
               availableModels:
                 res.models && res.models.length > 0 ? res.models : p.availableModels,
             };
           }),
         );
 
+        const displayNum = provider.keys.findIndex((k) => k.localId === localKeyId) + 1;
         if (singleRes.status === "valid") {
-          toast.success(`Ключ #${keyIndex + 1} активен и работает`);
+          toast.success(`Ключ #${displayNum} активен и работает`);
         } else if (singleRes.status === "pending_activation") {
           toast.info(
-            `Ключ #${keyIndex + 1} ожидает активации в Google Cloud (синхронизация IAM ~2–5 мин). Ключ в пуле и защищён.`,
+            `Ключ #${displayNum} ожидает активации в Google Cloud (синхронизация IAM ~2–5 мин). Ключ в пуле и защищён.`,
           );
+        } else if (singleRes.status === "rate_limited") {
+          toast.info(`Ключ #${displayNum}: временный лимит 429 — ключ рабочий и защищён.`);
         } else {
-          toast.error(`Ключ #${keyIndex + 1}: ${singleRes.message}`);
+          toast.error(`Ключ #${displayNum}: ${singleRes.message}`);
         }
       }
     } catch (err: unknown) {
       setProviders((prev) =>
-        prev.map((p) => (p.id === providerId ? { ...p, verifyingKeyIndex: null } : p)),
+        prev.map((p) => (p.id === providerId ? { ...p, verifyingKeyId: null } : p)),
       );
       toast.error(err instanceof Error ? err.message : "Ошибка проверки ключа");
     }
@@ -560,48 +653,55 @@ export function AdminIntegrationsEditor() {
   const handleAddProvider = (type: LlmProviderType = "gemini") => {
     const preset = PROVIDER_PRESETS[type];
     const newId = `prov-${type}-${Date.now().toString(36)}`;
-    const newProvider: LocalProviderItem = {
-      id: newId,
-      name: preset.name,
-      providerType: type,
-      baseUrl: preset.baseUrl,
-      keys: [],
-      chatModel: preset.chatModel,
-      embeddingModel: preset.embeddingModel,
-      isActive: true,
-      isDefault: providers.length === 0,
-      showBatchInput: type === "gemini",
-    };
-    setProviders([...providers, newProvider]);
+    setProviders((prev) => [
+      ...prev,
+      {
+        id: newId,
+        name: preset.name,
+        providerType: type,
+        baseUrl: preset.baseUrl,
+        keys: [],
+        chatModel: preset.chatModel,
+        embeddingModel: preset.embeddingModel,
+        isActive: true,
+        isDefault: prev.length === 0,
+        showBatchInput: type === "gemini",
+      },
+    ]);
+    setHasUnsavedLlmChanges(true);
     toast.info(`Добавлен блок: ${preset.name}`);
   };
 
   const handleRemoveProvider = (id: string) => {
-    if (providers.length <= 1) {
+    if (providersRef.current.length <= 1) {
       toast.error("Должен оставаться хотя бы один ИИ-провайдер");
       return;
     }
-    const filtered = providers.filter((p) => p.id !== id);
-    if (!filtered.some((p) => p.isDefault) && filtered.length > 0) {
-      filtered[0].isDefault = true;
-    }
-    setProviders(filtered);
+    setProviders((prev) => {
+      const filtered = prev.filter((p) => p.id !== id);
+      if (!filtered.some((p) => p.isDefault) && filtered.length > 0) {
+        filtered[0] = { ...filtered[0]!, isDefault: true };
+      }
+      return filtered;
+    });
+    setHasUnsavedLlmChanges(true);
     toast.success("Провайдер удален");
   };
 
   const handleSetDefaultProvider = (id: string) => {
-    setProviders(
-      providers.map((p) => ({
+    setProviders((prev) =>
+      prev.map((p) => ({
         ...p,
         isDefault: p.id === id,
       })),
     );
+    setHasUnsavedLlmChanges(true);
   };
 
   const handleApplyPreset = (providerId: string, type: LlmProviderType) => {
     const preset = PROVIDER_PRESETS[type];
-    setProviders(
-      providers.map((p) => {
+    setProviders((prev) =>
+      prev.map((p) => {
         if (p.id !== providerId) return p;
         return {
           ...p,
@@ -613,36 +713,49 @@ export function AdminIntegrationsEditor() {
         };
       }),
     );
+    setHasUnsavedLlmChanges(true);
     toast.info(`Применен пресет: ${preset.name}`);
   };
 
   // Работа с пулом ключей провайдера
   const handleAddSingleKey = (providerId: string, keyVal: string) => {
-    const trimmed = keyVal.trim();
+    const trimmed = sanitizeSingleApiKeyInput(keyVal);
     if (!trimmed) return;
-    setProviders(
-      providers.map((p) => {
+    const provider = providersRef.current.find((p) => p.id === providerId);
+    if (provider?.keys.some((k) => !k.isSaved && k.value === trimmed)) {
+      toast.info("Этот ключ уже есть в пуле");
+      return;
+    }
+    setProviders((prev) =>
+      prev.map((p) => {
         if (p.id !== providerId) return p;
         return {
           ...p,
-          keys: [...p.keys, trimmed],
+          keys: [
+            ...p.keys,
+            {
+              localId: nextLocalKeyId(),
+              value: trimmed,
+              isSaved: false,
+            },
+          ],
         };
       }),
     );
+    setHasUnsavedLlmChanges(true);
   };
 
-  const handleRemoveKey = (providerId: string, keyIndex: number) => {
-    setProviders(
-      providers.map((p) => {
+  const handleRemoveKey = (providerId: string, localKeyId: string) => {
+    setProviders((prev) =>
+      prev.map((p) => {
         if (p.id !== providerId) return p;
-        const nextKeys = [...p.keys];
-        nextKeys.splice(keyIndex, 1);
         return {
           ...p,
-          keys: nextKeys,
+          keys: p.keys.filter((k) => k.localId !== localKeyId),
         };
       }),
     );
+    setHasUnsavedLlmChanges(true);
   };
 
   const handleApplyBatchKeys = (
@@ -650,20 +763,36 @@ export function AdminIntegrationsEditor() {
     batchRawText: string,
     replaceExisting: boolean,
   ) => {
-    const lines = batchRawText
-      .split(/[\r\n,]+/)
-      .map((k) => k.trim())
-      .filter((k) => k.length > 0);
+    const provider = providersRef.current.find((p) => p.id === providerId);
+    if (!provider) return;
 
-    if (lines.length === 0) {
-      toast.error("Не найдено ни одного валидного ключа для добавления");
+    const existingRawKeys = replaceExisting
+      ? []
+      : provider.keys.filter((k) => !k.isSaved).map((k) => k.value);
+
+    const parsed = parseApiKeyBatch(batchRawText, provider.providerType, existingRawKeys);
+
+    if (parsed.keys.length === 0) {
+      if (parsed.duplicatesRemoved > 0) {
+        toast.info("Все распознанные ключи уже присутствуют в пуле");
+      } else {
+        toast.error(
+          "Не найдено ни одного валидного API-ключа (email, кириллица и замаскированные строки отфильтрованы)",
+        );
+      }
       return;
     }
 
-    setProviders(
-      providers.map((p) => {
+    const addedItems: LocalKeyItem[] = parsed.keys.map((k) => ({
+      localId: nextLocalKeyId(),
+      value: k,
+      isSaved: false,
+    }));
+
+    setProviders((prev) =>
+      prev.map((p) => {
         if (p.id !== providerId) return p;
-        const nextKeys = replaceExisting ? lines : [...p.keys, ...lines];
+        const nextKeys = replaceExisting ? addedItems : [...p.keys, ...addedItems];
         return {
           ...p,
           keys: nextKeys,
@@ -672,20 +801,37 @@ export function AdminIntegrationsEditor() {
         };
       }),
     );
+    setHasUnsavedLlmChanges(true);
+
+    const notes: string[] = [];
+    if (parsed.duplicatesRemoved > 0) {
+      notes.push(`дублей пропущено: ${parsed.duplicatesRemoved}`);
+    }
+    if (parsed.skippedFragments > 0) {
+      notes.push(`мусорных фрагментов отфильтровано: ${parsed.skippedFragments}`);
+    }
+    if (parsed.maskedIgnored > 0) {
+      notes.push(`масок с • проигнорировано: ${parsed.maskedIgnored}`);
+    }
+    const suffix = notes.length > 0 ? ` (${notes.join(", ")})` : "";
 
     toast.success(
       replaceExisting
-        ? `Пул ключей заменен: добавлено ${lines.length} шт.`
-        : `В пул добавлено ${lines.length} новых ключей`,
+        ? `Пул ключей заменен: добавлено ${addedItems.length} шт.${suffix}. Нажмите «Сохранить всех провайдеров».`
+        : `В пул добавлено ${addedItems.length} новых ключей${suffix}. Нажмите «Сохранить всех провайдеров».`,
     );
   };
 
   const handleVerifyAndAddSingleKey = async (providerId: string) => {
-    const provider = providers.find((p) => p.id === providerId);
+    const provider = providersRef.current.find((p) => p.id === providerId);
     if (!provider) return;
-    const inputVal = (singleKeyInputMap[providerId] || "").trim();
+    const inputVal = sanitizeSingleApiKeyInput(singleKeyInputMap[providerId] || "");
     if (!inputVal) {
       toast.error("Введите API-ключ для проверки");
+      return;
+    }
+    if (provider.keys.some((k) => !k.isSaved && k.value === inputVal)) {
+      toast.info("Этот ключ уже добавлен в пул");
       return;
     }
 
@@ -704,46 +850,56 @@ export function AdminIntegrationsEditor() {
           toast.success(
             `Ключ Google Gemini успешно проверен (${res.modelsCount ?? 0} моделей) и добавлен в пул`,
           );
-          const nextIndex = provider.keys.length;
           setProviders((prev) =>
             prev.map((p) => {
               if (p.id !== providerId) return p;
-              const updatedStatuses = { ...(p.keyStatuses || {}) };
-              updatedStatuses[nextIndex] = {
-                status: "valid",
-                message: `Работает (${res.modelsCount ?? 0} моделей)`,
-                statusCode: 200,
-              };
               return {
                 ...p,
-                keys: [...p.keys, inputVal],
-                keyStatuses: updatedStatuses,
+                keys: [
+                  ...p.keys,
+                  {
+                    localId: nextLocalKeyId(),
+                    value: inputVal,
+                    isSaved: false,
+                    status: {
+                      status: "valid",
+                      message: `Работает (${res.modelsCount ?? 0} моделей)`,
+                      statusCode: 200,
+                    },
+                  },
+                ],
               };
             }),
           );
+          setHasUnsavedLlmChanges(true);
           setSingleKeyInputMap((prev) => ({ ...prev, [providerId]: "" }));
         } else if (res.status === "pending_activation" || res.isTemporary) {
           toast.info(
             `Ключ Google Gemini добавлен в пул! Идёт синхронизация API в Google Cloud (активация 2–5 мин).`,
           );
-          const nextIndex = provider.keys.length;
           setProviders((prev) =>
             prev.map((p) => {
               if (p.id !== providerId) return p;
-              const updatedStatuses = { ...(p.keyStatuses || {}) };
-              updatedStatuses[nextIndex] = {
-                status: "pending_activation",
-                message: `Синхронизация Google Cloud (активация 2–5 мин)`,
-                statusCode: 403,
-                isTemporary: true,
-              };
               return {
                 ...p,
-                keys: [...p.keys, inputVal],
-                keyStatuses: updatedStatuses,
+                keys: [
+                  ...p.keys,
+                  {
+                    localId: nextLocalKeyId(),
+                    value: inputVal,
+                    isSaved: false,
+                    status: {
+                      status: "pending_activation",
+                      message: `Синхронизация Google Cloud (активация 2–5 мин)`,
+                      statusCode: 403,
+                      isTemporary: true,
+                    },
+                  },
+                ],
               };
             }),
           );
+          setHasUnsavedLlmChanges(true);
           setSingleKeyInputMap((prev) => ({ ...prev, [providerId]: "" }));
         }
       } else {
@@ -753,48 +909,65 @@ export function AdminIntegrationsEditor() {
           keys: [inputVal],
         });
         const single = res.results[0];
-        if (single?.status === "valid") {
-          toast.success(`Ключ проверен и добавлен в пул`);
-          const nextIndex = provider.keys.length;
+        if (single?.status === "valid" || single?.status === "rate_limited") {
+          toast.success(
+            single.status === "rate_limited"
+              ? `Ключ принят (лимит 429) и добавлен в пул`
+              : `Ключ проверен и добавлен в пул`,
+          );
           setProviders((prev) =>
             prev.map((p) => {
               if (p.id !== providerId) return p;
-              const updatedStatuses = { ...(p.keyStatuses || {}) };
-              updatedStatuses[nextIndex] = {
-                status: "valid",
-                message: single.message,
-                statusCode: 200,
-              };
               return {
                 ...p,
-                keys: [...p.keys, inputVal],
-                keyStatuses: updatedStatuses,
+                keys: [
+                  ...p.keys,
+                  {
+                    localId: nextLocalKeyId(),
+                    value: inputVal,
+                    isSaved: false,
+                    fingerprint: single.fingerprint,
+                    status: {
+                      status: single.status,
+                      message: single.message,
+                      statusCode: single.statusCode,
+                      isTemporary: single.isTemporary,
+                    },
+                  },
+                ],
               };
             }),
           );
+          setHasUnsavedLlmChanges(true);
           setSingleKeyInputMap((prev) => ({ ...prev, [providerId]: "" }));
         } else if (single?.status === "pending_activation") {
           toast.info(
             `Ключ принят и добавлен в пул. Идёт синхронизация в Google Cloud (2–5 мин).`,
           );
-          const nextIndex = provider.keys.length;
           setProviders((prev) =>
             prev.map((p) => {
               if (p.id !== providerId) return p;
-              const updatedStatuses = { ...(p.keyStatuses || {}) };
-              updatedStatuses[nextIndex] = {
-                status: "pending_activation",
-                message: single.message,
-                statusCode: single.statusCode,
-                isTemporary: true,
-              };
               return {
                 ...p,
-                keys: [...p.keys, inputVal],
-                keyStatuses: updatedStatuses,
+                keys: [
+                  ...p.keys,
+                  {
+                    localId: nextLocalKeyId(),
+                    value: inputVal,
+                    isSaved: false,
+                    fingerprint: single.fingerprint,
+                    status: {
+                      status: "pending_activation",
+                      message: single.message,
+                      statusCode: single.statusCode,
+                      isTemporary: true,
+                    },
+                  },
+                ],
               };
             }),
           );
+          setHasUnsavedLlmChanges(true);
           setSingleKeyInputMap((prev) => ({ ...prev, [providerId]: "" }));
         } else {
           const errorText = single?.message || "Неверный API-ключ";
@@ -823,57 +996,51 @@ export function AdminIntegrationsEditor() {
   };
 
   const handleDirectAddSingleKey = (providerId: string) => {
-    const inputVal = (singleKeyInputMap[providerId] || "").trim();
+    const inputVal = sanitizeSingleApiKeyInput(singleKeyInputMap[providerId] || "");
     if (!inputVal) return;
     handleAddSingleKey(providerId, inputVal);
     setSingleKeyInputMap((prev) => ({ ...prev, [providerId]: "" }));
     setSingleKeyErrorMap((prev) => ({ ...prev, [providerId]: null }));
   };
 
-  const handleRemoveAllInvalidKeys = async (
-    providerId: string,
-    invalidKeysList: string[],
-  ) => {
-    if (invalidKeysList.length === 0) return;
+  const handleRemoveAllInvalidKeys = async (providerId: string) => {
+    const provider = providersRef.current.find((p) => p.id === providerId);
+    if (!provider) return;
+
+    const invalidItems = provider.keys.filter((k) => k.status?.status === "invalid");
+    if (invalidItems.length === 0) return;
+
+    const invalidLocalIds = new Set(invalidItems.map((k) => k.localId));
+    const savedInvalidWithIndex = provider.keys
+      .map((k, idx) => ({ item: k, savedIndex: idx }))
+      .filter(({ item }) => item.isSaved && item.status?.status === "invalid");
+
     setIsRemovingInvalidMap((prev) => ({ ...prev, [providerId]: true }));
     try {
-      await removeInvalidKeysMutation.mutateAsync({
-        providerId,
-        invalidKeys: invalidKeysList,
-      });
+      if (savedInvalidWithIndex.length > 0) {
+        const invalidFingerprints = savedInvalidWithIndex
+          .map(({ item }) => item.fingerprint)
+          .filter((f): f is string => Boolean(f));
+        const invalidIndices = savedInvalidWithIndex.map(({ savedIndex }) => savedIndex);
+
+        await removeInvalidKeysMutation.mutateAsync({
+          providerId,
+          invalidKeys: savedInvalidWithIndex.map(({ item }) => item.value),
+          invalidFingerprints: invalidFingerprints.length > 0 ? invalidFingerprints : undefined,
+          invalidIndices,
+        });
+      }
 
       setProviders((prev) =>
         prev.map((p) => {
           if (p.id !== providerId) return p;
-          const invalidSet = new Set(invalidKeysList);
-          const nextKeys = p.keys.filter((k) => !invalidSet.has(k));
-          const nextStatuses: Record<
-            number,
-            {
-              status: "valid" | "invalid" | "pending_activation";
-              message: string;
-              statusCode?: number;
-              isTemporary?: boolean;
-            }
-          > = {};
-          let newIdx = 0;
-          for (let i = 0; i < p.keys.length; i++) {
-            const k = p.keys[i];
-            if (k && !invalidSet.has(k)) {
-              if (p.keyStatuses?.[i]) {
-                nextStatuses[newIdx] = p.keyStatuses[i]!;
-              }
-              newIdx++;
-            }
-          }
           return {
             ...p,
-            keys: nextKeys,
-            keyStatuses: nextStatuses,
+            keys: p.keys.filter((k) => !invalidLocalIds.has(k.localId)),
           };
         }),
       );
-      toast.success(`Неработающие ключи (${invalidKeysList.length} шт.) успешно удалены из пула`);
+      toast.success(`Неработающие ключи (${invalidItems.length} шт.) успешно удалены из пула`);
     } catch (err: unknown) {
       toast.error(
         err instanceof Error ? err.message : "Не удалось удалить неработающие ключи",
@@ -1133,6 +1300,11 @@ export function AdminIntegrationsEditor() {
               </button>
 
               {/* Кнопка сохранения всех провайдеров */}
+              {hasUnsavedLlmChanges && (
+                <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-800">
+                  Есть несохранённые изменения
+                </span>
+              )}
               <button
                 type="button"
                 onClick={handleSaveLlmProviders}
@@ -1185,9 +1357,10 @@ export function AdminIntegrationsEditor() {
                         value={provider.name}
                         onChange={(e) => {
                           const val = e.target.value;
-                          setProviders(
-                            providers.map((p) => (p.id === provider.id ? { ...p, name: val } : p)),
+                          setProviders((prev) =>
+                            prev.map((p) => (p.id === provider.id ? { ...p, name: val } : p)),
                           );
+                          setHasUnsavedLlmChanges(true);
                         }}
                         style={{ width: `${Math.max(provider.name.length + 2, 24)}ch` }}
                         className="h-7 max-w-full rounded-[4px] border border-transparent px-1.5 text-base font-semibold text-[#111111] hover:border-[#e5e5e5] focus:border-[#4a38f5] focus:outline-none"
@@ -1236,11 +1409,12 @@ export function AdminIntegrationsEditor() {
                       checked={provider.isActive}
                       onChange={(e) => {
                         const val = e.target.checked;
-                        setProviders(
-                          providers.map((p) =>
+                        setProviders((prev) =>
+                          prev.map((p) =>
                             p.id === provider.id ? { ...p, isActive: val } : p,
                           ),
                         );
+                        setHasUnsavedLlmChanges(true);
                       }}
                       className="rounded border-[#e5e5e5] text-[#4a38f5] focus:ring-[#4a38f5]"
                     />
@@ -1308,11 +1482,12 @@ export function AdminIntegrationsEditor() {
                     value={provider.baseUrl}
                     onChange={(e) => {
                       const val = e.target.value;
-                      setProviders(
-                        providers.map((p) =>
+                      setProviders((prev) =>
+                        prev.map((p) =>
                           p.id === provider.id ? { ...p, baseUrl: val } : p,
                         ),
                       );
+                      setHasUnsavedLlmChanges(true);
                     }}
                     placeholder="https://..."
                     className="h-8 w-full rounded-[8px] border border-[#e5e5e5] bg-white px-3 text-[13px] text-[#111111] font-mono focus:border-[#4a38f5] focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/20"
@@ -1372,11 +1547,12 @@ export function AdminIntegrationsEditor() {
                             value={provider.chatModel}
                             onChange={(e) => {
                               const val = e.target.value;
-                              setProviders(
-                                providers.map((p) =>
+                              setProviders((prev) =>
+                                prev.map((p) =>
                                   p.id === provider.id ? { ...p, chatModel: val } : p,
                                 ),
                               );
+                              setHasUnsavedLlmChanges(true);
                             }}
                             placeholder="gemini-3.5-flash-lite / gpt-4o-mini"
                             className="h-8 w-full rounded-[8px] border border-[#e5e5e5] bg-white px-3 text-[13px] text-[#111111] font-mono focus:border-[#4a38f5] focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/20"
@@ -1384,8 +1560,8 @@ export function AdminIntegrationsEditor() {
                           <button
                             type="button"
                             onClick={() => {
-                              setProviders(
-                                providers.map((p) =>
+                              setProviders((prev) =>
+                                prev.map((p) =>
                                   p.id === provider.id ? { ...p, customChatModel: false } : p,
                                 ),
                               );
@@ -1410,17 +1586,18 @@ export function AdminIntegrationsEditor() {
                           onChange={(e) => {
                             const val = e.target.value;
                             if (val === "__custom__") {
-                              setProviders(
-                                providers.map((p) =>
+                              setProviders((prev) =>
+                                prev.map((p) =>
                                   p.id === provider.id ? { ...p, customChatModel: true } : p,
                                 ),
                               );
                             } else {
-                              setProviders(
-                                providers.map((p) =>
+                              setProviders((prev) =>
+                                prev.map((p) =>
                                   p.id === provider.id ? { ...p, chatModel: val } : p,
                                 ),
                               );
+                              setHasUnsavedLlmChanges(true);
                             }
                           }}
                           className="h-8 w-full rounded-[8px] border border-[#e5e5e5] bg-white px-2.5 text-[13px] text-[#111111] font-mono focus:border-[#4a38f5] focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/20 cursor-pointer"
@@ -1483,11 +1660,12 @@ export function AdminIntegrationsEditor() {
                             value={provider.embeddingModel}
                             onChange={(e) => {
                               const val = e.target.value;
-                              setProviders(
-                                providers.map((p) =>
+                              setProviders((prev) =>
+                                prev.map((p) =>
                                   p.id === provider.id ? { ...p, embeddingModel: val } : p,
                                 ),
                               );
+                              setHasUnsavedLlmChanges(true);
                             }}
                             placeholder="gemini-embedding-001 / text-embedding-3-small"
                             className="h-8 w-full rounded-[8px] border border-[#e5e5e5] bg-white px-3 text-[13px] text-[#111111] font-mono focus:border-[#4a38f5] focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/20"
@@ -1495,8 +1673,8 @@ export function AdminIntegrationsEditor() {
                           <button
                             type="button"
                             onClick={() => {
-                              setProviders(
-                                providers.map((p) =>
+                              setProviders((prev) =>
+                                prev.map((p) =>
                                   p.id === provider.id
                                     ? { ...p, customEmbeddingModel: false }
                                     : p,
@@ -1523,19 +1701,20 @@ export function AdminIntegrationsEditor() {
                           onChange={(e) => {
                             const val = e.target.value;
                             if (val === "__custom__") {
-                              setProviders(
-                                providers.map((p) =>
+                              setProviders((prev) =>
+                                prev.map((p) =>
                                   p.id === provider.id
                                     ? { ...p, customEmbeddingModel: true }
                                     : p,
                                 ),
                               );
                             } else {
-                              setProviders(
-                                providers.map((p) =>
+                              setProviders((prev) =>
+                                prev.map((p) =>
                                   p.id === provider.id ? { ...p, embeddingModel: val } : p,
                                 ),
                               );
+                              setHasUnsavedLlmChanges(true);
                             }
                           }}
                           className="h-8 w-full rounded-[8px] border border-[#e5e5e5] bg-white px-2.5 text-[13px] text-[#111111] font-mono focus:border-[#4a38f5] focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/20 cursor-pointer"
@@ -1570,27 +1749,37 @@ export function AdminIntegrationsEditor() {
                     </span>
 
                     {/* Сводный бейдж проверки ключей */}
-                    {provider.keyStatuses && Object.keys(provider.keyStatuses).length > 0 && (
+                    {provider.keys.some((k) => Boolean(k.status)) && (
                       (() => {
-                        const statuses = Object.values(provider.keyStatuses);
-                        const validCount = statuses.filter((s) => s.status === "valid").length;
-                        const pendingCount = statuses.filter((s) => s.status === "pending_activation").length;
-                        const invalidCount = statuses.filter((s) => s.status === "invalid").length;
+                        const checkedStatuses = provider.keys
+                          .map((k) => k.status)
+                          .filter((s): s is LocalKeyStatus => Boolean(s));
+                        const validCount = checkedStatuses.filter((s) => s.status === "valid").length;
+                        const pendingCount = checkedStatuses.filter(
+                          (s) => s.status === "pending_activation",
+                        ).length;
+                        const rateLimitedCount = checkedStatuses.filter(
+                          (s) => s.status === "rate_limited",
+                        ).length;
+                        const invalidCount = checkedStatuses.filter((s) => s.status === "invalid").length;
 
-                        if (invalidCount === 0 && pendingCount === 0) {
+                        if (invalidCount === 0 && pendingCount === 0 && rateLimitedCount === 0) {
                           return (
                             <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-medium text-emerald-700">
                               <CheckCircle2 className="h-3 w-3 text-emerald-600" />
-                              Все проверенные работают ({validCount}/{statuses.length})
+                              Все проверенные работают ({validCount}/{checkedStatuses.length})
                             </span>
                           );
                         }
 
-                        if (invalidCount === 0 && pendingCount > 0) {
+                        if (invalidCount === 0 && (pendingCount > 0 || rateLimitedCount > 0)) {
+                          const parts: string[] = [];
+                          if (pendingCount > 0) parts.push(`${pendingCount} синхр.`);
+                          if (rateLimitedCount > 0) parts.push(`${rateLimitedCount} лимит 429`);
                           return (
                             <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-medium text-amber-800">
                               <Clock className="h-3 w-3 text-amber-600" />
-                              {validCount} активны, {pendingCount} синхронизируются в Google Cloud
+                              {validCount} активны, {parts.join(", ")}
                             </span>
                           );
                         }
@@ -1598,7 +1787,9 @@ export function AdminIntegrationsEditor() {
                         return (
                           <span className="inline-flex items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[10px] font-medium text-rose-700">
                             <AlertCircle className="h-3 w-3 text-rose-600" />
-                            {validCount} активны, {invalidCount} с ошибкой{pendingCount > 0 ? `, ${pendingCount} синхр.` : ""}
+                            {validCount} активны, {invalidCount} с ошибкой
+                            {pendingCount > 0 ? `, ${pendingCount} синхр.` : ""}
+                            {rateLimitedCount > 0 ? `, ${rateLimitedCount} лимит 429` : ""}
                           </span>
                         );
                       })()
@@ -1626,8 +1817,8 @@ export function AdminIntegrationsEditor() {
                     <button
                       type="button"
                       onClick={() => {
-                        setProviders(
-                          providers.map((p) =>
+                        setProviders((prev) =>
+                          prev.map((p) =>
                             p.id === provider.id
                               ? { ...p, showBatchInput: !p.showBatchInput }
                               : p,
@@ -1644,15 +1835,11 @@ export function AdminIntegrationsEditor() {
 
                 {/* Баннер обнаруженных неработающих ключей */}
                 {(() => {
-                  const statuses = provider.keyStatuses || {};
-                  const invalidIndices = Object.entries(statuses)
-                    .filter(([_, s]) => s.status === "invalid")
-                    .map(([idx]) => Number(idx));
-                  const invalidKeysList = invalidIndices
-                    .map((idx) => provider.keys[idx])
-                    .filter((k): k is string => Boolean(k));
+                  const invalidCount = provider.keys.filter(
+                    (k) => k.status?.status === "invalid",
+                  ).length;
 
-                  if (invalidKeysList.length === 0) return null;
+                  if (invalidCount === 0) return null;
 
                   return (
                     <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-[8px] border border-rose-200 bg-rose-50 p-3 text-xs text-rose-800">
@@ -1660,7 +1847,7 @@ export function AdminIntegrationsEditor() {
                         <AlertCircle className="h-4 w-4 text-rose-600 flex-shrink-0 mt-0.5" />
                         <div>
                           <span className="font-semibold text-rose-900">
-                            Обнаружены неработающие ключи ({invalidKeysList.length} шт.):
+                            Обнаружены неработающие ключи ({invalidCount} шт.):
                           </span>
                           <p className="mt-0.5 text-[11px] text-rose-700 leading-normal">
                             Ключи возвращают ошибки аутентификации (401/403) или удаленный сервисный аккаунт Google. Удалите их в один клик, чтобы запросы шли только через работающие ключи пула.
@@ -1669,7 +1856,7 @@ export function AdminIntegrationsEditor() {
                       </div>
                       <button
                         type="button"
-                        onClick={() => void handleRemoveAllInvalidKeys(provider.id, invalidKeysList)}
+                        onClick={() => void handleRemoveAllInvalidKeys(provider.id)}
                         disabled={isRemovingInvalidMap[provider.id]}
                         className="flex items-center gap-1.5 rounded-[6px] border border-rose-300 bg-white px-3 py-1.5 text-xs font-medium text-rose-700 shadow-2xs hover:bg-rose-100 transition-colors disabled:opacity-50"
                       >
@@ -1678,7 +1865,7 @@ export function AdminIntegrationsEditor() {
                         ) : (
                           <Trash2 className="h-3.5 w-3.5 text-rose-600" />
                         )}
-                        Удалить неработающие ({invalidKeysList.length} шт.)
+                        Удалить неработающие ({invalidCount} шт.)
                       </button>
                     </div>
                   );
@@ -1686,12 +1873,11 @@ export function AdminIntegrationsEditor() {
 
                 {/* Баннер ключей, ожидающих активации в Google Cloud */}
                 {(() => {
-                  const statuses = provider.keyStatuses || {};
-                  const pendingIndices = Object.entries(statuses)
-                    .filter(([_, s]) => s.status === "pending_activation")
-                    .map(([idx]) => Number(idx));
+                  const pendingCount = provider.keys.filter(
+                    (k) => k.status?.status === "pending_activation",
+                  ).length;
 
-                  if (pendingIndices.length === 0) return null;
+                  if (pendingCount === 0) return null;
 
                   return (
                     <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-[8px] border border-amber-200 bg-amber-50/70 p-3 text-xs text-amber-900 shadow-2xs">
@@ -1699,7 +1885,7 @@ export function AdminIntegrationsEditor() {
                         <Clock className="h-4 w-4 text-amber-600 flex-shrink-0 mt-0.5" />
                         <div>
                           <span className="font-semibold text-amber-950">
-                            Ожидают активации в Google Cloud ({pendingIndices.length} шт.):
+                            Ожидают активации в Google Cloud ({pendingCount} шт.):
                           </span>
                           <p className="mt-0.5 text-[11px] text-amber-800 leading-normal">
                             Новые ключи Google требуют 2–5 минут для глобальной IAM-синхронизации. Они сохранены в пуле и защищены от удаления — запросы уже обслуживаются другими рабочими ключами.
@@ -1723,66 +1909,85 @@ export function AdminIntegrationsEditor() {
                   );
                 })()}
 
-                {/* Форма массовой вставки 20 ключей */}
-                {provider.showBatchInput && (
-                  <div className="mt-3 rounded-[8px] border border-[#4a38f5]/20 bg-white p-4 shadow-xs space-y-3">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-medium text-[#111111]">
-                        Массовое добавление ключей (по одному ключу на строку):
-                      </span>
-                      <span className="text-[11px] text-[#666666]">
-                        Например, скопируйте и вставьте 20 ключей Google AI Studio
-                      </span>
-                    </div>
+                {/* Форма массовой вставки ключей */}
+                {provider.showBatchInput && (() => {
+                  const existingRaw = provider.keys.filter((k) => !k.isSaved).map((k) => k.value);
+                  const previewParsed = parseApiKeyBatch(
+                    provider.batchText || "",
+                    provider.providerType,
+                    existingRaw,
+                  );
 
-                    <textarea
-                      rows={6}
-                      value={provider.batchText || ""}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        setProviders(
-                          providers.map((p) =>
-                            p.id === provider.id ? { ...p, batchText: val } : p,
-                          ),
-                        );
-                      }}
-                      placeholder={`AIzaSyA1234567890...\nAIzaSyB1234567890...\nAIzaSyC1234567890...\n(вставьте сюда ваши 20 ключей)`}
-                      className="w-full rounded-[6px] border border-[#e5e5e5] p-2.5 font-mono text-xs text-[#111111] placeholder:text-[#888888] focus:border-[#4a38f5] focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/20"
-                    />
-
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="text-xs text-[#666666]">
-                        Распознано строк:{" "}
-                        <span className="font-semibold text-[#111111]">
-                          {(provider.batchText || "")
-                            .split(/[\r\n]+/)
-                            .filter((k) => k.trim().length > 0).length}
+                  return (
+                    <div className="mt-3 rounded-[8px] border border-[#4a38f5]/20 bg-white p-4 shadow-xs space-y-3">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-medium text-[#111111]">
+                          Массовое добавление ключей (по одному на строку, через запятую или табуляцию):
+                        </span>
+                        <span className="text-[11px] text-[#666666]">
+                          Например, скопируйте и вставьте 20 ключей Google AI Studio
                         </span>
                       </div>
 
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            handleApplyBatchKeys(provider.id, provider.batchText || "", false)
-                          }
-                          className="rounded-[6px] border border-[#e5e5e5] bg-white px-3 py-1.5 text-xs font-medium text-[#111111] hover:bg-[#fafafa] transition-colors"
-                        >
-                          Добавить к существующим
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            handleApplyBatchKeys(provider.id, provider.batchText || "", true)
-                          }
-                          className="rounded-[6px] bg-[#4a38f5] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#3d2ee0] transition-colors shadow-2xs"
-                        >
-                          Заменить весь пул ключей
-                        </button>
+                      <textarea
+                        rows={6}
+                        value={provider.batchText || ""}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setProviders((prev) =>
+                            prev.map((p) =>
+                              p.id === provider.id ? { ...p, batchText: val } : p,
+                            ),
+                          );
+                        }}
+                        placeholder={`AIzaSyA1234567890...\nAIzaSyB1234567890...\nAIzaSyC1234567890...\n(вставьте сюда ваши 20 ключей)`}
+                        className="w-full rounded-[6px] border border-[#e5e5e5] p-2.5 font-mono text-xs text-[#111111] placeholder:text-[#888888] focus:border-[#4a38f5] focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/20"
+                      />
+
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2 text-xs text-[#666666]">
+                          <span>
+                            Распознано ключей:{" "}
+                            <span className="font-semibold text-[#111111]">
+                              {previewParsed.keys.length}
+                            </span>
+                          </span>
+                          {previewParsed.duplicatesRemoved > 0 && (
+                            <span className="text-[11px] text-[#888888]">
+                              · дублей пропущено: {previewParsed.duplicatesRemoved}
+                            </span>
+                          )}
+                          {previewParsed.skippedFragments > 0 && (
+                            <span className="text-[11px] text-amber-700">
+                              · невалидных фрагментов отфильтровано: {previewParsed.skippedFragments}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleApplyBatchKeys(provider.id, provider.batchText || "", false)
+                            }
+                            className="rounded-[6px] border border-[#e5e5e5] bg-white px-3 py-1.5 text-xs font-medium text-[#111111] hover:bg-[#fafafa] transition-colors"
+                          >
+                            Добавить к существующим
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleApplyBatchKeys(provider.id, provider.batchText || "", true)
+                            }
+                            className="rounded-[6px] bg-[#4a38f5] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#3d2ee0] transition-colors shadow-2xs"
+                          >
+                            Заменить весь пул ключей
+                          </button>
+                        </div>
                       </div>
                     </div>
-                  </div>
-                )}
+                  );
+                })()}
 
                 {/* Список добавленных ключей пула с проверкой статуса */}
                 <div className="mt-3 space-y-2">
@@ -1793,17 +1998,19 @@ export function AdminIntegrationsEditor() {
                     </div>
                   ) : (
                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 md:grid-cols-3">
-                      {provider.keys.map((k, kIndex) => {
-                        const kStatus = provider.keyStatuses?.[kIndex];
-                        const isSingleVerifying = provider.verifyingKeyIndex === kIndex;
+                      {provider.keys.map((keyItem, kIndex) => {
+                        const kStatus = keyItem.status;
+                        const isSingleVerifying = provider.verifyingKeyId === keyItem.localId;
 
                         return (
                           <div
-                            key={`${provider.id}-k-${kIndex}`}
+                            key={keyItem.localId}
                             className={cn(
                               "flex flex-col justify-between rounded-[6px] border bg-white p-2 shadow-2xs transition-colors",
                               kStatus?.status === "valid" && "border-emerald-200 bg-emerald-50/15",
-                              kStatus?.status === "pending_activation" && "border-amber-200 bg-amber-50/25",
+                              (kStatus?.status === "pending_activation" ||
+                                kStatus?.status === "rate_limited") &&
+                                "border-amber-200 bg-amber-50/25",
                               kStatus?.status === "invalid" && "border-rose-200 bg-rose-50/25",
                               !kStatus && "border-[#e5e5e5]",
                             )}
@@ -1815,9 +2022,9 @@ export function AdminIntegrationsEditor() {
                                 </span>
                                 <span
                                   className="truncate font-mono text-xs text-[#111111]"
-                                  title={k}
+                                  title={keyItem.value}
                                 >
-                                  {k}
+                                  {keyItem.value}
                                 </span>
                               </div>
 
@@ -1825,7 +2032,7 @@ export function AdminIntegrationsEditor() {
                                 {/* Кнопка быстрой индивидуальной проверки ключа */}
                                 <button
                                   type="button"
-                                  onClick={() => handleVerifySingleKey(provider.id, kIndex)}
+                                  onClick={() => handleVerifySingleKey(provider.id, keyItem.localId)}
                                   disabled={isSingleVerifying || provider.isVerifyingKeys}
                                   className="p-1 text-[#888888] hover:text-[#4a38f5] transition-colors"
                                   title="Проверить этот ключ"
@@ -1838,7 +2045,7 @@ export function AdminIntegrationsEditor() {
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => handleRemoveKey(provider.id, kIndex)}
+                                  onClick={() => handleRemoveKey(provider.id, keyItem.localId)}
                                   className="p-1 text-[#888888] hover:text-rose-600 transition-colors"
                                   title="Удалить ключ"
                                 >
@@ -1860,6 +2067,19 @@ export function AdminIntegrationsEditor() {
                                     <span className="inline-flex items-center gap-1 text-amber-700 font-medium">
                                       <Clock className="h-3 w-3 text-amber-600 flex-shrink-0 animate-pulse" />
                                       Ожидает активации в Google (2–5 мин)
+                                    </span>
+                                    <span
+                                      className="block rounded bg-amber-50/90 px-1.5 py-1 text-[10px] text-amber-800 border border-amber-200/70 leading-tight font-sans select-text"
+                                      title={kStatus.message}
+                                    >
+                                      {kStatus.message}
+                                    </span>
+                                  </div>
+                                ) : kStatus.status === "rate_limited" ? (
+                                  <div className="flex flex-col gap-1 w-full text-left">
+                                    <span className="inline-flex items-center gap-1 text-amber-700 font-medium">
+                                      <Clock className="h-3 w-3 text-amber-600 flex-shrink-0" />
+                                      Лимит запросов (HTTP 429)
                                     </span>
                                     <span
                                       className="block rounded bg-amber-50/90 px-1.5 py-1 text-[10px] text-amber-800 border border-amber-200/70 leading-tight font-sans select-text"
