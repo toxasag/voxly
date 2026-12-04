@@ -11,6 +11,16 @@
 - Внешний домен: https://getvoxly.com / https://vibecode.team-big.ru/.
 - Интеграции: Telegram bot / user api, CRM deals & contacts pipeline.
 
+## 2026-12-04: Отображение всех сделок клиента в выпадающем списке CreatableCombobox наряда
+- **Root Cause:**
+  1. `CreatableCombobox` (`frontend/src/components/ui/creatable-combobox.tsx`) при открытии списка с уже выбранным значением `value` оставлял `query = value` и фильтровал `options` через `matchesSearchTokens(query, [opt])`. Из-за этого при выбранной сделке `Ремонт: Toua DCCN40` вторая активная сделка клиента `Пакетный ремонт (8 шт.): Toua DCCN40` отфильтровывалась по токену `ремонт:`.
+  2. `ContactsService.getDealsHistory` (`backend/src/modules/crm/contacts/contacts.service.ts`) использовал `INNER JOIN` на `stages` и `pipelines` (в отличие от `LEFT JOIN` в `DealsService`), что могло скрывать сделки с отсутствующим/удалённым этапом.
+- **Что изменено:**
+  1. `frontend/src/components/ui/creatable-combobox.tsx`: добавлен флаг `isSearching` — при открытии комбобокса показываются все доступные `options`, а фильтрация и `canCreate` включаются только при вводе текста пользователем.
+  2. `backend/src/modules/crm/contacts/contacts.service.ts`: в `getDealsHistory` `JOIN stages`/`pipelines` заменены на `LEFT JOIN` с `COALESCE`, добавлен `u.deleted_at IS NULL`.
+- **Где ещё используется:** `CreatableCombobox` используется в `ProductBulkEditDialog.tsx` и `repairs/[id]/page.tsx`.
+- **Ограничения среды:** в worktree отсутствуют локальные `node_modules`, проверка `tsc` выполнялась с `--typeRoots` внешнего `node_modules`. Деплой не выполнялся.
+
 ## 2026-12-04: Выбор сделки клиента в карточке наряда и итоги во вкладке «Работы и запчасти»
 - **Что изменено:**
   1. `backend/src/modules/repairs/repairs.service.ts` (`RepairsService.update`):

@@ -822,13 +822,14 @@ export class ContactsService {
     const rows = await query<DealHistoryRow>(
       `SELECT d.id, d.title, d.budget::text, d.currency, d.stage_id, d.pipeline_id,
               d.owner_id, d.created_at, d.closed_at,
-              s.name AS stage_name, COALESCE(s.color, 'slate') AS stage_color, s.is_won, s.is_lost,
-              p.name AS pipeline_name,
+              COALESCE(s.name, '') AS stage_name, COALESCE(s.color, 'slate') AS stage_color,
+              COALESCE(s.is_won, false) AS is_won, COALESCE(s.is_lost, false) AS is_lost,
+              COALESCE(p.name, '') AS pipeline_name,
               u.name AS owner_name
        FROM deals d
-       JOIN stages s ON s.id = d.stage_id
-       JOIN pipelines p ON p.id = d.pipeline_id
-       LEFT JOIN users u ON u.id = d.owner_id AND u.tenant_id = d.tenant_id
+       LEFT JOIN stages s ON s.id = d.stage_id
+       LEFT JOIN pipelines p ON p.id = d.pipeline_id
+       LEFT JOIN users u ON u.id = d.owner_id AND u.tenant_id = d.tenant_id AND u.deleted_at IS NULL
        WHERE d.tenant_id = $1 AND d.contact_id = $2 AND d.deleted_at IS NULL
        ORDER BY d.created_at DESC`,
       [tenantId, contactId],
