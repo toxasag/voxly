@@ -929,13 +929,11 @@ async function processMaxInbound(request: FastifyRequest, reply: FastifyReply) {
         );
       }
 
-      const bridge = new MaxBridgeService();
       for (const msg of outcome.reply.messages) {
-        await bridge.sendMessage({
+        await messagingRegistry.sendMessage({
           tenantId,
-          name: body.name ?? undefined,
-          botId: channelAccountId,
-          chatId: peerId,
+          channelAccountId,
+          recipient: peerId,
           text: msg,
         });
       }
