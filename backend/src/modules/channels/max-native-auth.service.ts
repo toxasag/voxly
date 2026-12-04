@@ -5,6 +5,7 @@ import { encryptSecret } from "../../services/credentials-cipher.js";
 import { AppError } from "../../plugins/errorHandler.js";
 import {
   buildMaxUserAgent,
+  MAX_SEQ_LIMIT,
   MAX_WS_ENDPOINT,
   MaxCommand,
   MaxOpcode,
@@ -145,7 +146,10 @@ export class MaxNativeAuthService {
       if (ws.readyState !== WebSocket.OPEN) {
         return Promise.reject(new Error("MAX WebSocket не подключён"));
       }
-      const id = ++seq & 0xffff || (++seq & 0xffff);
+      if (seq >= MAX_SEQ_LIMIT) {
+        seq = 0;
+      }
+      const id = ++seq;
       const frame = packMaxFrame({ cmd: MaxCommand.REQUEST, seq: id, opcode, payload });
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
@@ -166,7 +170,9 @@ export class MaxNativeAuthService {
         const frame = unpackMaxFrame<Record<string, unknown>>(raw);
 
         if (frame.cmd === MaxCommand.REQUEST) {
-          ws.send(packMaxFrame({ cmd: MaxCommand.ACK, seq: frame.seq, opcode: frame.opcode, payload: {} }));
+          if (frame.opcode === MaxOpcode.PING) {
+            ws.send(packMaxFrame({ cmd: MaxCommand.ACK, seq: frame.seq, opcode: MaxOpcode.PING }));
+          }
           return;
         }
 

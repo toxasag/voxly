@@ -5,8 +5,10 @@ import {
   isFatalMaxAuthError,
   lz4CompressBlock,
   lz4DecompressBlock,
+  MAX_APP_VERSION,
   MAX_HEADER_SIZE,
   MAX_PROTOCOL_VERSION,
+  MAX_SEQ_LIMIT,
   MaxCommand,
   MaxOpcode,
   packMaxFrame,
@@ -15,6 +17,23 @@ import {
 } from "../modules/messaging/adapters/max/max-protocol.js";
 
 describe("max-protocol (web.max.ru ver=10 binary framing)", () => {
+  it("matches current web.max.ru appVersion, Int16 seq limit and opcodes", () => {
+    expect(MAX_APP_VERSION).toBe("26.12.2");
+    expect(MAX_SEQ_LIMIT).toBe(32767);
+    expect(MaxOpcode.CONTACT_UPDATE).toBe(34);
+    expect("CONTACT_ADD" in MaxOpcode).toBe(false);
+
+    const maxSeqFrame = packMaxFrame({
+      cmd: MaxCommand.ACK,
+      seq: MAX_SEQ_LIMIT,
+      opcode: MaxOpcode.PING,
+    });
+    const decodedAck = unpackMaxFrame(maxSeqFrame);
+    expect(decodedAck.cmd).toBe(MaxCommand.ACK);
+    expect(decodedAck.seq).toBe(MAX_SEQ_LIMIT);
+    expect(decodedAck.payloadLen).toBe(0);
+  });
+
   it("packs and unpacks small uncompressed ver=10 frames with exact header fields", () => {
     const frame = packMaxFrame({
       cmd: MaxCommand.REQUEST,

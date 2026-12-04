@@ -1550,18 +1550,34 @@ export class CrmPipelineService {
       );
       if (!existingByMax) {
         try {
-          const bridge = new MaxBridgeService();
-          const dialogsResp = await bridge.getPrivateDialogs({
-            botId: input.channelAccountId,
-            dialogLimit: 30,
-            messageLimit: 1,
-          });
-          if (dialogsResp.ok && Array.isArray(dialogsResp.dialogs)) {
-            const foundDialog = dialogsResp.dialogs.find(
-              (d) => d.chatId === input.chatId || (input.peerUserId && d.userId === input.peerUserId),
-            );
-            if (foundDialog?.phone) {
-              maxFallbackDialog = { phone: foundDialog.phone, userId: foundDialog.userId };
+          const accRow = await queryOne<{ credentials: Record<string, unknown> | null }>(
+            `SELECT credentials FROM channel_accounts
+             WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL`,
+            [input.tenantId, input.channelAccountId],
+          );
+          const provider = String(accRow?.credentials?.provider ?? accRow?.credentials?.adapter ?? "");
+          if (provider === "native-ts" || provider === "ts") {
+            const { messagingRegistry } = await import("../messaging/messaging-registry.js");
+            const profileRes = await messagingRegistry
+              .getMaxTsAdapter()
+              .lookupProfileByUserId(input.tenantId, input.channelAccountId, input.peerUserId, input.chatId);
+            if (profileRes.exists && profileRes.phone) {
+              maxFallbackDialog = { phone: profileRes.phone, userId: profileRes.userId };
+            }
+          } else {
+            const bridge = new MaxBridgeService();
+            const dialogsResp = await bridge.getPrivateDialogs({
+              botId: input.channelAccountId,
+              dialogLimit: 30,
+              messageLimit: 1,
+            });
+            if (dialogsResp.ok && Array.isArray(dialogsResp.dialogs)) {
+              const foundDialog = dialogsResp.dialogs.find(
+                (d) => d.chatId === input.chatId || (input.peerUserId && d.userId === input.peerUserId),
+              );
+              if (foundDialog?.phone) {
+                maxFallbackDialog = { phone: foundDialog.phone, userId: foundDialog.userId };
+              }
             }
           }
         } catch {
