@@ -24,6 +24,7 @@ import {
   Loader2,
 } from "lucide-react";
 import { toast } from "sonner";
+import { useOverlay } from "@/lib/utils/use-scroll-lock";
 import { cn } from "@/lib/utils";
 
 const POPULAR_EMOJIS = [
@@ -394,6 +395,8 @@ export function TelegramComposer({
 
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const closeFullscreen = useCallback(() => setIsFullscreen(false), []);
+  useOverlay(isFullscreen, { onEscape: closeFullscreen });
   const prevIsFullscreenRef = useRef(isFullscreen);
   const [hasContent, setHasContent] = useState<boolean>(Boolean(value.trim()));
 
@@ -516,8 +519,6 @@ export function TelegramComposer({
           setAdjustedMenuPos(null);
           setIsFormattingSubmenuOpen(false);
           setSubmenuPos(null);
-        } else if (isFullscreen) {
-          setIsFullscreen(false);
         } else if (showEmojiPicker) {
           setShowEmojiPicker(false);
         }
@@ -1541,10 +1542,10 @@ export function TelegramComposer({
 
       {/* ПОЛНОЭКРАННЫЙ РЕЖИМ РЕДАКТИРОВАНИЯ (Fullscreen Overlay) */}
       {isFullscreen && (
-        <div className="fixed inset-0 z-50 flex flex-col bg-white p-6 shadow-2xl">
+        <div className="fixed inset-0 z-50 flex flex-col bg-white p-4 shadow-2xl md:p-6">
           {/* Шапка полноэкранного редактора */}
-          <div className="flex items-center justify-between border-b border-[#e5e5e5] pb-3 mb-4">
-            <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#e5e5e5] pb-3 mb-4">
+            <div className="flex flex-wrap items-center gap-2 md:gap-3">
               <h3 className="text-base font-semibold text-[#111111]">
                 Редактирование сообщения
               </h3>

@@ -1,9 +1,0 @@
-[     537ms] [ERROR] Failed to load resource: the server responded with a status of 401 () @ https://remtoua.getvoxly.ru/api/v1/notifications/stream:1
-[     577ms] [ERROR] Failed to load resource: the server responded with a status of 401 () @ https://api.getvoxly.ru/api/v1/profile:1
-[     579ms] [ERROR] Failed to load resource: the server responded with a status of 401 () @ https://api.getvoxly.ru/api/v1/notifications?limit=30:1
-[     581ms] [ERROR] Failed to load resource: the server responded with a status of 401 () @ https://api.getvoxly.ru/api/v1/settings/notifications/preferences:1
-[     581ms] [ERROR] Failed to load resource: the server responded with a status of 401 () @ https://api.getvoxly.ru/api/v1/tenant/workspaces:1
-[     694ms] [ERROR] Failed to load resource: the server responded with a status of 401 () @ https://api.getvoxly.ru/auth/refresh:1
-[     699ms] [WARNING] [NotificationPreferences] Falling back to defaults: ApiClientError: Session expired. Please sign in again.
-    at g (https://remtoua.getvoxly.ru/_next/static/chunks/4392-e66708b17324657d.js:1:7649)
-    at async queryFn (https://remtoua.getvoxly.ru/_next/static/chunks/app/(dashboard)/layout-b68095da39b4c2e0.js:1:65435) @ https://remtoua.getvoxly.ru/_next/static/chunks/app/(dashboard)/layout-b68095da39b4c2e0.js:1

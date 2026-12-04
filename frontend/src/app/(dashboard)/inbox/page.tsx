@@ -130,14 +130,14 @@ export default function InboxPage() {
   };
 
   return (
-    <div className="flex h-[calc(100vh-4rem)] flex-col -m-6 bg-white overflow-hidden">
+    <div className="flex flex-col bg-white overflow-hidden -mx-4 -mt-3 -mb-20 h-[calc(100dvh-2.75rem-4rem)] md:-mx-5 md:-my-4 md:h-[calc(100dvh-2.75rem)]">
       {/* Шапка Inbox */}
-      <div className="flex shrink-0 items-center justify-between border-b border-[#e5e5e5] bg-white px-5 py-3">
-        <div className="flex items-center gap-3">
-          <div className="flex h-8 w-8 items-center justify-center rounded-[8px] bg-[#4a38f5]/10 text-[#4a38f5]">
+      <div className="flex shrink-0 items-center justify-between border-b border-[#e5e5e5] bg-white px-3 py-2.5 md:px-5 md:py-3">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[8px] bg-[#4a38f5]/10 text-[#4a38f5]">
             <MessageSquare className="h-4 w-4" />
           </div>
-          <div>
+          <div className="min-w-0">
             <div className="flex items-center gap-2">
               <h1 className="text-base font-semibold text-[#111111]">Входящие</h1>
               {unreadCount > 0 && (
@@ -146,7 +146,7 @@ export default function InboxPage() {
                 </span>
               )}
             </div>
-            <p className="text-xs text-[#666666]">
+            <p className="hidden text-xs text-[#666666] md:block">
               Единый омниканальный центр сообщений (Telegram, WhatsApp, MAX)
             </p>
           </div>
@@ -366,12 +366,12 @@ export default function InboxPage() {
           {activeThread ? (
             <div className="flex flex-1 flex-col h-full overflow-hidden">
               {/* Шапка чата */}
-              <div className="flex shrink-0 items-center justify-between border-b border-[#e5e5e5] bg-white px-4 py-2.5">
-                <div className="flex items-center gap-3 min-w-0">
+              <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[#e5e5e5] bg-white px-3 py-2 md:px-4 md:py-2.5">
+                <div className="flex items-center gap-2.5 min-w-0 flex-1">
                   <button
                     type="button"
                     onClick={() => setMobileDetailOpen(false)}
-                    className="rounded-[6px] p-1 text-[#666666] hover:bg-black/[0.04] md:hidden"
+                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[6px] text-[#666666] hover:bg-black/[0.04] md:hidden"
                     aria-label="Назад к списку"
                   >
                     <ChevronLeft className="h-5 w-5" />
@@ -417,22 +417,25 @@ export default function InboxPage() {
                   </div>
                 </div>
 
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex items-center gap-1.5 md:gap-2 shrink-0">
                   <button
                     type="button"
                     onClick={() => setShowInboxFeedback(true)}
+                    aria-label="Обучить бота"
                     title="Оценить качество ответов ИИ и обучить агента по этому диалогу"
-                    className="inline-flex items-center gap-1.5 rounded-[6px] border border-[#4a38f5]/20 bg-[#4a38f5]/5 px-2.5 py-1 text-xs font-medium text-[#4a38f5] shadow-2xs hover:bg-[#4a38f5]/10 transition-colors cursor-pointer"
+                    className="inline-flex min-h-9 min-w-9 items-center justify-center gap-1.5 rounded-[6px] border border-[#4a38f5]/20 bg-[#4a38f5]/5 px-2.5 py-1 text-xs font-medium text-[#4a38f5] shadow-2xs hover:bg-[#4a38f5]/10 transition-colors cursor-pointer"
                   >
-                    <Sparkles className="h-3.5 w-3.5 text-[#4a38f5]" />
-                    <span>Обучить бота</span>
+                    <Sparkles className="h-3.5 w-3.5 shrink-0 text-[#4a38f5]" />
+                    <span className="hidden md:inline">Обучить бота</span>
                   </button>
                   <Link
                     href={`/crm/deals?record=${activeThread.dealId}`}
-                    className="inline-flex items-center gap-1 rounded-[6px] border border-[#e5e5e5] bg-white px-2.5 py-1 text-xs font-medium text-[#111111] shadow-2xs hover:bg-[#fafafa] transition-colors"
+                    aria-label="Карточка сделки"
+                    title="Карточка сделки"
+                    className="inline-flex min-h-9 min-w-9 items-center justify-center gap-1 rounded-[6px] border border-[#e5e5e5] bg-white px-2.5 py-1 text-xs font-medium text-[#111111] shadow-2xs hover:bg-[#fafafa] transition-colors"
                   >
-                    <span>Карточка сделки</span>
-                    <ExternalLink className="h-3 w-3 text-[#888888]" />
+                    <span className="hidden md:inline">Карточка сделки</span>
+                    <ExternalLink className="h-3.5 w-3.5 shrink-0 text-[#888888]" />
                   </Link>
                 </div>
               </div>

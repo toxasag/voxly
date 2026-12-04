@@ -83,7 +83,13 @@ export default function RootLayout({
           показываются ошибки входа, а нейтральный toast читался бы как
           статусное сообщение, а не ошибка.
         */}
-        <Toaster position="bottom-right" richColors closeButton theme="light" />
+        <Toaster
+          position="bottom-right"
+          richColors
+          closeButton
+          theme="light"
+          mobileOffset={{ bottom: 80 }}
+        />
       </body>
     </html>
   );
