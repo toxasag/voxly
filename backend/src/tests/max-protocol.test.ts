@@ -22,6 +22,19 @@ describe("max-protocol (web.max.ru ver=10 binary framing)", () => {
     expect(MAX_SEQ_LIMIT).toBe(32767);
     expect(MaxOpcode.CONTACT_UPDATE).toBe(34);
     expect("CONTACT_ADD" in MaxOpcode).toBe(false);
+    expect(MaxOpcode.AUTH_DETAILS_2FA).toBe(104);
+    expect(MaxOpcode.NOTIF_MSG_DELETE_RANGE).toBe(140);
+    expect(MaxOpcode.NOTIF_MSG_DELETE).toBe(142);
+    expect(MaxOpcode.NOTIF_REACTIONS_CHANGED).toBe(155);
+    expect(MaxOpcode.NOTIF_YOU_REACTED).toBe(156);
+    expect(MaxOpcode.MSG_REACT).toBe(178);
+    expect(MaxOpcode.MSG_CANCEL_REACTION).toBe(179);
+    expect(MaxOpcode.MSG_GET_REACTIONS).toBe(180);
+    expect(MaxOpcode.MSG_GET_DETAILED_REACTIONS).toBe(181);
+    expect(MaxOpcode.TRANSCRIBE_MEDIA).toBe(202);
+    expect(MaxOpcode.PHOTO_URL_REFRESH).toBe(203);
+    expect(MaxOpcode.NOTIF_TRANSCRIPTION).toBe(293);
+    expect(MaxOpcode.AUDIO_PLAY).toBe(301);
 
     const maxSeqFrame = packMaxFrame({
       cmd: MaxCommand.ACK,

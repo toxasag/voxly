@@ -189,7 +189,7 @@
 | `96` | `L2` | `EmptyParameters, SessionsInfo::Response` | `SESSIONS_INFO` |
 | `97` | `L2` | `EmptyParameters, SessionsClose::Response` | `SESSIONS_CLOSE` |
 | `101` | `L0` | `Auth::OneMe::LoginRestorePassword::Parameters, Auth::OneMe::LoginRestorePassword::Response` | — |
-| `104` | `L1` | `Auth::OneMe::Details2FA::Parameters, Auth::OneMe::Details2FA::Response` | — |
+| `104` | `L1` | `Auth::OneMe::Details2FA::Parameters, Auth::OneMe::Details2FA::Response` | `AUTH_DETAILS_2FA` |
 | `105` | `L2` | `ExternalCallback::Parameters, ExternalCallback::Response` | — |
 | `106` | `L2` | `WebApp::WebAppRequestPhoneHash::Parameters, WebApp::WebAppRequestPhoneHash::Response` | — |
 | `107` | `L0` | `Auth::OneMe::ValidatePassword::Parameters, EmptyResponse` | — |
@@ -212,15 +212,15 @@
 | `163` | `L2` | `Calls::History::Get::Parameters, Calls::History::Get::Response` | — |
 | `164` | `L2` | `Calls::History::Clear::Parameters, EmptyResponse` | — |
 | `166` | `L2` | `Calls::VideoChatJoin::Parameters, Calls::VideoChatJoin::Response` | — |
-| `178` | `L2` | `Reactions::MsgReact::Parameters, Reactions::MsgReact::Response` | — |
-| `179` | `L2` | `Reactions::CancelReaction::Parameters, Reactions::CancelReaction::Response` | — |
-| `180` | `L2` | `Reactions::GetReactions::Parameters, Reactions::GetReactions::Response` | — |
-| `181` | `L2` | `Reactions::GetDetailedReactions::Parameters, Reactions::GetDetailedReactions::Response` | — |
+| `178` | `L2` | `Reactions::MsgReact::Parameters, Reactions::MsgReact::Response` | `MSG_REACT` |
+| `179` | `L2` | `Reactions::CancelReaction::Parameters, Reactions::CancelReaction::Response` | `MSG_CANCEL_REACTION` |
+| `180` | `L2` | `Reactions::GetReactions::Parameters, Reactions::GetReactions::Response` | `MSG_GET_REACTIONS` |
+| `181` | `L2` | `Reactions::GetDetailedReactions::Parameters, Reactions::GetDetailedReactions::Response` | `MSG_GET_DETAILED_REACTIONS` |
 | `198` | `L2` | `Chat::CommonChatList::Parameters, Chat::CommonChatList::Response` | — |
 | `199` | `L2` | `ProfileDelete::Parameters, ProfileDelete::Response` | — |
 | `200` | `L2` | `EmptyParameters, GetDeleteTamUserTime::Response` | — |
-| `202` | `L2` | `TranscribeMedia::Parameters, TranscribeMedia::Response` | — |
-| `203` | `L2` | `Attachments::PhotoUrlRefresh::Parameters, Attachments::PhotoUrlRefresh::Response` | — |
+| `202` | `L2` | `TranscribeMedia::Parameters, TranscribeMedia::Response` | `TRANSCRIBE_MEDIA` |
+| `203` | `L2` | `Attachments::PhotoUrlRefresh::Parameters, Attachments::PhotoUrlRefresh::Response` | `PHOTO_URL_REFRESH` |
 | `204` | `L2` | `Chat::GetExternalChatRestrictions::Parameters, Chat::GetExternalChatRestrictions::Response` | — |
 | `208` | `L2` | `Stories::StoriesList::Parameters, Stories::StoriesList::Response` | — |
 | `209` | `L2` | `Stories::StoriesListByOwnerId::Parameters, Stories::StoriesListByOwnerId::Response` | — |
@@ -253,7 +253,7 @@
 | `291` | `L0` | `Auth::OneMe::AuthByTrack::Parameters, Auth::OneMe::AuthByTrack::Response` | `LOGIN_BY_QR` |
 | `294` | `L0` | `Auth::OneMe::CheckCall::Parameters, Auth::OneMe::CheckCall::Response` | `AUTH_PHONE_CALL_STATUS` |
 | `300` | `L2` | `Suggest::ChatSuggest::Parameters, Suggest::ChatSuggest::Response` | — |
-| `301` | `L2` | `Attachments::AudioPlay::Parameters, Attachments::AudioPlay::Response` | — |
+| `301` | `L2` | `Attachments::AudioPlay::Parameters, Attachments::AudioPlay::Response` | `AUDIO_PLAY` |
 | `302` | `L2` | `Banners::BannersGet::Parameters, Banners::BannersGet::Payload` | — |
 | `304` | `L2` | `Polls::SendVote::Parameters, Polls::SendVote::Response` | — |
 | `305` | `L2` | `Polls::VotersListByAnswer::Parameters, Polls::VotersListByAnswer::Response` | — |
@@ -277,28 +277,29 @@
 | `135` | `NoParameters, NotificationChatData::Response` | `NOTIF_CHAT` |
 | `136` | `NoParameters, NotificationAttachData::Response` | `NOTIF_ATTACH` |
 | `137` | `NoParameters, Api::OneMe::Types::IncomingCall` | `NOTIF_CALL_START` |
-| `140` | `NoParameters, MessagesDeleteRangeData::Response` | — |
-| `142` | `NoParameters, MessagesDeleteData::Response` | — |
+| `140` | `NoParameters, MessagesDeleteRangeData::Response` | `NOTIF_MSG_DELETE_RANGE` |
+| `142` | `NoParameters, MessagesDeleteData::Response` | `NOTIF_MSG_DELETE` |
 | `150` | `NoParameters, Api::OneMe::Types::Assets::UpdateContent` | — |
 | `154` | `NoParameters, NotificationMessageDelayedData::Payload` | — |
-| `155` | `NoParameters, ReactionsChangedData::Response` | — |
-| `156` | `NoParameters, YouReactedData::Response` | — |
+| `155` | `NoParameters, ReactionsChangedData::Response` | `NOTIF_REACTIONS_CHANGED` |
+| `156` | `NoParameters, YouReactedData::Response` | `NOTIF_YOU_REACTED` |
 | `159` | `NoParameters, NotificationProfiletData::Response` | — |
 | `165` | `NoParameters, NotificationCallsHistoryData::Payload` | — |
 | `216` | `NoParameters, NotificationStoriesUpdateData::Payload` | — |
 | `243` | `NoParameters, NotificationChatMessagePinnedData::Payload` | — |
 | `277` | `NoParameters, NotificationFoldersData::Response` | — |
-| `293` | `NoParameters, NotificationTranscriptionData::Payload` | — |
+| `293` | `NoParameters, NotificationTranscriptionData::Payload` | `NOTIF_TRANSCRIPTION` |
 
-## 7. Рекомендации для `GETVOXLY`
+## 7. Статус доработок в `GETVOXLY`
 
-1. **Актуализировать `MAX_APP_VERSION`** в `backend/src/modules/messaging/adapters/max/max-protocol.ts` с `26.11.10` до `26.12.2` (актуальная версия `web.max.ru`).
-2. **Не смешивать Desktop (`ver=11`, TLS `api2.oneme.ru:443`) и Web (`ver=10`, `wss://api.oneme.ru/websocket`)**: для `MaxTsAdapter` эталоном handshake/userAgent остаётся `web.max.ru`, а `Max.app` — полная карта OpCodes.
-3. **Полезные недостающие опкоды из `Max.app` для добора по необходимости:**
-   - `140` (`MessagesDeleteRange`) и `142` (`MessagesDelete`) — корректная синхронизация удалений сообщений в CRM.
-   - `203` (`Attachments::PhotoUrlRefresh`) — обновление протухших URL фотографий без перекачки истории.
-   - `202` (`TranscribeMedia`) / `293` (`NotificationTranscription`) — расшифровка голосовых.
-   - `178–181`, `155–156` — реакции на сообщения.
-   - `104` (`Details2FA`) — расширенные метаданные 2FA при входе.
-   - `301` (`Attachments::AudioPlay`) — воспроизведение аудио-вложений по аналогии с `83` (`VideoPlay`).
-4. **Разобраться с `max-bridge` `401 Unauthorized`**: либо передать единый `VOXLY_SERVICE_TOKEN` в `getvoxly-backend-1` и `getvoxly-max-bridge-1`, либо отключить вызовы `/crm/private-dialogs` при работе на `native-ts`.
+1. **Выполнено — `MAX_APP_VERSION` обновлён до `26.12.2`** в `backend/src/modules/messaging/adapters/max/max-protocol.ts` (вместо `26.11.10`), `seq` ограничен `Int16` (`32767`), удалён несуществующий `CONTACT_ADD = 33` (заменён на `CONTACT_UPDATE = 34`).
+2. **Выполнено — разделение Desktop и Web**: для `MaxTsAdapter` эталоном handshake/userAgent остаётся `web.max.ru`, а `Max.app` используется как карта OpCodes; учтено ограничение `allow_message_text_with_files = false` (раздельная отправка текста и `FILE`).
+3. **Выполнено — добраны недостающие OpCodes и обработчики**:
+   - `301` (`AUDIO_PLAY`) — скачивание голосовых/аудио-вложений.
+   - `203` (`PHOTO_URL_REFRESH`) — обновление протухших URL фото.
+   - `20` (`LOGOUT` server push) — сброс отозванной сессии на сервере.
+   - `140` / `142` (`NOTIF_MSG_DELETE_RANGE` / `NOTIF_MSG_DELETE`) — отметка удалений в `deal_messages.metadata`.
+   - `202` / `293` (`TRANSCRIBE_MEDIA` / `NOTIF_TRANSCRIPTION`) — нативная транскрибация голосовых MAX.
+   - `178–181` / `155–156` — реакции на сообщения.
+   - `104` (`AUTH_DETAILS_2FA`) — дозапрос подсказки 2FA-пароля.
+4. **Выполнено — устранены лишние вызовы `max-bridge` `401 Unauthorized`**: `CrmPipelineService`, `app.ts` и `max-integration.routes.ts` маршрутизируют `native-ts` аккаунты в `MaxTsAdapter` / `messagingRegistry`.

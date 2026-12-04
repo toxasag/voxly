@@ -134,6 +134,26 @@ export class MaxNativeAuthService {
     return normalizeUuidDeviceId(existing);
   }
 
+  private async resolvePasswordHint(
+    socket: AuthRpcSocket,
+    trackId: string,
+    existingHint?: string | null,
+  ): Promise<string | null> {
+    if (existingHint && existingHint.trim()) {
+      return existingHint.trim();
+    }
+    try {
+      const details = await socket.rpc(MaxOpcode.AUTH_DETAILS_2FA, { trackId });
+      const pw = details.password as { hint?: string } | undefined;
+      if (typeof pw?.hint === "string" && pw.hint.trim()) {
+        return pw.hint.trim();
+      }
+    } catch {
+      // ignore optional 2FA metadata errors
+    }
+    return null;
+  }
+
   private async openInitializedSocket(deviceId: string): Promise<AuthRpcSocket> {
     const ws = openMaxWebSocket(MAX_WS_ENDPOINT);
     let seq = 0;
@@ -510,7 +530,11 @@ export class MaxNativeAuthService {
 
       if (pwChallenge?.trackId) {
         state.passwordTrackId = pwChallenge.trackId;
-        state.passwordHint = pwChallenge.hint ?? null;
+        state.passwordHint = await this.resolvePasswordHint(
+          socket,
+          pwChallenge.trackId,
+          pwChallenge.hint ?? null,
+        );
         state.status = "waiting_password";
         state.qrUrl = null;
         state.error = null;
@@ -743,7 +767,11 @@ export class MaxNativeAuthService {
 
     if (pwChallenge?.trackId) {
       state.passwordTrackId = pwChallenge.trackId;
-      state.passwordHint = pwChallenge.hint ?? null;
+      state.passwordHint = await this.resolvePasswordHint(
+        state.socket,
+        pwChallenge.trackId,
+        pwChallenge.hint ?? null,
+      );
       state.status = "waiting_password";
       return {
         status: "waiting_password",
@@ -798,7 +826,11 @@ export class MaxNativeAuthService {
 
     if (pwChallenge?.trackId) {
       state.passwordTrackId = pwChallenge.trackId;
-      state.passwordHint = pwChallenge.hint ?? null;
+      state.passwordHint = await this.resolvePasswordHint(
+        state.socket,
+        pwChallenge.trackId,
+        pwChallenge.hint ?? null,
+      );
       state.status = "waiting_password";
       return {
         status: "waiting_password",

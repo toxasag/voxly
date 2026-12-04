@@ -86,6 +86,8 @@ interface StoredMaxSession {
 interface RawMaxAttach {
   _type?: string;
   type?: string;
+  url?: string;
+  token?: string;
   photoToken?: string;
   photoId?: number | string | bigint;
   baseUrl?: string;
@@ -847,6 +849,106 @@ export class MaxTsAdapter implements IMessagingAdapter {
 
         if (frame.opcode === MaxOpcode.NOTIF_MESSAGE) {
           void this.handleInboundNotifMessage(session, frame.payload);
+          return;
+        }
+
+        // Принудительный server-push LOGOUT (20): отзыв сессии на другом устройстве
+        if (frame.opcode === MaxOpcode.LOGOUT) {
+          session.fatalError = true;
+          session.authorized = false;
+          void this.persistSessionUpdate(session, {
+            status: "error",
+            statusMessage: "Сессия MAX завершена на другом устройстве — переподключите аккаунт",
+            clearSession: true,
+          });
+          try {
+            session.ws.close();
+          } catch {}
+          return;
+        }
+
+        // Удаление конкретных сообщений (142)
+        if (frame.opcode === MaxOpcode.NOTIF_MSG_DELETE) {
+          const chatObj = frame.payload?.chat as { id?: unknown } | undefined;
+          const chatId = asStrId(chatObj?.id ?? frame.payload?.chatId);
+          const rawIds = Array.isArray(frame.payload?.messageIds) ? frame.payload.messageIds : [];
+          const messageIds = rawIds.map(asStrId).filter(Boolean);
+          if (chatId && messageIds.length > 0) {
+            this.emitEvent({
+              tenantId: session.tenantId,
+              channelAccountId: session.channelAccountId,
+              channel: "max",
+              eventType: "message_deleted",
+              chatId,
+              deletedMessageIds: messageIds,
+              timestamp: Date.now(),
+            });
+          }
+          return;
+        }
+
+        // Удаление диапазона сообщений по времени (140)
+        if (frame.opcode === MaxOpcode.NOTIF_MSG_DELETE_RANGE) {
+          const chatObj = frame.payload?.chat as { id?: unknown } | undefined;
+          const chatId = asStrId(chatObj?.id ?? frame.payload?.chatId);
+          const startTime = Number(frame.payload?.startTime ?? 0);
+          const endTime = Number(frame.payload?.endTime ?? 0);
+          if (chatId && endTime > 0) {
+            this.emitEvent({
+              tenantId: session.tenantId,
+              channelAccountId: session.channelAccountId,
+              channel: "max",
+              eventType: "message_deleted",
+              chatId,
+              deletedRange: { startTime, endTime },
+              timestamp: Date.now(),
+            });
+          }
+          return;
+        }
+
+        // Нативная транскрибация голосового/видео от MAX (293)
+        if (frame.opcode === MaxOpcode.NOTIF_TRANSCRIPTION) {
+          const chatId = asStrId(frame.payload?.chatId);
+          const messageId = asStrId(frame.payload?.messageId);
+          const mediaId = asStrId(frame.payload?.mediaId);
+          const text =
+            typeof frame.payload?.transcription === "string"
+              ? frame.payload.transcription.trim()
+              : "";
+          const status = Number(frame.payload?.transcriptionStatus ?? 0);
+          if (chatId && messageId && text) {
+            this.emitEvent({
+              tenantId: session.tenantId,
+              channelAccountId: session.channelAccountId,
+              channel: "max",
+              eventType: "transcription",
+              chatId,
+              transcription: { messageId, mediaId, text, status },
+              timestamp: Date.now(),
+            });
+          }
+          return;
+        }
+
+        // Реакции на сообщения (155 / 156)
+        if (
+          frame.opcode === MaxOpcode.NOTIF_REACTIONS_CHANGED ||
+          frame.opcode === MaxOpcode.NOTIF_YOU_REACTED
+        ) {
+          const chatId = asStrId(frame.payload?.chatId);
+          const messageId = asStrId(frame.payload?.messageId);
+          if (chatId && messageId) {
+            this.emitEvent({
+              tenantId: session.tenantId,
+              channelAccountId: session.channelAccountId,
+              channel: "max",
+              eventType: "reaction",
+              chatId,
+              reaction: { messageId, reactions: frame.payload },
+              timestamp: Date.now(),
+            });
+          }
         }
       }
     } catch {
@@ -927,9 +1029,14 @@ export class MaxTsAdapter implements IMessagingAdapter {
         });
       } else if (kind === "AUDIO") {
         const audioId = asStrId(att.audioId ?? `${Date.now()}_${attIdx}`);
+        const fileId = `max:${chatId}:${msgId}:audio:${audioId}`;
+        if (att.url) {
+          session.photoUrlCache.set(fileId, att.url);
+        }
         attachments.push({
           type: "voice",
-          fileId: `max:${chatId}:${msgId}:audio:${audioId}`,
+          fileId,
+          url: att.url,
           mimeType: "audio/ogg",
         });
       } else if (kind === "FILE") {
@@ -1052,11 +1159,7 @@ export class MaxTsAdapter implements IMessagingAdapter {
       },
     };
 
-    for (const sub of this.eventSubscribers) {
-      try {
-        sub(event);
-      } catch {}
-    }
+    this.emitEvent(event);
   }
 
   private async lookupContactInfo(
@@ -1389,17 +1492,43 @@ export class MaxTsAdapter implements IMessagingAdapter {
         }
       }
 
+      const trimmedText = (params.text ?? "").trim();
+      const hasFileAttach = attaches.some((a) => a._type === "FILE");
+      const replyLink = params.replyToMessageId
+        ? { link: { type: "REPLY", messageId: toMaxIdValue(params.replyToMessageId) } }
+        : undefined;
+
+      // В MessengerConfig MAX allow_message_text_with_files = false:
+      // при наличии FILE-вложения и непустого текста шлём текст и файл двумя сообщениями.
+      if (hasFileAttach && trimmedText.length > 0) {
+        const textCid = BigInt(Date.now()) * 1000n + BigInt(Math.floor(Math.random() * 1000));
+        await this.sendRpc(
+          session,
+          MaxOpcode.MSG_SEND,
+          {
+            chatId,
+            message: {
+              text: trimmedText,
+              cid: textCid,
+              elements: [],
+              attaches: [],
+              ...(replyLink ?? {}),
+            },
+            notify: true,
+          },
+          { retryable: true },
+        );
+      }
+
       const cid = BigInt(Date.now()) * 1000n + BigInt(Math.floor(Math.random() * 1000));
       const payload = {
         chatId,
         message: {
-          text: params.text || null,
+          text: hasFileAttach && trimmedText.length > 0 ? null : params.text || null,
           cid,
           elements: [],
           attaches,
-          ...(params.replyToMessageId
-            ? { link: { type: "REPLY", messageId: toMaxIdValue(params.replyToMessageId) } }
-            : {}),
+          ...(!hasFileAttach || trimmedText.length === 0 ? (replyLink ?? {}) : {}),
         },
         notify: true,
       };
@@ -1598,6 +1727,39 @@ export class MaxTsAdapter implements IMessagingAdapter {
     }
   }
 
+  private async refreshPhotoUrl(
+    session: ActiveSession,
+    chatId: string,
+    msgId: string,
+    nativeId: string,
+  ): Promise<string | undefined> {
+    if (!/^\d+$/.test(nativeId) || !/^-?\d+$/.test(chatId) || !/^\d+$/.test(msgId)) {
+      return undefined;
+    }
+    try {
+      const res = await this.sendRpc(session, MaxOpcode.PHOTO_URL_REFRESH, {
+        media: [
+          {
+            photoIds: [toMaxIdValue(nativeId)],
+            chatId: toMaxIdValue(chatId),
+            messageId: toMaxIdValue(msgId),
+          },
+        ],
+      });
+      const list = Array.isArray(res.media)
+        ? (res.media as Array<{ baseUrl?: string; url?: string }>)
+        : [];
+      const freshUrl = list[0]?.baseUrl || list[0]?.url;
+      if (typeof freshUrl === "string" && freshUrl.length > 0) {
+        session.photoUrlCache.set(`max:${chatId}:${msgId}:photo:${nativeId}`, freshUrl);
+        return freshUrl;
+      }
+    } catch {
+      // Fallback на MSG_GET
+    }
+    return undefined;
+  }
+
   async downloadMedia(
     tenantId: string,
     channelAccountId: string,
@@ -1618,7 +1780,14 @@ export class MaxTsAdapter implements IMessagingAdapter {
       const nativeId = parts.slice(4).join(":");
 
       let mediaUrl = session.photoUrlCache.get(fileId);
-      let fallbackMime = kind === "photo" ? "image/jpeg" : kind === "video" ? "video/mp4" : "application/octet-stream";
+      let fallbackMime =
+        kind === "photo"
+          ? "image/jpeg"
+          : kind === "video"
+            ? "video/mp4"
+            : kind === "audio"
+              ? "audio/ogg"
+              : "application/octet-stream";
 
       if (!mediaUrl && kind === "file") {
         const res = await this.sendRpc(session, MaxOpcode.FILE_DOWNLOAD, {
@@ -1635,6 +1804,24 @@ export class MaxTsAdapter implements IMessagingAdapter {
         });
         const videoUrl = Object.entries(res).find(([k, v]) => k.startsWith("MP4") && typeof v === "string")?.[1];
         if (typeof videoUrl === "string") mediaUrl = videoUrl;
+      } else if (!mediaUrl && kind === "audio") {
+        const res = await this.sendRpc(session, MaxOpcode.AUDIO_PLAY, {
+          audioId: toMaxIdValue(nativeId),
+          chatId: toMaxIdValue(chatId),
+          messageId: toMaxIdValue(msgId),
+        });
+        if (typeof res.opus === "string" && res.opus) {
+          mediaUrl = res.opus;
+          fallbackMime = "audio/ogg";
+        } else if (typeof res.m4a === "string" && res.m4a) {
+          mediaUrl = res.m4a;
+          fallbackMime = "audio/mp4";
+        } else if (typeof res.mp3 === "string" && res.mp3) {
+          mediaUrl = res.mp3;
+          fallbackMime = "audio/mpeg";
+        }
+      } else if (!mediaUrl && kind === "photo") {
+        mediaUrl = await this.refreshPhotoUrl(session, chatId, msgId, nativeId);
       }
 
       if (!mediaUrl) {
@@ -1655,7 +1842,14 @@ export class MaxTsAdapter implements IMessagingAdapter {
         return { ok: false, error: "URL вложения MAX не найден" };
       }
 
-      const resp = await fetch(mediaUrl, { signal: AbortSignal.timeout(30_000) });
+      let resp = await fetch(mediaUrl, { signal: AbortSignal.timeout(30_000) });
+      if (!resp.ok && kind === "photo" && (resp.status === 403 || resp.status === 404 || resp.status === 410)) {
+        const refreshedUrl = await this.refreshPhotoUrl(session, chatId, msgId, nativeId);
+        if (refreshedUrl && refreshedUrl !== mediaUrl) {
+          mediaUrl = refreshedUrl;
+          resp = await fetch(mediaUrl, { signal: AbortSignal.timeout(30_000) });
+        }
+      }
       if (!resp.ok) {
         return { ok: false, error: `HTTP ${resp.status} при скачивании медиа из MAX` };
       }
@@ -1945,6 +2139,57 @@ export class MaxTsAdapter implements IMessagingAdapter {
       } catch {}
     }
     this.sessions.clear();
+  }
+
+  private emitEvent(event: IncomingEvent): void {
+    this.emitEvent(event);
+  }
+
+  /** Запрос нативной транскрибации аудио/видеосообщения средствами MAX (opcode 202). */
+  async transcribeMedia(
+    tenantId: string,
+    channelAccountId: string,
+    chatId: string,
+    messageId: string,
+    mediaId: string,
+  ): Promise<{ transcription?: string; status?: number }> {
+    const session = await this.getOrCreateSession(tenantId, channelAccountId);
+    const res = await this.sendRpc(session, MaxOpcode.TRANSCRIBE_MEDIA, {
+      mediaId: toMaxIdValue(mediaId),
+      messageId: toMaxIdValue(messageId),
+      chatId: toMaxIdValue(chatId),
+    });
+    return {
+      transcription: typeof res.transcription === "string" ? res.transcription : undefined,
+      status: typeof res.transcriptionStatus === "number" ? res.transcriptionStatus : undefined,
+    };
+  }
+
+  /** Поставить или снять реакцию на сообщение в MAX (opcodes 178 / 179). */
+  async reactToMessage(
+    tenantId: string,
+    channelAccountId: string,
+    chatId: string,
+    messageId: string,
+    reaction: string | null,
+  ): Promise<boolean> {
+    const session = await this.getOrCreateSession(tenantId, channelAccountId);
+    if (reaction === null) {
+      await this.sendRpc(session, MaxOpcode.MSG_CANCEL_REACTION, {
+        chatId: toMaxIdValue(chatId),
+        messageId: toMaxIdValue(messageId),
+      });
+      return true;
+    }
+    await this.sendRpc(session, MaxOpcode.MSG_REACT, {
+      chatId: toMaxIdValue(chatId),
+      messageId: toMaxIdValue(messageId),
+      reaction: {
+        reactionType: "EMOJI",
+        id: reaction,
+      },
+    });
+    return true;
   }
 
   subscribeToEvents(handler: (event: IncomingEvent) => void): Unsubscribe {

@@ -24,7 +24,12 @@
   4. `backend/src/modules/crm/deals/deal-messaging.service.ts` и `backend/src/modules/channels/max-bridge.service.ts`: приоритет `user:<max_user_id>` в `recipientFor("max")`, добавление `custom_fields` в тип `resolveRoute`, снятие префикса `user:` в `MaxBridgeService.sendMessage`.
   5. `backend/src/modules/crm/crm-pipeline.service.ts`, `backend/src/app.ts`, `backend/src/modules/channels/max-integration.routes.ts`: роутинг `native-ts` аккаунтов в `MaxTsAdapter` и `messagingRegistry.sendMessage` вместо прямых вызовов `MaxBridgeService`.
   6. `frontend/src/components/integrations/ConnectMaxModal.tsx`: `native-ts` по умолчанию в `resolveInitialProvider`.
-  7. `backend/src/tests/max-protocol.test.ts` и `backend/src/tests/max-adapter-fixes.test.ts`: обновлены и добавлены unit-тесты.
+  7. Доработки по выжимке `01_08_MAX_DESKTOP_PROTOCOL_EXTRACT.md`:
+     - `max-protocol.ts`: добавлены OpCodes `104`, `140`, `142`, `155`, `156`, `178–181`, `202`, `203`, `293`, `301`.
+     - `IMessagingAdapter.ts` и `messaging-registry.ts`: добавлены события `message_deleted`, `transcription`, `reaction` (сохранение в `deal_messages.metadata`) и автозапрос транскрибации `202` для входящих голосовых MAX.
+     - `MaxTsAdapter.ts`: поддержка `AUDIO_PLAY` (`301`) и `PHOTO_URL_REFRESH` (`203`, в т.ч. при 403/404/410) в `downloadMedia`; обработка server-push `LOGOUT` (`20`), удалений (`140`/`142`), транскрибации (`293`) и реакций (`155`/`156`); раздельная отправка текста и `FILE` (`allow_message_text_with_files: false`); публичные методы `transcribeMedia` (`202`) и `reactToMessage` (`178`/`179`).
+     - `max-native-auth.service.ts`: фоллбэк `AUTH_DETAILS_2FA` (`104`) для подсказки пароля 2FA.
+  8. `backend/src/tests/max-protocol.test.ts` и `backend/src/tests/max-adapter-fixes.test.ts`: обновлены и добавлены unit-тесты.
 - **Где ещё используется:** `messagingRegistry`, `channel-history-sync.service.ts`, `enrichment.service.ts`, `deals.routes.ts`, `invoices.service.ts`, `/integrations/max`.
 - **Ограничения среды:** в worktree отсутствуют локальные `node_modules`, а запуск `vitest` из внешнего `node_modules` блокируется `worktree-guard` на бинаре `esbuild`. Проверены: протокол `max-protocol.ts` + живой read-only handshake `SESSION_INIT` (`26.12.2`) + `GET_QR` против `wss://api.oneme.ru/websocket` (успешно), а также фильтрованный `tsc --noEmit` по изменённым файлам backend/frontend (0 немодульных ошибок типов). Деплой и `git commit` не выполнялись.
 

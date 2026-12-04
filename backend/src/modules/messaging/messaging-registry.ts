@@ -1,4 +1,4 @@
-import { queryOne, runWithTenantContext } from "../../db/client.js";
+import { query, queryOne, runWithTenantContext } from "../../db/client.js";
 import type {
   IMessagingAdapter,
   SendMessageParams,
@@ -151,10 +151,121 @@ export class MessagingRegistry {
     return adapter.sendMessage(params);
   }
 
+  private async persistMaxTranscription(
+    tenantId: string,
+    externalMessageId: string,
+    text: string,
+  ): Promise<void> {
+    const cleanText = text.trim();
+    if (!cleanText || !externalMessageId) return;
+    await runWithTenantContext(tenantId, () =>
+      query(
+        `UPDATE deal_messages
+         SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{transcript}', $3::jsonb, true)
+         WHERE tenant_id = $1
+           AND channel = 'max'
+           AND (
+             metadata->>'external_message_id' = $2
+             OR metadata->>'parent_message_id' = $2
+           )`,
+        [
+          tenantId,
+          externalMessageId,
+          JSON.stringify({ text: cleanText, status: "completed", language: "ru" }),
+        ],
+      ),
+    ).catch(() => {});
+  }
+
   /**
    * Обработка входящего события от любого подключенного адаптера
    */
   private async handleIncomingEvent(event: IncomingEvent): Promise<void> {
+    if (event.eventType === "message_deleted") {
+      const deletedAt = new Date().toISOString();
+      if (event.deletedMessageIds && event.deletedMessageIds.length > 0) {
+        const deletedIds = event.deletedMessageIds;
+        await runWithTenantContext(event.tenantId, () =>
+          query(
+            `UPDATE deal_messages
+             SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
+               'deleted_in_channel', true,
+               'deleted_at', $3::text
+             )
+             WHERE tenant_id = $1
+               AND channel = 'max'
+               AND (
+                 metadata->>'external_message_id' = ANY($2::text[])
+                 OR metadata->>'parent_message_id' = ANY($2::text[])
+               )`,
+            [event.tenantId, deletedIds, deletedAt],
+          ),
+        ).catch(() => {});
+      } else if (event.deletedRange && event.deletedRange.endTime > 0) {
+        const range = event.deletedRange;
+        await runWithTenantContext(event.tenantId, () =>
+          query(
+            `UPDATE deal_messages dm
+             SET metadata = COALESCE(dm.metadata, '{}'::jsonb) || jsonb_build_object(
+               'deleted_in_channel', true,
+               'deleted_at', $5::text
+             )
+             FROM deals d
+             LEFT JOIN contacts c ON c.id = d.contact_id AND c.tenant_id = d.tenant_id
+             WHERE dm.tenant_id = $1
+               AND d.id = dm.deal_id
+               AND d.tenant_id = $1
+               AND dm.channel = 'max'
+               AND dm.channel_account_id = $2
+               AND (d.chat_thread_id = $3 OR c.custom_fields->>'max_chat_id' = $3)
+               AND dm.created_at >= to_timestamp($4::double precision / 1000.0)
+               AND dm.created_at <= to_timestamp($6::double precision / 1000.0)`,
+            [
+              event.tenantId,
+              event.channelAccountId,
+              event.chatId,
+              range.startTime,
+              deletedAt,
+              range.endTime,
+            ],
+          ),
+        ).catch(() => {});
+      }
+      return;
+    }
+
+    if (event.eventType === "transcription") {
+      if (event.transcription?.messageId && event.transcription.text) {
+        await this.persistMaxTranscription(
+          event.tenantId,
+          event.transcription.messageId,
+          event.transcription.text,
+        );
+      }
+      return;
+    }
+
+    if (event.eventType === "reaction") {
+      if (event.reaction?.messageId) {
+        const msgId = event.reaction.messageId;
+        const reactionsJson = JSON.stringify(event.reaction.reactions ?? {});
+        await runWithTenantContext(event.tenantId, () =>
+          query(
+            `UPDATE deal_messages
+             SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{reactions}', $3::jsonb, true)
+             WHERE tenant_id = $1
+               AND channel = 'max'
+               AND (
+                 metadata->>'external_message_id' = $2
+                 OR metadata->>'parent_message_id' = $2
+               )`,
+            [event.tenantId, msgId, reactionsJson],
+          ),
+        ).catch(() => {});
+      }
+      return;
+    }
+
     if (event.eventType !== "message" || !event.message) {
       return;
     }
@@ -399,6 +510,24 @@ export class MessagingRegistry {
           }),
         )
         .catch(() => {});
+    }
+
+    // Автозапрос нативной транскрибации MAX (opcode 202) для входящего голосового сообщения
+    if (event.channel === "max" && msg.id) {
+      const voiceAtt = msgAtts.find((a) => a.type === "voice" && typeof a.fileId === "string");
+      const parts = voiceAtt?.fileId?.split(":");
+      if (parts && parts.length >= 5 && parts[0] === "max" && parts[3] === "audio") {
+        const audioId = parts.slice(4).join(":");
+        void this.maxTsAdapter
+          .transcribeMedia(event.tenantId, event.channelAccountId, event.chatId, msg.id, audioId)
+          .then((res) => {
+            if (res.transcription) {
+              return this.persistMaxTranscription(event.tenantId, msg.id, res.transcription);
+            }
+            return undefined;
+          })
+          .catch(() => {});
+      }
     }
   }
 
