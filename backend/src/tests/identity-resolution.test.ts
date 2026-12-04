@@ -151,6 +151,10 @@ describe("identity-resolution - isPlaceholderName", () => {
     expect(isPlaceholderName("Отладчик", "")).toBe(true);
     expect(isPlaceholderName("Тестер", "")).toBe(true);
     expect(isPlaceholderName("noname", "")).toBe(true);
+    expect(isPlaceholderName("Еже", "Написал")).toBe(true);
+    expect(isPlaceholderName("Дрлг", "")).toBe(true);
+    expect(isPlaceholderName("Через", "")).toBe(true);
+    expect(isPlaceholderName("Нет", "")).toBe(true);
     expect(isPlaceholderName("", "")).toBe(true);
   });
 

@@ -709,19 +709,6 @@ export class AgentPipelineService {
         return { kind: "agent_paused" };
       }
 
-      // Собираем сообщения для чат-модели с поддержкой роли system для переключения языка
-      const chatMessages: Array<{ role: "system" | "user" | "assistant"; content: string }> = [
-        { role: "system", content: systemPrompt },
-        ...conversationHistory,
-      ];
-
-      if (dialogueState.systemDirectives.length > 0) {
-        chatMessages.push({
-          role: "system",
-          content: dialogueState.systemDirectives.join("\n"),
-        });
-      }
-
       // Динамический переключатель языка при смене языка в ходе диалога:
       // Если клиент переключился на другой язык относительно предыдущей истории,
       // вставляем явную директиву, предотвращающую авторегрессионную инерцию.
@@ -731,12 +718,24 @@ export class AgentPipelineService {
         return false;
       });
 
+      // Все системные директивы объединяем в ОДНО ведущее сообщение role: "system",
+      // так как Gemini-адаптер при наличии нескольких system-сообщений перезаписывает systemInstruction последним.
+      const extraSystemParts: string[] = [...dialogueState.systemDirectives];
       if (historyHasDifferentLanguage && userLang.lang !== "other") {
-        chatMessages.push({
-          role: "system",
-          content: `[LANGUAGE SWITCH DIRECTIVE]: The user's incoming message is in ${userLang.label.toUpperCase()}. Even though previous turns were in another language, you MUST respond to this message strictly in ${userLang.label.toUpperCase()}.`,
-        });
+        extraSystemParts.push(
+          `[LANGUAGE SWITCH DIRECTIVE]: The user's incoming message is in ${userLang.label.toUpperCase()}. Even though previous turns were in another language, you MUST respond to this message strictly in ${userLang.label.toUpperCase()}.`,
+        );
       }
+
+      const combinedSystemPrompt =
+        extraSystemParts.length > 0
+          ? `${systemPrompt}\n\n${extraSystemParts.join("\n")}`
+          : systemPrompt;
+
+      const chatMessages: Array<{ role: "system" | "user" | "assistant"; content: string }> = [
+        { role: "system", content: combinedSystemPrompt },
+        ...conversationHistory,
+      ];
 
       let userContent = retrievedFacts
         ? `${retrievedFacts}\n\n[USER INCOMING MESSAGE]:\n${effectiveUserText}`
