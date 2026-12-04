@@ -730,18 +730,31 @@ export async function buildApp(): Promise<FastifyInstance> {
         }
       }
 
-      // 2. Если вложение отсутствует или не найдено, но канал MAX — пробуем динамически восстановить из max-bridge
+      // 2. Если вложение отсутствует или не найдено, но канал MAX — пробуем динамически восстановить из native-ts или max-bridge
       if (message.channel === "max" && message.channel_account_id) {
         try {
-          const { MaxBridgeService } = await import("./modules/channels/max-bridge.service.js");
-          const { ChatMediaService } = await import("./modules/crm/chat/media.service.js");
-          const bridge = new MaxBridgeService();
+          const accRow = await queryOne<{ credentials: Record<string, unknown> | null }>(
+            `SELECT credentials FROM channel_accounts
+             WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL`,
+            [request.tenant_id, message.channel_account_id],
+          ).catch(() => null);
+          const provider = String(accRow?.credentials?.provider ?? accRow?.credentials?.adapter ?? "");
+          const useNative = provider === "native-ts" || provider === "ts";
 
-          const resp = await bridge.getPrivateDialogs({
-            botId: message.channel_account_id,
-            dialogLimit: 25,
-            messageLimit: 50,
-          });
+          const { MaxBridgeService } = await import("./modules/channels/max-bridge.service.js");
+          const { messagingRegistry } = await import("./modules/messaging/messaging-registry.js");
+          const { ChatMediaService } = await import("./modules/crm/chat/media.service.js");
+          const bridge = useNative ? null : new MaxBridgeService();
+
+          const resp = useNative
+            ? await messagingRegistry
+                .getMaxTsAdapter()
+                .getPrivateDialogs(request.tenant_id, message.channel_account_id, 25, 50)
+            : await bridge!.getPrivateDialogs({
+                botId: message.channel_account_id,
+                dialogLimit: 25,
+                messageLimit: 50,
+              });
 
           if (resp.ok && Array.isArray(resp.dialogs)) {
             // Ищем диалог
@@ -769,10 +782,14 @@ export async function buildApp(): Promise<FastifyInstance> {
             }
 
             if (matchingAttach && matchingAttach.fileId) {
-              const downloaded = await bridge.downloadMedia({
-                botId: message.channel_account_id,
-                fileId: matchingAttach.fileId,
-              });
+              const downloaded = useNative
+                ? await messagingRegistry
+                    .getMaxTsAdapter()
+                    .downloadMedia(request.tenant_id, message.channel_account_id, matchingAttach.fileId)
+                : await bridge!.downloadMedia({
+                    botId: message.channel_account_id,
+                    fileId: matchingAttach.fileId,
+                  });
 
               if (downloaded.ok && downloaded.buffer) {
                 const cleanName = matchingAttach.fileName || expectedFileName || "file.bin";

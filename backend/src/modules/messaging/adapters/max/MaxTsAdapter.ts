@@ -6,6 +6,7 @@ import type { MaxBridgeDialog, MaxBridgeDialogMessage, MaxPrivateDialogsResponse
 import {
   buildMaxUserAgent,
   isFatalMaxAuthError,
+  MAX_SEQ_LIMIT,
   MAX_WS_ENDPOINT,
   MaxCommand,
   MaxOpcode,
@@ -35,10 +36,10 @@ import type {
 //
 // Работает напрямую с wss://api.oneme.ru/websocket:
 //   - Binary framing ver=10 (10-байтовый BE header + MessagePack + ext 1 + LZ4)
-//   - SessionInit (opcode 6) с userAgent web.max.ru 26.11.10, UUID v4 deviceId
+//   - SessionInit (opcode 6) с userAgent web.max.ru 26.12.2, UUID v4 deviceId
 //     и clientSessionId = BigInt(Date.now())
-//   - Обязательные ACK (cmd=1) на server-initiated cmd=0:
-//       1 (ping), 128 ({ chatId, messageId }), 137 (call), и прочие push
+//   - Обязательные ACK (cmd=1) на server-initiated cmd=0 строго по схеме web.max.ru:
+//       1 (ping, пустой payload), 128 ({ chatId, messageId }), 137 ({ callerId, conversationId })
 //   - Дедупликация входящих по lastInSeq, read-timeout 35s, jittered backoff
 //     реконнект и переотправка очереди с cmd=2 после повторного LOGIN
 //   - Обновление токена из opcode 19 (LOGIN) и opcode 23 (AUTH_CONFIRM)
@@ -46,8 +47,8 @@ import type {
 // ---------------------------------------------------------------------------
 
 const READ_TIMEOUT_MS = 35_000;
-const HEARTBEAT_INTERVAL_MS = 15_000;
-const PING_IDLE_THRESHOLD_MS = 20_000;
+const HEARTBEAT_INTERVAL_MS = 10_000;
+const PING_IDLE_THRESHOLD_MS = 15_000;
 const RPC_TIMEOUT_MS = 20_000;
 const UPLOAD_WAIT_TIMEOUT_MS = 60_000;
 
@@ -85,6 +86,8 @@ interface StoredMaxSession {
 interface RawMaxAttach {
   _type?: string;
   type?: string;
+  url?: string;
+  token?: string;
   photoToken?: string;
   photoId?: number | string | bigint;
   baseUrl?: string;
@@ -668,7 +671,7 @@ export class MaxTsAdapter implements IMessagingAdapter {
     }
   }
 
-  private sendAck(session: ActiveSession, seq: number, opcode: number, payload: Record<string, unknown> = {}): void {
+  private sendAck(session: ActiveSession, seq: number, opcode: number, payload?: Record<string, unknown>): void {
     if (!session.connected || session.ws.readyState !== WebSocket.OPEN) return;
     const frame = packMaxFrame({
       cmd: MaxCommand.ACK,
@@ -694,7 +697,10 @@ export class MaxTsAdapter implements IMessagingAdapter {
       return Promise.reject(new Error("MAX WebSocket is not connected"));
     }
 
-    const seq = ++session.seq & 0xffff || (++session.seq & 0xffff);
+    if (session.seq >= MAX_SEQ_LIMIT) {
+      session.seq = 0;
+    }
+    const seq = ++session.seq;
     const frame = packMaxFrame({
       cmd: opts?.cmd ?? MaxCommand.REQUEST,
       seq,
@@ -776,10 +782,10 @@ export class MaxTsAdapter implements IMessagingAdapter {
 
       // Server-initiated REQUEST (cmd === 0) или EVENT (cmd === 2)
       if (frame.cmd === MaxCommand.REQUEST || frame.cmd === MaxCommand.RETRY) {
-        // Обязательный ACK cmd=1 на входящие cmd=0
+        // Обязательный ACK cmd=1 строго для опкодов web.max.ru (1, 128, 137)
         if (frame.cmd === MaxCommand.REQUEST) {
           if (frame.opcode === MaxOpcode.PING) {
-            this.sendAck(session, frame.seq, MaxOpcode.PING, {});
+            this.sendAck(session, frame.seq, MaxOpcode.PING);
           } else if (frame.opcode === MaxOpcode.NOTIF_MESSAGE) {
             const msg = frame.payload?.message as RawMaxMessage | undefined;
             const ackPayload: Record<string, unknown> = {};
@@ -791,15 +797,20 @@ export class MaxTsAdapter implements IMessagingAdapter {
             }
             this.sendAck(session, frame.seq, MaxOpcode.NOTIF_MESSAGE, ackPayload);
           } else if (frame.opcode === MaxOpcode.NOTIF_CALL_START) {
-            this.sendAck(session, frame.seq, MaxOpcode.NOTIF_CALL_START, {});
-          } else {
-            this.sendAck(session, frame.seq, frame.opcode, {});
+            const ackPayload: Record<string, unknown> = {};
+            if (frame.payload?.callerId !== undefined) {
+              ackPayload.callerId = frame.payload.callerId;
+            }
+            if (frame.payload?.conversationId !== undefined) {
+              ackPayload.conversationId = frame.payload.conversationId;
+            }
+            this.sendAck(session, frame.seq, MaxOpcode.NOTIF_CALL_START, ackPayload);
           }
         }
 
-        // Дедупликация по lastInSeq для входящих cmd=0
+        // Дедупликация по lastInSeq для входящих cmd=0 (Int16: 0..32767)
         if (frame.cmd === MaxCommand.REQUEST && frame.seq > 0) {
-          if (frame.seq <= session.lastInSeq && session.lastInSeq - frame.seq < 0x8000) {
+          if (frame.seq <= session.lastInSeq && session.lastInSeq - frame.seq < 0x4000) {
             return;
           }
           session.lastInSeq = frame.seq;
@@ -818,12 +829,19 @@ export class MaxTsAdapter implements IMessagingAdapter {
         // Завершение загрузки файла/видео (NOTIF_ATTACH = 136)
         if (frame.opcode === MaxOpcode.NOTIF_ATTACH) {
           const fid = asStrId(frame.payload?.fileId ?? frame.payload?.videoId ?? frame.payload?.audioId);
+          const attachErr = typeof frame.payload?.error === "string" && frame.payload.error.trim()
+            ? frame.payload.error.trim()
+            : null;
           if (fid) {
             const waiter = session.attachWaiters.get(fid);
             if (waiter) {
               clearTimeout(waiter.timer);
               session.attachWaiters.delete(fid);
-              waiter.resolve();
+              if (attachErr) {
+                waiter.reject(new Error(`MAX ошибка обработки вложения (${fid}): ${attachErr}`));
+              } else {
+                waiter.resolve();
+              }
             }
           }
           return;
@@ -831,6 +849,106 @@ export class MaxTsAdapter implements IMessagingAdapter {
 
         if (frame.opcode === MaxOpcode.NOTIF_MESSAGE) {
           void this.handleInboundNotifMessage(session, frame.payload);
+          return;
+        }
+
+        // Принудительный server-push LOGOUT (20): отзыв сессии на другом устройстве
+        if (frame.opcode === MaxOpcode.LOGOUT) {
+          session.fatalError = true;
+          session.authorized = false;
+          void this.persistSessionUpdate(session, {
+            status: "error",
+            statusMessage: "Сессия MAX завершена на другом устройстве — переподключите аккаунт",
+            clearSession: true,
+          });
+          try {
+            session.ws.close();
+          } catch {}
+          return;
+        }
+
+        // Удаление конкретных сообщений (142)
+        if (frame.opcode === MaxOpcode.NOTIF_MSG_DELETE) {
+          const chatObj = frame.payload?.chat as { id?: unknown } | undefined;
+          const chatId = asStrId(chatObj?.id ?? frame.payload?.chatId);
+          const rawIds = Array.isArray(frame.payload?.messageIds) ? frame.payload.messageIds : [];
+          const messageIds = rawIds.map(asStrId).filter(Boolean);
+          if (chatId && messageIds.length > 0) {
+            this.emitEvent({
+              tenantId: session.tenantId,
+              channelAccountId: session.channelAccountId,
+              channel: "max",
+              eventType: "message_deleted",
+              chatId,
+              deletedMessageIds: messageIds,
+              timestamp: Date.now(),
+            });
+          }
+          return;
+        }
+
+        // Удаление диапазона сообщений по времени (140)
+        if (frame.opcode === MaxOpcode.NOTIF_MSG_DELETE_RANGE) {
+          const chatObj = frame.payload?.chat as { id?: unknown } | undefined;
+          const chatId = asStrId(chatObj?.id ?? frame.payload?.chatId);
+          const startTime = Number(frame.payload?.startTime ?? 0);
+          const endTime = Number(frame.payload?.endTime ?? 0);
+          if (chatId && endTime > 0) {
+            this.emitEvent({
+              tenantId: session.tenantId,
+              channelAccountId: session.channelAccountId,
+              channel: "max",
+              eventType: "message_deleted",
+              chatId,
+              deletedRange: { startTime, endTime },
+              timestamp: Date.now(),
+            });
+          }
+          return;
+        }
+
+        // Нативная транскрибация голосового/видео от MAX (293)
+        if (frame.opcode === MaxOpcode.NOTIF_TRANSCRIPTION) {
+          const chatId = asStrId(frame.payload?.chatId);
+          const messageId = asStrId(frame.payload?.messageId);
+          const mediaId = asStrId(frame.payload?.mediaId);
+          const text =
+            typeof frame.payload?.transcription === "string"
+              ? frame.payload.transcription.trim()
+              : "";
+          const status = Number(frame.payload?.transcriptionStatus ?? 0);
+          if (chatId && messageId && text) {
+            this.emitEvent({
+              tenantId: session.tenantId,
+              channelAccountId: session.channelAccountId,
+              channel: "max",
+              eventType: "transcription",
+              chatId,
+              transcription: { messageId, mediaId, text, status },
+              timestamp: Date.now(),
+            });
+          }
+          return;
+        }
+
+        // Реакции на сообщения (155 / 156)
+        if (
+          frame.opcode === MaxOpcode.NOTIF_REACTIONS_CHANGED ||
+          frame.opcode === MaxOpcode.NOTIF_YOU_REACTED
+        ) {
+          const chatId = asStrId(frame.payload?.chatId);
+          const messageId = asStrId(frame.payload?.messageId);
+          if (chatId && messageId) {
+            this.emitEvent({
+              tenantId: session.tenantId,
+              channelAccountId: session.channelAccountId,
+              channel: "max",
+              eventType: "reaction",
+              chatId,
+              reaction: { messageId, reactions: frame.payload },
+              timestamp: Date.now(),
+            });
+          }
         }
       }
     } catch {
@@ -911,9 +1029,14 @@ export class MaxTsAdapter implements IMessagingAdapter {
         });
       } else if (kind === "AUDIO") {
         const audioId = asStrId(att.audioId ?? `${Date.now()}_${attIdx}`);
+        const fileId = `max:${chatId}:${msgId}:audio:${audioId}`;
+        if (att.url) {
+          session.photoUrlCache.set(fileId, att.url);
+        }
         attachments.push({
           type: "voice",
-          fileId: `max:${chatId}:${msgId}:audio:${audioId}`,
+          fileId,
+          url: att.url,
           mimeType: "audio/ogg",
         });
       } else if (kind === "FILE") {
@@ -1036,11 +1159,7 @@ export class MaxTsAdapter implements IMessagingAdapter {
       },
     };
 
-    for (const sub of this.eventSubscribers) {
-      try {
-        sub(event);
-      } catch {}
-    }
+    this.emitEvent(event);
   }
 
   private async lookupContactInfo(
@@ -1118,6 +1237,25 @@ export class MaxTsAdapter implements IMessagingAdapter {
   private async resolveTargetChatId(session: ActiveSession, recipient: string): Promise<number | bigint> {
     const clean = recipient.trim();
 
+    // 0. Явный userId (формат "user:<id>"): однозначный расчёт dialog chatId для любого аккаунта MAX
+    if (clean.startsWith("user:")) {
+      const uid = clean.slice("user:".length).trim();
+      if (!/^\d+$/.test(uid)) {
+        throw new Error(`Некорректный MAX userId: ${clean}`);
+      }
+      if (session.selfUserId && uid === session.selfUserId) {
+        throw new Error("Отправка самому себе заблокирована");
+      }
+      await this.sendRpc(session, MaxOpcode.CONTACT_UPDATE, {
+        contactId: toMaxIdValue(uid),
+        action: "ADD",
+      }).catch(() => {});
+      if (session.selfUserId) {
+        return computeDialogChatId(session.selfUserId, uid);
+      }
+      return toMaxIdValue(uid);
+    }
+
     // 1. Ссылка max.ru?...id=123
     const urlMatch = clean.match(/id=(\d+)/);
     if (urlMatch?.[1]) {
@@ -1125,7 +1263,7 @@ export class MaxTsAdapter implements IMessagingAdapter {
       if (session.selfUserId && uid === session.selfUserId) {
         throw new Error("Отправка самому себе заблокирована");
       }
-      await this.sendRpc(session, MaxOpcode.CONTACT_ADD, {
+      await this.sendRpc(session, MaxOpcode.CONTACT_UPDATE, {
         contactId: toMaxIdValue(uid),
         action: "ADD",
       }).catch(() => {});
@@ -1168,7 +1306,7 @@ export class MaxTsAdapter implements IMessagingAdapter {
       if (session.selfUserId && uid === session.selfUserId) {
         throw new Error("Телефон совпадает с номером подключённого MAX-аккаунта");
       }
-      await this.sendRpc(session, MaxOpcode.CONTACT_ADD, {
+      await this.sendRpc(session, MaxOpcode.CONTACT_UPDATE, {
         contactId: toMaxIdValue(uid),
         action: "ADD",
       }).catch(() => {});
@@ -1178,21 +1316,33 @@ export class MaxTsAdapter implements IMessagingAdapter {
       return toMaxIdValue(uid);
     }
 
-    // 3. Уже известный chatId
+    // 3. Уже известный chatId в кэше текущей сессии
     if (session.chats.has(clean)) {
       return toMaxIdValue(clean);
     }
 
-    // 4. Может быть передан bare peerUserId (из contact.socials max_user_id) вместо XOR chatId:
-    //    ищем среди участников загруженных диалогов или резолвим user -> chatId XOR meId
+    // 4. Неизвестный числовой идентификатор: сначала проверяем, не является ли он
+    //    уже существующим dialog chatId текущей сессии (CHAT_INFO opcode 48),
+    //    чтобы не перепутать chatId с чужим userId при переполнении кэша LOGIN (chatsCount=40).
     if (/^\d+$/.test(clean) && session.selfUserId) {
       for (const chat of session.chats.values()) {
         if (chat.participants && Object.prototype.hasOwnProperty.call(chat.participants, clean)) {
           return toMaxIdValue(chat.id);
         }
       }
+
+      const chatInfoRes = await this.sendRpc(session, MaxOpcode.CHAT_INFO, {
+        chatIds: [toMaxIdValue(clean)],
+      }).catch(() => null);
+      const foundChats = Array.isArray(chatInfoRes?.chats) ? (chatInfoRes.chats as RawMaxChat[]) : [];
+      const matchedChat = foundChats.find((c) => asStrId(c?.id) === clean);
+      if (matchedChat) {
+        session.chats.set(clean, matchedChat);
+        return toMaxIdValue(clean);
+      }
+
       if (session.contacts.has(clean)) {
-        await this.sendRpc(session, MaxOpcode.CONTACT_ADD, {
+        await this.sendRpc(session, MaxOpcode.CONTACT_UPDATE, {
           contactId: toMaxIdValue(clean),
           action: "ADD",
         }).catch(() => {});
@@ -1204,7 +1354,7 @@ export class MaxTsAdapter implements IMessagingAdapter {
       const foundList = Array.isArray(contactCheck?.contacts) ? (contactCheck?.contacts as RawMaxContact[]) : [];
       if (foundList[0]?.id !== undefined) {
         session.contacts.set(clean, foundList[0]);
-        await this.sendRpc(session, MaxOpcode.CONTACT_ADD, {
+        await this.sendRpc(session, MaxOpcode.CONTACT_UPDATE, {
           contactId: toMaxIdValue(clean),
           action: "ADD",
         }).catch(() => {});
@@ -1235,12 +1385,15 @@ export class MaxTsAdapter implements IMessagingAdapter {
     const isPhoto = att.type === "image" || mime.startsWith("image/");
 
     if (isPhoto) {
-      const res = await this.sendRpc(session, MaxOpcode.PHOTO_UPLOAD, {
-        count: 1,
-        type: 0,
-        uploaderType: 0,
-        profile: false,
-      });
+      const res = await this.sendRpc(
+        session,
+        MaxOpcode.PHOTO_UPLOAD,
+        {
+          count: 1,
+          profile: false,
+        },
+        { retryable: true },
+      );
       const uploadUrl = typeof res.url === "string" ? res.url : "";
       if (!uploadUrl) {
         throw new Error("MAX не вернул URL для загрузки фото");
@@ -1271,12 +1424,15 @@ export class MaxTsAdapter implements IMessagingAdapter {
     }
 
     // Файл / документ / видео / аудио → FILE_UPLOAD (87) + ожидание NOTIF_ATTACH (136)
-    const fileRes = await this.sendRpc(session, MaxOpcode.FILE_UPLOAD, {
-      count: 1,
-      type: 0,
-      uploaderType: 0,
-      profile: false,
-    });
+    const fileRes = await this.sendRpc(
+      session,
+      MaxOpcode.FILE_UPLOAD,
+      {
+        count: 1,
+        length: BigInt(rawBuffer.length),
+      },
+      { retryable: true },
+    );
     const infoList = Array.isArray(fileRes.info)
       ? (fileRes.info as Array<{ fileId?: number | string | bigint; url?: string }>)
       : [];
@@ -1299,9 +1455,10 @@ export class MaxTsAdapter implements IMessagingAdapter {
     const uploadResp = await fetch(info.url, {
       method: "POST",
       headers: {
+        "Content-Type": mime || "application/octet-stream",
         "Content-Disposition": `attachment; filename=${encodeURIComponent(fileName)}`,
         "Content-Length": String(rawBuffer.length),
-        "Content-Range": `0-${rawBuffer.length - 1}/${rawBuffer.length}`,
+        "Content-Range": `bytes 0-${rawBuffer.length - 1}/${rawBuffer.length}`,
       },
       body: new Uint8Array(rawBuffer),
       signal: AbortSignal.timeout(UPLOAD_WAIT_TIMEOUT_MS),
@@ -1324,7 +1481,7 @@ export class MaxTsAdapter implements IMessagingAdapter {
   }
 
   async sendMessage(params: SendMessageParams): Promise<SentMessageResult> {
-    try {
+    const attemptSend = async (): Promise<SentMessageResult> => {
       const session = await this.getOrCreateSession(params.tenantId, params.channelAccountId);
       const chatId = await this.resolveTargetChatId(session, params.recipient);
 
@@ -1335,17 +1492,43 @@ export class MaxTsAdapter implements IMessagingAdapter {
         }
       }
 
+      const trimmedText = (params.text ?? "").trim();
+      const hasFileAttach = attaches.some((a) => a._type === "FILE");
+      const replyLink = params.replyToMessageId
+        ? { link: { type: "REPLY", messageId: toMaxIdValue(params.replyToMessageId) } }
+        : undefined;
+
+      // В MessengerConfig MAX allow_message_text_with_files = false:
+      // при наличии FILE-вложения и непустого текста шлём текст и файл двумя сообщениями.
+      if (hasFileAttach && trimmedText.length > 0) {
+        const textCid = BigInt(Date.now()) * 1000n + BigInt(Math.floor(Math.random() * 1000));
+        await this.sendRpc(
+          session,
+          MaxOpcode.MSG_SEND,
+          {
+            chatId,
+            message: {
+              text: trimmedText,
+              cid: textCid,
+              elements: [],
+              attaches: [],
+              ...(replyLink ?? {}),
+            },
+            notify: true,
+          },
+          { retryable: true },
+        );
+      }
+
       const cid = BigInt(Date.now()) * 1000n + BigInt(Math.floor(Math.random() * 1000));
       const payload = {
         chatId,
         message: {
-          text: params.text || null,
+          text: hasFileAttach && trimmedText.length > 0 ? null : params.text || null,
           cid,
           elements: [],
           attaches,
-          ...(params.replyToMessageId
-            ? { link: { type: "REPLY", messageId: toMaxIdValue(params.replyToMessageId) } }
-            : {}),
+          ...(!hasFileAttach || trimmedText.length === 0 ? (replyLink ?? {}) : {}),
         },
         notify: true,
       };
@@ -1368,10 +1551,29 @@ export class MaxTsAdapter implements IMessagingAdapter {
         messageId: sentMsg?.id !== undefined ? String(sentMsg.id) : String(Date.now()),
         timestamp: sentMsg?.time ?? Date.now(),
       };
+    };
+
+    try {
+      return await attemptSend();
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isTransientSocketDrop =
+        !(err instanceof MaxProtocolError) &&
+        /MAX WebSocket (connection closed|is not connected)/i.test(msg);
+      if (isTransientSocketDrop) {
+        try {
+          await sleep(500);
+          return await attemptSend();
+        } catch (retryErr) {
+          return {
+            ok: false,
+            error: retryErr instanceof Error ? retryErr.message : String(retryErr),
+          };
+        }
+      }
       return {
         ok: false,
-        error: err instanceof Error ? err.message : String(err),
+        error: msg,
       };
     }
   }
@@ -1525,6 +1727,39 @@ export class MaxTsAdapter implements IMessagingAdapter {
     }
   }
 
+  private async refreshPhotoUrl(
+    session: ActiveSession,
+    chatId: string,
+    msgId: string,
+    nativeId: string,
+  ): Promise<string | undefined> {
+    if (!/^\d+$/.test(nativeId) || !/^-?\d+$/.test(chatId) || !/^\d+$/.test(msgId)) {
+      return undefined;
+    }
+    try {
+      const res = await this.sendRpc(session, MaxOpcode.PHOTO_URL_REFRESH, {
+        media: [
+          {
+            photoIds: [toMaxIdValue(nativeId)],
+            chatId: toMaxIdValue(chatId),
+            messageId: toMaxIdValue(msgId),
+          },
+        ],
+      });
+      const list = Array.isArray(res.media)
+        ? (res.media as Array<{ baseUrl?: string; url?: string }>)
+        : [];
+      const freshUrl = list[0]?.baseUrl || list[0]?.url;
+      if (typeof freshUrl === "string" && freshUrl.length > 0) {
+        session.photoUrlCache.set(`max:${chatId}:${msgId}:photo:${nativeId}`, freshUrl);
+        return freshUrl;
+      }
+    } catch {
+      // Fallback на MSG_GET
+    }
+    return undefined;
+  }
+
   async downloadMedia(
     tenantId: string,
     channelAccountId: string,
@@ -1545,7 +1780,14 @@ export class MaxTsAdapter implements IMessagingAdapter {
       const nativeId = parts.slice(4).join(":");
 
       let mediaUrl = session.photoUrlCache.get(fileId);
-      let fallbackMime = kind === "photo" ? "image/jpeg" : kind === "video" ? "video/mp4" : "application/octet-stream";
+      let fallbackMime =
+        kind === "photo"
+          ? "image/jpeg"
+          : kind === "video"
+            ? "video/mp4"
+            : kind === "audio"
+              ? "audio/ogg"
+              : "application/octet-stream";
 
       if (!mediaUrl && kind === "file") {
         const res = await this.sendRpc(session, MaxOpcode.FILE_DOWNLOAD, {
@@ -1562,6 +1804,24 @@ export class MaxTsAdapter implements IMessagingAdapter {
         });
         const videoUrl = Object.entries(res).find(([k, v]) => k.startsWith("MP4") && typeof v === "string")?.[1];
         if (typeof videoUrl === "string") mediaUrl = videoUrl;
+      } else if (!mediaUrl && kind === "audio") {
+        const res = await this.sendRpc(session, MaxOpcode.AUDIO_PLAY, {
+          audioId: toMaxIdValue(nativeId),
+          chatId: toMaxIdValue(chatId),
+          messageId: toMaxIdValue(msgId),
+        });
+        if (typeof res.opus === "string" && res.opus) {
+          mediaUrl = res.opus;
+          fallbackMime = "audio/ogg";
+        } else if (typeof res.m4a === "string" && res.m4a) {
+          mediaUrl = res.m4a;
+          fallbackMime = "audio/mp4";
+        } else if (typeof res.mp3 === "string" && res.mp3) {
+          mediaUrl = res.mp3;
+          fallbackMime = "audio/mpeg";
+        }
+      } else if (!mediaUrl && kind === "photo") {
+        mediaUrl = await this.refreshPhotoUrl(session, chatId, msgId, nativeId);
       }
 
       if (!mediaUrl) {
@@ -1582,7 +1842,14 @@ export class MaxTsAdapter implements IMessagingAdapter {
         return { ok: false, error: "URL вложения MAX не найден" };
       }
 
-      const resp = await fetch(mediaUrl, { signal: AbortSignal.timeout(30_000) });
+      let resp = await fetch(mediaUrl, { signal: AbortSignal.timeout(30_000) });
+      if (!resp.ok && kind === "photo" && (resp.status === 403 || resp.status === 404 || resp.status === 410)) {
+        const refreshedUrl = await this.refreshPhotoUrl(session, chatId, msgId, nativeId);
+        if (refreshedUrl && refreshedUrl !== mediaUrl) {
+          mediaUrl = refreshedUrl;
+          resp = await fetch(mediaUrl, { signal: AbortSignal.timeout(30_000) });
+        }
+      }
       if (!resp.ok) {
         return { ok: false, error: `HTTP ${resp.status} при скачивании медиа из MAX` };
       }
@@ -1872,6 +2139,57 @@ export class MaxTsAdapter implements IMessagingAdapter {
       } catch {}
     }
     this.sessions.clear();
+  }
+
+  private emitEvent(event: IncomingEvent): void {
+    this.emitEvent(event);
+  }
+
+  /** Запрос нативной транскрибации аудио/видеосообщения средствами MAX (opcode 202). */
+  async transcribeMedia(
+    tenantId: string,
+    channelAccountId: string,
+    chatId: string,
+    messageId: string,
+    mediaId: string,
+  ): Promise<{ transcription?: string; status?: number }> {
+    const session = await this.getOrCreateSession(tenantId, channelAccountId);
+    const res = await this.sendRpc(session, MaxOpcode.TRANSCRIBE_MEDIA, {
+      mediaId: toMaxIdValue(mediaId),
+      messageId: toMaxIdValue(messageId),
+      chatId: toMaxIdValue(chatId),
+    });
+    return {
+      transcription: typeof res.transcription === "string" ? res.transcription : undefined,
+      status: typeof res.transcriptionStatus === "number" ? res.transcriptionStatus : undefined,
+    };
+  }
+
+  /** Поставить или снять реакцию на сообщение в MAX (opcodes 178 / 179). */
+  async reactToMessage(
+    tenantId: string,
+    channelAccountId: string,
+    chatId: string,
+    messageId: string,
+    reaction: string | null,
+  ): Promise<boolean> {
+    const session = await this.getOrCreateSession(tenantId, channelAccountId);
+    if (reaction === null) {
+      await this.sendRpc(session, MaxOpcode.MSG_CANCEL_REACTION, {
+        chatId: toMaxIdValue(chatId),
+        messageId: toMaxIdValue(messageId),
+      });
+      return true;
+    }
+    await this.sendRpc(session, MaxOpcode.MSG_REACT, {
+      chatId: toMaxIdValue(chatId),
+      messageId: toMaxIdValue(messageId),
+      reaction: {
+        reactionType: "EMOJI",
+        id: reaction,
+      },
+    });
+    return true;
   }
 
   subscribeToEvents(handler: (event: IncomingEvent) => void): Unsubscribe {

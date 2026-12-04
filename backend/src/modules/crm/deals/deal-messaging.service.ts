@@ -69,6 +69,23 @@ export class DealMessagingService {
     private readonly maxBridge: MaxBridgeService = new MaxBridgeService(),
   ) {}
 
+  private extractMaxUserId(customFields?: Record<string, unknown> | null): string | undefined {
+    const direct =
+      typeof customFields?.max_user_id === "string" ? customFields.max_user_id.trim() : "";
+    if (/^\d+$/.test(direct)) return direct;
+
+    const enrichment = customFields?.enrichment as
+      | { channels?: { max?: { userId?: unknown } } }
+      | undefined;
+    const enriched =
+      typeof enrichment?.channels?.max?.userId === "string"
+        ? enrichment.channels.max.userId.trim()
+        : "";
+    if (/^\d+$/.test(enriched)) return enriched;
+
+    return undefined;
+  }
+
   private isMaxBridgeAccount(acc: {
     channel: string;
     credentials?: Record<string, unknown> | null;
@@ -188,12 +205,13 @@ export class DealMessagingService {
           unavailableReason = "У контакта не указан номер телефона для WhatsApp";
         }
       } else if (acc.channel === "rumax" || acc.channel === "max") {
+        const hasMaxUserId = Boolean(this.extractMaxUserId(contact.custom_fields));
         const hasMaxChatId = Boolean(
           typeof contact.custom_fields?.max_chat_id === "string" &&
           contact.custom_fields.max_chat_id.trim().length > 0
         );
         const hasMaxSocial = contact.socials?.some((s) => s.kind === "max" && s.value);
-        if (contact.phone || hasMaxSocial || hasMaxChatId) {
+        if (contact.phone || hasMaxSocial || hasMaxChatId || hasMaxUserId) {
           available = true;
         } else {
           unavailableReason = "У контакта не указан номер телефона для MAX";
@@ -394,6 +412,7 @@ export class DealMessagingService {
       whatsapp: string | null;
       phone: string;
       socials?: ContactSocialJson[];
+      custom_fields?: Record<string, unknown> | null;
     }>(
       `SELECT
          (
@@ -511,6 +530,9 @@ export class DealMessagingService {
     }
 
     if (channel === "max" || channel === "rumax") {
+      // Приоритет 1: постоянный userId (однозначно рассчитывается для любого аккаунта MAX)
+      const maxUserId = this.extractMaxUserId(contact.custom_fields);
+      if (maxUserId) return `user:${maxUserId}`;
       const maxChatId = typeof contact.custom_fields?.max_chat_id === "string" ? contact.custom_fields.max_chat_id.trim() : undefined;
       if (maxChatId && maxChatId.length > 0) return maxChatId;
       const maxSocial = contact.socials?.find((s) => s.kind === "max")?.value;
