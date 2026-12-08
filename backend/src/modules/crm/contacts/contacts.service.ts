@@ -1,4 +1,8 @@
 import { nullIfBlank } from "../../../lib/string.utils.js";
+import {
+  formatContactFullName,
+  syncRepairOrdersFromContactInTx,
+} from "../../../lib/contact-name.js";
 import { buildSortOrderBy, nullableTextExpr } from "../../../lib/table-query.js";
 import type {
   CallerIdLookupDTO,
@@ -489,6 +493,21 @@ export class ContactsService {
         assignments.push(`${column} = $${params.length}::jsonb`);
       };
 
+      const nameChanged =
+        payload.first_name !== undefined ||
+        payload.last_name !== undefined ||
+        payload.middle_name !== undefined;
+
+      let previousPhone: string | null | undefined;
+      if (payload.phones !== undefined) {
+        const existingPhoneRow = await tx.queryOne<{ phone: string | null }>(
+          `SELECT phone FROM contacts
+           WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL`,
+          [tenantId, id],
+        );
+        previousPhone = existingPhoneRow?.phone ?? "";
+      }
+
       if (payload.first_name !== undefined) push("first_name", payload.first_name);
       if (payload.last_name !== undefined) push("last_name", payload.last_name ?? "");
       if (payload.middle_name !== undefined) push("middle_name", payload.middle_name ?? "");
@@ -583,14 +602,36 @@ export class ContactsService {
 
       if (assignments.length === 0) return id;
 
-      const updated = await tx.queryOne<{ id: string }>(
+      const updated = await tx.queryOne<{
+        id: string;
+        first_name: string;
+        last_name: string | null;
+        middle_name: string | null;
+        phone: string | null;
+      }>(
         `UPDATE contacts SET ${assignments.join(", ")}
          WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
-         RETURNING id`,
+         RETURNING id, first_name, last_name, middle_name, phone`,
         params,
       );
 
-      return updated?.id ?? null;
+      if (updated === null) return null;
+
+      if (nameChanged || payload.phones !== undefined) {
+        await syncRepairOrdersFromContactInTx(tx, tenantId, updated.id, {
+          fullName: nameChanged
+            ? formatContactFullName({
+                firstName: updated.first_name,
+                lastName: updated.last_name,
+                middleName: updated.middle_name,
+              })
+            : undefined,
+          phone: payload.phones !== undefined ? updated.phone : undefined,
+          previousPhone,
+        });
+      }
+
+      return updated.id;
     });
 
     if (updatedId === null) return null;

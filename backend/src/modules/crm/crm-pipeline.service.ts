@@ -32,6 +32,10 @@ import type { VisitorGeoData } from "../../services/geo-enrichment.service.js";
 import { messageTranslationService } from "./translation/message-translation.service.js";
 import { presenceService } from "./chat/presence.service.js";
 import { chatEventBus } from "./chat/chat-events.js";
+import {
+  formatContactFullName,
+  syncRepairOrdersFromContactInTx,
+} from "../../lib/contact-name.js";
 
 // Профиль и проверка бота объявлены в `channel-identity.ts` вместе с раскладкой по полям,
 // но реэкспортируются здесь: транспорт получает их вместе с типом входящего
@@ -100,6 +104,7 @@ interface ExistingContact {
   id: string;
   first_name: string | null;
   last_name: string | null;
+  middle_name?: string | null;
   phone?: string | null;
   email?: string | null;
   telegram_chat_id?: string | number | null;
@@ -122,7 +127,7 @@ export interface CrmPipelineResult {
   inboundMessageId?: string | null;
 }
 
-const EXISTING_CONTACT_COLUMNS = "id, first_name, last_name, phone, email, telegram_chat_id, telegram_username, socials, is_personal, custom_fields, messenger_id, messenger_name";
+const EXISTING_CONTACT_COLUMNS = "id, first_name, last_name, middle_name, phone, email, telegram_chat_id, telegram_username, socials, is_personal, custom_fields, messenger_id, messenger_name";
 
 const DEFAULT_STAGES: ReadonlyArray<{
   name: string;
@@ -758,6 +763,13 @@ export class CrmPipelineService {
           contact.first_name = identity.firstName;
           contact.last_name = identity.lastName || "";
           displayName = `${identity.firstName} ${identity.lastName || ""}`.trim();
+          await syncRepairOrdersFromContactInTx(tx, input.tenantId, contact.id, {
+            fullName: formatContactFullName({
+              firstName: contact.first_name,
+              lastName: contact.last_name,
+              middleName: contact.middle_name ?? "",
+            }),
+          });
         } else if (
           safeFirstName === UNKNOWN_CONTACT_NAME &&
           newName.first_name !== UNKNOWN_CONTACT_NAME &&
@@ -770,6 +782,13 @@ export class CrmPipelineService {
           contact.first_name = newName.first_name;
           contact.last_name = newName.last_name;
           displayName = `${newName.first_name} ${newName.last_name || ""}`.trim();
+          await syncRepairOrdersFromContactInTx(tx, input.tenantId, contact.id, {
+            fullName: formatContactFullName({
+              firstName: contact.first_name,
+              lastName: contact.last_name,
+              middleName: contact.middle_name ?? "",
+            }),
+          });
         }
       } else {
         const customFields: Record<string, unknown> = {};
