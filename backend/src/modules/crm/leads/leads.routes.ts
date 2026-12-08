@@ -7,6 +7,10 @@ import { leadNotificationQueue } from "./lead-notification.queue.js";
 import { ensureTenantDefaults } from "../../tenant/tenant-defaults.js";
 import { notifyDealStageChanged } from "../deals/deals.service.js";
 import { ConversionDispatcherService } from "../../analytics/conversion-dispatcher.service.js";
+import {
+  formatContactFullName,
+  syncRepairOrdersFromContactInTx,
+} from "../../../lib/contact-name.js";
 
 const leadParamsSchema = z.object({ id: z.string().uuid("id must be a UUID") });
 
@@ -338,7 +342,11 @@ export async function leadsRoutes(app: FastifyInstance): Promise<void> {
             lastName = parts.slice(1).join(" ");
           }
 
-          await tx.query(
+          const updatedContact = await tx.queryOne<{
+            first_name: string;
+            last_name: string | null;
+            middle_name: string | null;
+          }>(
             `UPDATE contacts
              SET phone = COALESCE($3, phone),
                  email = COALESCE($4, email),
@@ -346,7 +354,8 @@ export async function leadsRoutes(app: FastifyInstance): Promise<void> {
                  last_name = COALESCE($6, last_name),
                  telegram_chat_id = COALESCE($7, telegram_chat_id),
                  updated_at = now()
-             WHERE tenant_id = $1 AND id = $2`,
+             WHERE tenant_id = $1 AND id = $2
+             RETURNING first_name, last_name, middle_name`,
             [
               tenantId,
               contactId,
@@ -357,6 +366,19 @@ export async function leadsRoutes(app: FastifyInstance): Promise<void> {
               body.telegram !== undefined ? (body.telegram.trim() || null) : null,
             ],
           );
+
+          if (
+            updatedContact &&
+            (body.name !== undefined || body.first_name !== undefined || body.last_name !== undefined)
+          ) {
+            await syncRepairOrdersFromContactInTx(tx, tenantId, contactId, {
+              fullName: formatContactFullName({
+                firstName: updatedContact.first_name,
+                lastName: updatedContact.last_name,
+                middleName: updatedContact.middle_name,
+              }),
+            });
+          }
         } else if (body.phone || body.email || body.name || body.first_name || body.telegram) {
           let firstName = body.first_name?.trim() || "";
           let lastName = body.last_name?.trim() || "";

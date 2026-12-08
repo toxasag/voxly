@@ -92,8 +92,8 @@ describe("CrmEnrichmentService (Block 4.2 Cross-Channel Enrichment)", () => {
     expect(res.enrichedFields).toContain("socials:whatsapp");
     expect(res.enrichedFields).toContain("name");
 
-    // 1) UPDATE contacts + 2) UPDATE deals (обновление placeholder-заголовка сделки после обогащения имени)
-    expect(mockTxQuery).toHaveBeenCalledTimes(2);
+    // 1) UPDATE contacts + 2) UPDATE deals (обновление placeholder-заголовка) + 3) UPDATE repair_orders
+    expect(mockTxQuery).toHaveBeenCalledTimes(3);
     const updateParams = mockTxQuery.mock.calls[0]?.[1];
     expect(updateParams?.[0]).toBe("Алексей");
     expect(updateParams?.[1]).toBe("Смирнов");
@@ -105,6 +105,11 @@ describe("CrmEnrichmentService (Block 4.2 Cross-Channel Enrichment)", () => {
     const dealUpdateParams = mockTxQuery.mock.calls[1]?.[1];
     expect(dealUpdateSql).toContain("UPDATE deals");
     expect(dealUpdateParams?.[0]).toBe("Алексей Смирнов");
+
+    const repairUpdateSql = String(mockTxQuery.mock.calls[2]?.[0] ?? "");
+    const repairUpdateParams = mockTxQuery.mock.calls[2]?.[1];
+    expect(repairUpdateSql).toContain("UPDATE repair_orders");
+    expect(repairUpdateParams).toEqual(["tenant-1", "contact-1", "Смирнов Алексей"]);
   });
 
   it("resolves phone & surname from MAX CONTACT_INFO via max_user_id when phone is empty and privacy hides phone search", async () => {

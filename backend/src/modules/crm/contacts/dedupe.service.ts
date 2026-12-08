@@ -1,5 +1,6 @@
 import { query, queryOne, withTenant } from "../../../db/client.js";
 import { NotFoundError } from "../../../plugins/errorHandler.js";
+import { formatContactFullName } from "../../../lib/contact-name.js";
 import type { ContactPhoneJson, ContactRow, ContactSocialJson } from "./contacts.types.js";
 
 /**
@@ -52,6 +53,7 @@ export interface MergeContactsResult {
   mergedContactIds: string[];
   dealsRetargeted: number;
   tasksRetargeted: number;
+  repairsRetargeted?: number;
   phonesAdded: number;
   socialsAdded: number;
 }
@@ -166,6 +168,23 @@ export class ContactDedupeService {
         [primaryContactId, tenantId, uniqueLosers],
       );
       const tasksRetargeted = tasksUpdate.length;
+
+      // 4.5. Перепривязываем наряды и синхронизируем денормализованное имя с основным контактом
+      const primaryFullName = formatContactFullName({
+        firstName: primary.first_name,
+        lastName: primary.last_name,
+        middleName: primary.middle_name,
+      });
+      const repairsUpdate = await tx.query<{ id: string }>(
+        `UPDATE repair_orders
+         SET customer_id = $1,
+             customer_name = COALESCE(NULLIF($4, ''), customer_name),
+             updated_at = now()
+         WHERE tenant_id = $2 AND customer_id = ANY($3::uuid[]) AND deleted_at IS NULL
+         RETURNING id`,
+        [primaryContactId, tenantId, uniqueLosers, primaryFullName],
+      );
+      const repairsRetargeted = repairsUpdate.length;
 
       // 5. Объединяем дополнительные телефоны и соцсети
       const existingPhoneNumbers = new Set<string>();
@@ -286,6 +305,7 @@ export class ContactDedupeService {
             merged_ids: uniqueLosers,
             deals_retargeted: dealsRetargeted,
             tasks_retargeted: tasksRetargeted,
+            repairs_retargeted: repairsRetargeted,
             phones_added: phonesAdded,
             socials_added: socialsAdded,
           }),
@@ -297,6 +317,7 @@ export class ContactDedupeService {
         mergedContactIds: uniqueLosers,
         dealsRetargeted,
         tasksRetargeted,
+        repairsRetargeted,
         phonesAdded,
         socialsAdded,
       };

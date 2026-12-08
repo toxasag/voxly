@@ -163,6 +163,7 @@ describe("ContactDedupeService", () => {
       mockTxQuery.mockResolvedValueOnce([loserContact]); // losers fetch
       mockTxQuery.mockResolvedValueOnce([{ id: "deal-1" }, { id: "deal-2" }]); // deals retargeted
       mockTxQuery.mockResolvedValueOnce([{ id: "task-1" }]); // tasks retargeted
+      mockTxQuery.mockResolvedValueOnce([{ id: "repair-1" }]); // repairs retargeted
       mockTxQuery.mockResolvedValueOnce([]); // update contacts
       mockTxQuery.mockResolvedValueOnce([]); // soft delete losers
       mockTxQuery.mockResolvedValueOnce([]); // audit log
@@ -178,6 +179,7 @@ describe("ContactDedupeService", () => {
       expect(result.mergedContactIds).toEqual(["c-loser-1"]);
       expect(result.dealsRetargeted).toBe(2);
       expect(result.tasksRetargeted).toBe(1);
+      expect(result.repairsRetargeted).toBe(1);
       expect(result.phonesAdded).toBe(2); // loser phone + loser additional phone
       expect(result.socialsAdded).toBe(1); // vk
 
@@ -186,6 +188,10 @@ describe("ContactDedupeService", () => {
       const dealsCall = calls.find((c) => (c[0] as string).includes("UPDATE deals"));
       expect(dealsCall).toBeDefined();
       expect(dealsCall?.[1]).toEqual(["c-primary", "tenant-1", ["c-loser-1"]]);
+
+      const repairsCall = calls.find((c) => (c[0] as string).includes("UPDATE repair_orders"));
+      expect(repairsCall).toBeDefined();
+      expect(repairsCall?.[1]).toEqual(["c-primary", "tenant-1", ["c-loser-1"], "Иванов Алексей"]);
 
       const softDeleteCall = calls.find((c) =>
         (c[0] as string).includes("deleted_at = now()"),
