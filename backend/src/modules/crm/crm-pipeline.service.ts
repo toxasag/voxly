@@ -22,6 +22,7 @@ const MESSENGER_IDENTITY_CHANNELS = new Set(["max", "whatsapp", "telegram", "tel
 import { NotFoundError } from "../../plugins/errorHandler.js";
 import { CrmEnrichmentService } from "./enrichment.service.js";
 import { MaxBridgeService } from "../channels/max-bridge.service.js";
+import { bindMaxContactIdentityInTx } from "../channels/max-identity.js";
 import { leadNotificationQueue } from "./leads/lead-notification.queue.js";
 import { notificationQueue } from "../notifications/notification.queue.js";
 import { isPlaceholderName, resolveContactIdentity } from "./identity-resolution.js";
@@ -534,40 +535,19 @@ export class CrmPipelineService {
           }
         }
 
-        // 1.5. Привязываем max_chat_id, messenger_id и messenger_name для MAX
+        // 1.5. Привязываем max_chat_id, messenger_id, messenger_name, socials и enrichment.channels.max
         if (input.channel === "max" && (input.chatId || input.chatThreadId)) {
           const effectiveMaxChatId = input.chatId || input.chatThreadId;
-          const maxUserId = input.peerUserId ?? null;
-          await tx.query(
-            `UPDATE contacts
-             SET messenger_id = COALESCE(messenger_id, $1),
-                 messenger_name = COALESCE(messenger_name, 'Макс'),
-                 custom_fields = jsonb_set(
-                   jsonb_set(
-                     COALESCE(custom_fields, '{}'::jsonb),
-                     '{max_chat_id}',
-                     to_jsonb($1::text),
-                     true
-                   ),
-                   '{max_user_id}',
-                   CASE WHEN $4::text IS NOT NULL THEN to_jsonb($4::text) ELSE COALESCE(custom_fields->'max_user_id', 'null'::jsonb) END,
-                   true
-                 ),
-                 socials = CASE 
-                   WHEN NOT (COALESCE(socials, '[]'::jsonb) @> $5::jsonb)
-                   THEN (COALESCE(socials, '[]'::jsonb) || $5::jsonb)
-                   ELSE socials
-                 END,
-                 updated_at = now()
-             WHERE id = $2 AND tenant_id = $3`,
-            [
-              effectiveMaxChatId ?? null,
-              contact.id,
-              input.tenantId,
-              maxUserId ?? null,
-              JSON.stringify([{ kind: "max", value: effectiveMaxChatId }]),
-            ],
-          );
+          if (effectiveMaxChatId) {
+            await bindMaxContactIdentityInTx(tx, {
+              tenantId: input.tenantId,
+              contactId: contact.id,
+              chatId: effectiveMaxChatId,
+              userId: input.peerUserId ?? null,
+              username: input.senderUsername ?? input.profile?.username ?? null,
+              phone: effectiveSenderPhone ?? contact.phone ?? null,
+            });
+          }
         }
 
         // 1.6. Обогащаем данными посетителя сайта (webchat_visitor_id, ym_uid, ga_id, fb_id, utm, page)
@@ -1627,17 +1607,6 @@ export class CrmPipelineService {
       // Применяем предварительно найденный вне транзакции телефон из MAX bridge
       if (!contact && maxFallbackDialog) {
         contact = await this.findContactByPhone(tx, input.tenantId, maxFallbackDialog.phone);
-        if (contact) {
-          await tx.query(
-            `UPDATE contacts
-             SET custom_fields = jsonb_set(
-               jsonb_set(COALESCE(custom_fields, '{}'::jsonb), '{max_chat_id}', to_jsonb($1::text), true),
-               '{max_user_id}', to_jsonb($2::text), true
-             )
-             WHERE id = $3 AND tenant_id = $4`,
-            [input.chatId, maxFallbackDialog.userId || input.peerUserId || "", contact.id, input.tenantId],
-          );
-        }
       }
 
       if (!contact) {
@@ -1649,20 +1618,16 @@ export class CrmPipelineService {
         return { dealId: null, messageId: null, pausedUntil: null };
       }
 
-      // Привязываем max_chat_id к контакту, если его еще не было
+      // Привязываем max_chat_id, max_user_id, socials и enrichment.channels.max к контакту
       if (input.channel === "max" && input.chatId) {
-        await tx.query(
-          `UPDATE contacts
-           SET custom_fields = jsonb_set(
-             COALESCE(custom_fields, '{}'::jsonb),
-             '{max_chat_id}',
-             to_jsonb($1::text),
-             true
-           )
-           WHERE id = $2 AND tenant_id = $3
-             AND (custom_fields->>'max_chat_id' IS NULL OR custom_fields->>'max_chat_id' = '')`,
-          [input.chatId, contact.id, input.tenantId],
-        );
+        await bindMaxContactIdentityInTx(tx, {
+          tenantId: input.tenantId,
+          contactId: contact.id,
+          chatId: input.chatId,
+          userId: maxFallbackDialog?.userId || input.peerUserId || null,
+          username: input.username ?? null,
+          phone: maxFallbackDialog?.phone || input.senderPhone || contact.phone || null,
+        });
       }
 
       const activeDeal =

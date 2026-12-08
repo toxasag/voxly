@@ -2,15 +2,26 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { CrmEnrichmentService } from "../modules/crm/enrichment.service.js";
 
 const mockQueryOne = vi.fn();
+const mockQuery = vi.fn();
 const mockTxQuery = vi.fn();
+const mockLookupProfileByPhone = vi.fn();
 
 vi.mock("../db/client.js", () => ({
   queryOne: (...args: unknown[]) => mockQueryOne(...args),
-  query: vi.fn(),
+  query: (...args: unknown[]) => mockQuery(...args),
   transaction: async (fn: (tx: { query: typeof mockTxQuery }) => Promise<unknown>) =>
     fn({ query: mockTxQuery }),
   runWithTenantContext: async (_tenantId: string, fn: () => Promise<unknown>) => fn(),
   runWithPlatformScope: async (fn: () => Promise<unknown>) => fn(),
+}));
+
+vi.mock("../modules/messaging/messaging-registry.js", () => ({
+  messagingRegistry: {
+    getMaxTsAdapter: () => ({
+      getLiveBotIds: () => new Set<string>(["acc-max-2"]),
+      lookupProfileByPhone: (...args: unknown[]) => mockLookupProfileByPhone(...args),
+    }),
+  },
 }));
 
 describe("CrmEnrichmentService (Block 4.2 Cross-Channel Enrichment)", () => {
@@ -224,5 +235,117 @@ describe("CrmEnrichmentService (Block 4.2 Cross-Channel Enrichment)", () => {
     const updateParams = mockTxQuery.mock.calls[0]?.[1];
     expect(updateParams?.[2]).toBe("stanislav_2");
     expect(updateParams?.[4]).toBe("+79939071910");
+  });
+
+  it("does not skip check when skipIfAlreadyChecked=true if max_user_id exists with stale enrichment.max.exists=false", async () => {
+    mockQueryOne.mockResolvedValueOnce({
+      id: "5ffeb718-8549-4573-a584-c633a32c3df2",
+      first_name: "Дьяков",
+      last_name: "Станислав Олегович",
+      phone: "+79164735257",
+      additional_phones: [{ number: "+79939071910", countryCode: "RU", callingCode: "" }],
+      telegram_username: null,
+      telegram_chat_id: null,
+      whatsapp: null,
+      socials: [],
+      messenger_id: "7125608",
+      custom_fields: {
+        max_chat_id: "7125608",
+        max_user_id: "256269133",
+        enrichment: {
+          status: "completed",
+          checked_at: "2026-12-03T10:17:09.897Z",
+          channels: {
+            max: { exists: false, userId: null, username: null, phone: null, error: null },
+          },
+        },
+      },
+    });
+    mockQuery.mockResolvedValue([]);
+
+    const mockMaxByPhone = vi.fn().mockResolvedValue({ exists: false });
+    const mockCheckMaxByContact = vi.fn().mockResolvedValue({
+      exists: true,
+      userId: "256269133",
+      firstName: "Стас",
+    });
+
+    const service = new CrmEnrichmentService({
+      checkTelegram: vi.fn().mockResolvedValue({ exists: false }),
+      checkWhatsApp: vi.fn().mockResolvedValue({ exists: false }),
+      checkMax: mockMaxByPhone,
+      checkMaxByContact: mockCheckMaxByContact,
+    });
+
+    const res = await service.enrichContact("b9ea05c5-a1af-4ecd-86a6-ad75db68fe58", "5ffeb718-8549-4573-a584-c633a32c3df2", {
+      skipIfAlreadyChecked: true,
+    });
+
+    expect(res.ok).toBe(true);
+    expect(mockMaxByPhone).toHaveBeenCalledTimes(2);
+    expect(mockCheckMaxByContact).toHaveBeenCalledWith({
+      tenantId: "b9ea05c5-a1af-4ecd-86a6-ad75db68fe58",
+      maxUserId: "256269133",
+      maxChatId: "7125608",
+    });
+    expect(res.enrichedFields).toContain("socials:max");
+
+    const cfUpdateCall = mockQuery.mock.calls.find(
+      (call) => typeof call[0] === "string" && call[0].includes("'{enrichment}'"),
+    );
+    expect(cfUpdateCall).toBeDefined();
+    const meta = JSON.parse(String(cfUpdateCall?.[1]?.[0])) as {
+      checked_phones: string[];
+      channels: { max: { exists: boolean; userId: string | null } };
+    };
+    expect(meta.checked_phones).toEqual(["+79164735257", "+79939071910"]);
+    expect(meta.channels.max.exists).toBe(true);
+    expect(meta.channels.max.userId).toBe("256269133");
+  });
+
+  it("defaultMaxProvider continues to second connected MAX account when first returns exists=false", async () => {
+    mockQueryOne.mockResolvedValueOnce({
+      id: "contact-multi-acc",
+      first_name: "Стас",
+      last_name: "",
+      phone: "+79164735257",
+      additional_phones: [],
+      telegram_username: null,
+      telegram_chat_id: null,
+      whatsapp: null,
+      socials: [],
+      custom_fields: {},
+    });
+
+    mockQuery.mockResolvedValueOnce([
+      { id: "acc-max-1", credentials: { provider: "native-ts" } },
+      { id: "acc-max-2", credentials: { provider: "native-ts" } },
+    ]);
+    mockQuery.mockResolvedValue([]);
+
+    mockLookupProfileByPhone
+      .mockResolvedValueOnce({ exists: false })
+      .mockResolvedValueOnce({
+        exists: true,
+        userId: "256269133",
+        firstName: "Станислав",
+        lastName: "Дьяков",
+        phone: "+79164735257",
+      });
+
+    const service = new CrmEnrichmentService({
+      checkTelegram: vi.fn().mockResolvedValue({ exists: false }),
+      checkWhatsApp: vi.fn().mockResolvedValue({ exists: false }),
+      checkMaxByContact: vi.fn().mockResolvedValue({ exists: false }),
+    });
+
+    const res = await service.enrichContact("tenant-1", "contact-multi-acc", {
+      channels: ["max"],
+    });
+
+    expect(res.ok).toBe(true);
+    expect(mockLookupProfileByPhone).toHaveBeenCalledTimes(2);
+    expect(res.enrichedFields).toContain("socials:max");
+    expect(res.enrichedFields).toContain("name");
   });
 });

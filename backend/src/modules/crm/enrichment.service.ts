@@ -33,6 +33,7 @@ export interface MaxProfileResolved {
   lastName?: string;
   phone?: string;
   link?: string;
+  isBot?: boolean;
   error?: string;
 }
 
@@ -174,16 +175,6 @@ export class CrmEnrichmentService {
       };
     }
 
-    if (options?.skipIfAlreadyChecked && contact.custom_fields && typeof contact.custom_fields === "object" && "enrichment" in contact.custom_fields) {
-      return {
-        contactId,
-        phone: contact.phone,
-        ok: true,
-        enrichedFields: [],
-        channelsChecked: [],
-      };
-    }
-
     const cf = contact.custom_fields && typeof contact.custom_fields === "object" ? contact.custom_fields : {};
     const maxUserId = typeof cf.max_user_id === "string" ? cf.max_user_id.trim() || undefined : undefined;
     const numericMaxSocial = Array.isArray(contact.socials)
@@ -215,6 +206,33 @@ export class CrmEnrichmentService {
       if (digits.length >= 10 && digits.length <= 15 && !seenDigits.has(digits)) {
         seenDigits.add(digits);
         candidatePhoneDigits.push(digits);
+      }
+    }
+
+    if (options?.skipIfAlreadyChecked && "enrichment" in cf && cf.enrichment && typeof cf.enrichment === "object") {
+      const enrichmentObj = cf.enrichment as {
+        checked_phones?: unknown;
+        channels?: { max?: { exists?: unknown } };
+      };
+      const prevChecked = new Set(
+        Array.isArray(enrichmentObj.checked_phones)
+          ? enrichmentObj.checked_phones
+              .map((p) => (typeof p === "string" ? normalizePhoneDigits(p) : ""))
+              .filter((d) => d.length >= 10)
+          : [],
+      );
+      const hasUncheckedPhone = candidatePhoneDigits.some((d) => !prevChecked.has(d));
+      const hasMaxIdWithoutConfirmedEnrichment =
+        Boolean(maxUserId || maxChatId) && enrichmentObj.channels?.max?.exists !== true;
+
+      if (!hasUncheckedPhone && !hasMaxIdWithoutConfirmedEnrichment) {
+        return {
+          contactId,
+          phone: contact.phone,
+          ok: true,
+          enrichedFields: [],
+          channelsChecked: [],
+        };
       }
     }
 
@@ -383,9 +401,16 @@ export class CrmEnrichmentService {
               }
             }
           }
+          const resolvedMaxDigits = maxRes.phone ? normalizePhoneDigits(maxRes.phone) : "";
+          const fallbackMaxPhone =
+            resolvedMaxDigits.length >= 10
+              ? `+${resolvedMaxDigits}`
+              : maxMatchedDigits
+                ? `+${maxMatchedDigits}`
+                : "";
           const maxVal =
             maxRes.link ??
-            (maxRes.username ? `@${maxRes.username}` : maxMatchedDigits ? `+${maxMatchedDigits}` : "");
+            (maxRes.username ? `@${maxRes.username}` : fallbackMaxPhone || maxRes.userId || maxChatId || "");
           if (maxVal) {
             const existingMax = existingSocials.find((s) => s.kind === "max");
             if (existingMax) {
@@ -522,6 +547,42 @@ export class CrmEnrichmentService {
     }
 
     // 4.5. Сохраняем статус и результаты обогащения в custom_fields
+    const prevEnrichment =
+      cf.enrichment && typeof cf.enrichment === "object"
+        ? (cf.enrichment as {
+            channels?: {
+              max?: {
+                exists?: unknown;
+                username?: unknown;
+                userId?: unknown;
+                phone?: unknown;
+              };
+            };
+          })
+        : undefined;
+    const prevMaxMeta = prevEnrichment?.channels?.max;
+    const preserveConfirmedMax =
+      !maxRes?.exists &&
+      Boolean(maxRes?.error) &&
+      maxRes?.isBot !== true &&
+      (Boolean(maxUserId || maxChatId) || prevMaxMeta?.exists === true);
+
+    const maxMeta = preserveConfirmedMax
+      ? {
+          exists: true,
+          username: typeof prevMaxMeta?.username === "string" ? prevMaxMeta.username : null,
+          userId: (typeof prevMaxMeta?.userId === "string" ? prevMaxMeta.userId : null) ?? maxUserId ?? null,
+          phone: typeof prevMaxMeta?.phone === "string" ? prevMaxMeta.phone : null,
+          error: maxRes?.error ?? null,
+        }
+      : {
+          exists: maxRes?.exists ?? false,
+          username: maxRes?.username ?? null,
+          userId: maxRes?.userId ?? maxUserId ?? null,
+          phone: maxRes?.phone ?? null,
+          error: maxRes?.error ?? null,
+        };
+
     const enrichmentMeta = {
       status: "completed",
       checked_at: new Date().toISOString(),
@@ -533,13 +594,7 @@ export class CrmEnrichmentService {
           userId: tgRes?.userId ?? null,
           error: tgRes?.error ?? null,
         },
-        max: {
-          exists: maxRes?.exists ?? false,
-          username: maxRes?.username ?? null,
-          userId: maxRes?.userId ?? null,
-          phone: maxRes?.phone ?? null,
-          error: maxRes?.error ?? null,
-        },
+        max: maxMeta,
         whatsapp: {
           exists: waRes?.exists ?? false,
           phone: waRes?.exists && waMatchedDigits ? `+${waMatchedDigits}` : null,
@@ -549,13 +604,24 @@ export class CrmEnrichmentService {
       enriched_fields: enrichedFields,
     };
 
+    const discoveredMaxUserId = maxRes?.exists && maxRes.userId && !maxUserId ? maxRes.userId : null;
+
     try {
       await query(
         `UPDATE contacts
-         SET custom_fields = jsonb_set(COALESCE(custom_fields, '{}'::jsonb), '{enrichment}', $1::jsonb),
+         SET custom_fields = CASE
+               WHEN $4::text IS NOT NULL
+               THEN jsonb_set(
+                      jsonb_set(COALESCE(custom_fields, '{}'::jsonb), '{enrichment}', $1::jsonb, true),
+                      '{max_user_id}',
+                      to_jsonb($4::text),
+                      true
+                    )
+               ELSE jsonb_set(COALESCE(custom_fields, '{}'::jsonb), '{enrichment}', $1::jsonb, true)
+             END,
              updated_at = now()
          WHERE id = $2 AND tenant_id = $3`,
-        [JSON.stringify(enrichmentMeta), contactId, tenantId],
+        [JSON.stringify(enrichmentMeta), contactId, tenantId, discoveredMaxUserId],
       );
     } catch {
       // Игнорируем ошибку обновления custom_fields
@@ -971,7 +1037,13 @@ export class CrmEnrichmentService {
 
     const { messagingRegistry } = await import("../messaging/messaging-registry.js");
     const nativeLiveIds = messagingRegistry.getMaxTsAdapter().getLiveBotIds();
-    const bridgeLiveIds = await new MaxBridgeService().getLiveBotIds().catch(() => null);
+    const hasBridgeAccount = accounts.some((a) => {
+      const p = a.credentials?.provider ?? a.credentials?.adapter;
+      return p !== "native-ts" && p !== "ts";
+    });
+    const bridgeLiveIds = hasBridgeAccount
+      ? await new MaxBridgeService().getLiveBotIds().catch(() => null)
+      : null;
     const isLive = (id: string) => nativeLiveIds.has(id) || Boolean(bridgeLiveIds?.has(id));
     return [...accounts].sort((a, b) => Number(isLive(b.id)) - Number(isLive(a.id)));
   }
@@ -1030,6 +1102,8 @@ export class CrmEnrichmentService {
       if (accounts.length === 0) return { exists: false, error: "No active MAX account" };
 
       let lastError = "No active MAX account";
+      let hadSuccessResponse = false;
+
       for (const account of accounts) {
         const provider = account.credentials?.provider ?? account.credentials?.adapter;
         if (provider === "native-ts" || provider === "ts") {
@@ -1038,11 +1112,15 @@ export class CrmEnrichmentService {
             const nativeRes = await messagingRegistry
               .getMaxTsAdapter()
               .lookupProfileByPhone(tenantId, account.id, `+${phone}`);
+            if (nativeRes.exists) {
+              return nativeRes;
+            }
             if (nativeRes.error) {
               lastError = nativeRes.error;
               continue;
             }
-            return nativeRes;
+            hadSuccessResponse = true;
+            continue;
           } catch (err) {
             lastError = String(err);
             continue;
@@ -1077,7 +1155,7 @@ export class CrmEnrichmentService {
             link?: string;
             error?: string;
           };
-          return {
+          const bridgeRes: MaxProfileResolved = {
             exists: Boolean(data.ok && data.exists),
             userId: data.userId,
             username: data.username,
@@ -1086,11 +1164,19 @@ export class CrmEnrichmentService {
             link: data.link,
             error: data.error ?? undefined,
           };
+          if (bridgeRes.exists) {
+            return bridgeRes;
+          }
+          if (bridgeRes.error || data.ok === false) {
+            lastError = bridgeRes.error ?? "Bridge lookup failed";
+            continue;
+          }
+          hadSuccessResponse = true;
         } catch (err) {
           lastError = String(err);
         }
       }
-      return { exists: false, error: lastError };
+      return hadSuccessResponse ? { exists: false } : { exists: false, error: lastError };
     } catch (err) {
       return { exists: false, error: String(err) };
     }

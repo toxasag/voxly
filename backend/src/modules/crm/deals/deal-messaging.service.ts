@@ -86,6 +86,40 @@ export class DealMessagingService {
     return undefined;
   }
 
+  private collectContactPhones(
+    primaryPhone?: string | null,
+    additionalPhones?: Array<{ number?: string }> | null,
+  ): string[] {
+    const phones: string[] = [];
+    if (typeof primaryPhone === "string" && primaryPhone.trim()) {
+      phones.push(primaryPhone.trim());
+    }
+    if (Array.isArray(additionalPhones)) {
+      for (const item of additionalPhones) {
+        if (typeof item?.number === "string" && item.number.trim()) {
+          phones.push(item.number.trim());
+        }
+      }
+    }
+    return phones;
+  }
+
+  private isMaxChannelAvailableForContact(contact: {
+    phone?: string | null;
+    additional_phones?: Array<{ number?: string }> | null;
+    socials?: ContactSocialJson[] | null;
+    custom_fields?: Record<string, unknown> | null;
+  }): boolean {
+    const hasMaxUserId = Boolean(this.extractMaxUserId(contact.custom_fields));
+    const hasMaxChatId = Boolean(
+      typeof contact.custom_fields?.max_chat_id === "string" &&
+      contact.custom_fields.max_chat_id.trim().length > 0,
+    );
+    const hasMaxSocial = Boolean(contact.socials?.some((s) => s.kind === "max" && s.value));
+    const hasAnyPhone = this.collectContactPhones(contact.phone, contact.additional_phones).length > 0;
+    return hasAnyPhone || hasMaxSocial || hasMaxChatId || hasMaxUserId;
+  }
+
   private isMaxBridgeAccount(acc: {
     channel: string;
     credentials?: Record<string, unknown> | null;
@@ -128,6 +162,7 @@ export class DealMessagingService {
       telegram_username: string | null;
       whatsapp: string | null;
       phone: string;
+      additional_phones?: Array<{ number?: string }> | null;
       socials?: ContactSocialJson[];
       custom_fields?: Record<string, unknown> | null;
     }>(
@@ -136,6 +171,7 @@ export class DealMessagingService {
               c.telegram_username,
               c.whatsapp,
               c.phone,
+              c.additional_phones,
               c.socials,
               c.custom_fields
        FROM deals d
@@ -151,6 +187,7 @@ export class DealMessagingService {
       telegram_username: null,
       whatsapp: null,
       phone: "",
+      additional_phones: [],
       socials: [],
       custom_fields: null,
     };
@@ -205,13 +242,7 @@ export class DealMessagingService {
           unavailableReason = "У контакта не указан номер телефона для WhatsApp";
         }
       } else if (acc.channel === "rumax" || acc.channel === "max") {
-        const hasMaxUserId = Boolean(this.extractMaxUserId(contact.custom_fields));
-        const hasMaxChatId = Boolean(
-          typeof contact.custom_fields?.max_chat_id === "string" &&
-          contact.custom_fields.max_chat_id.trim().length > 0
-        );
-        const hasMaxSocial = contact.socials?.some((s) => s.kind === "max" && s.value);
-        if (contact.phone || hasMaxSocial || hasMaxChatId || hasMaxUserId) {
+        if (this.isMaxChannelAvailableForContact(contact)) {
           available = true;
         } else {
           unavailableReason = "У контакта не указан номер телефона для MAX";
@@ -799,13 +830,17 @@ export class DealMessagingService {
       telegram_username: string | null;
       whatsapp: string | null;
       phone: string;
+      additional_phones?: Array<{ number?: string }> | null;
       socials?: ContactSocialJson[];
+      custom_fields?: Record<string, unknown> | null;
     }>(
       `SELECT c.telegram_chat_id::text AS telegram_chat_id,
               c.telegram_username,
               c.whatsapp,
               c.phone,
-              c.socials
+              c.additional_phones,
+              c.socials,
+              c.custom_fields
        FROM contacts c
        WHERE c.tenant_id = $1 AND c.id = $2 AND c.deleted_at IS NULL`,
       [tenantId, contactId],
@@ -816,7 +851,9 @@ export class DealMessagingService {
       telegram_username: null,
       whatsapp: null,
       phone: "",
+      additional_phones: [],
       socials: [],
+      custom_fields: null,
     };
 
     const accounts = await query<{
@@ -873,11 +910,10 @@ export class DealMessagingService {
           unavailableReason = "У контакта не указан телефон для WhatsApp";
         }
       } else if (acc.channel === "rumax" || acc.channel === "max") {
-        const hasMaxSocial = contact.socials?.some((s) => s.kind === "max" && s.value);
-        if (contact.phone || hasMaxSocial) {
+        if (this.isMaxChannelAvailableForContact(contact)) {
           available = true;
         } else {
-          unavailableReason = "У контакта не указан телефон для MAX";
+          unavailableReason = "У контакта не указан номер телефона для MAX";
         }
       } else {
         available = true;
@@ -1138,10 +1174,11 @@ export class DealMessagingService {
         first_name: string;
         last_name: string | null;
         phone: string;
+        additional_phones?: Array<{ number?: string }> | null;
         socials?: ContactSocialJson[];
         custom_fields?: Record<string, unknown> | null;
       }>(
-        `SELECT first_name, last_name, phone, socials, custom_fields FROM contacts
+        `SELECT first_name, last_name, phone, additional_phones, socials, custom_fields FROM contacts
          WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL`,
         [tenantId, deal.contact_id],
       );
@@ -1151,12 +1188,8 @@ export class DealMessagingService {
         const maxSocial = contact.socials?.find((s) => s.kind === "max")?.value;
         const cf = contact.custom_fields ?? {};
         const maxChatId = typeof cf.max_chat_id === "string" ? cf.max_chat_id.trim() : "";
-        const enrichment = cf.enrichment as { channels?: { max?: { userId?: unknown } } } | undefined;
-        const enrichedMaxUserId =
-          typeof enrichment?.channels?.max?.userId === "string"
-            ? enrichment.channels.max.userId.trim()
-            : "";
-        const peerUserId = enrichedMaxUserId || maxSocial || undefined;
+        const peerUserId = this.extractMaxUserId(cf) || maxSocial || undefined;
+        const peerPhones = this.collectContactPhones(contact.phone, contact.additional_phones);
         const senderName = `${contact.first_name ?? ""} ${contact.last_name ?? ""}`.trim();
 
         for (const maxAccount of maxAccounts) {
@@ -1167,6 +1200,7 @@ export class DealMessagingService {
               channelAccountId: maxAccount.id,
               peerId: maxChatId || peerUserId || contact.phone,
               peerPhone: contact.phone,
+              peerPhones,
               peerUserId,
               senderName,
             });

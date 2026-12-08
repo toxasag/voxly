@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { IncomingEvent, OutboundAttachment, SendMessageParams } from "../modules/messaging/adapters/IMessagingAdapter.js";
-import { MaxTsAdapter } from "../modules/messaging/adapters/max/MaxTsAdapter.js";
+import { MaxProtocolError, MaxTsAdapter } from "../modules/messaging/adapters/max/MaxTsAdapter.js";
 import {
   MaxCommand,
   MaxOpcode,
@@ -37,7 +37,17 @@ interface FakeSession {
   selfUserId: string | null;
   selfPhone: string | null;
   chats: Map<string, { id: number | string | bigint; type?: string; participants?: Record<string, unknown> }>;
-  contacts: Map<string, { id?: number | string | bigint; phone?: string }>;
+  contacts: Map<
+    string,
+    {
+      id?: number | string | bigint;
+      phone?: string;
+      names?: Array<{ firstName?: string; lastName?: string; type?: string }>;
+      username?: string;
+      isBot?: boolean;
+      options?: Array<string | { value?: string }>;
+    }
+  >;
   pendingRequests: Map<number, unknown>;
   retryQueue: unknown[];
   attachWaiters: Map<string, { resolve: () => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>;
@@ -598,5 +608,49 @@ describe("MAX adapter & routing fixes", () => {
       chatId: 207081125,
       messageId: 117727828719703320n,
     });
+  });
+
+  it("lookupProfileByPhone falls back to session.contacts on not.found and excludes self/bots", async () => {
+    const adapter = new MaxTsAdapter();
+    const internal = adapter as unknown as TestableMaxAdapter;
+    const { session } = createFakeSession("254468389");
+    session.selfPhone = "+79776282049";
+
+    session.contacts.set("254468389", {
+      id: 254468389,
+      phone: "+79776282049",
+      names: [{ firstName: "Дэн", type: "ONEME" }],
+    });
+    session.contacts.set("999000111", {
+      id: 999000111,
+      phone: "+79164735257",
+      names: [{ firstName: "Bot", type: "ONEME" }],
+      isBot: true,
+    });
+    session.contacts.set("256269133", {
+      id: 256269133,
+      phone: "+79164735257",
+      names: [{ firstName: "Станислав", lastName: "Дьяков", type: "ONEME" }],
+    });
+
+    internal.getOrCreateSession = async () => session;
+    internal.sendRpc = async (_sess, opcode) => {
+      if (opcode === MaxOpcode.CONTACT_INFO_BY_PHONE) {
+        throw new MaxProtocolError("contact.not.found", "not.found", opcode);
+      }
+      return {};
+    };
+
+    const res = await adapter.lookupProfileByPhone(
+      session.tenantId,
+      session.channelAccountId,
+      "+79164735257",
+    );
+
+    expect(res.exists).toBe(true);
+    expect(res.userId).toBe("256269133");
+    expect(res.firstName).toBe("Станислав");
+    expect(res.lastName).toBe("Дьяков");
+    expect(res.phone).toBe("+79164735257");
   });
 });
