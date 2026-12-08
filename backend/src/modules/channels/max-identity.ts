@@ -1,4 +1,4 @@
-import { withTenant } from "../../db/client.js";
+import { withTenant, type TransactionClient } from "../../db/client.js";
 import { isBannedName, isFakeOrDummyPhone } from "../crm/channel-identity.js";
 import { isPlaceholderName } from "../crm/identity-resolution.js";
 
@@ -234,6 +234,93 @@ export function extractMaxIdentity(input: {
 }
 
 /**
+ * Привязывает MAX-идентификаторы (`messenger_id`, `messenger_name`, `max_chat_id`, `max_user_id`),
+ * гарантирует наличие записи `kind = 'max'` в `socials` и примиряет `enrichment.channels.max`
+ * в существующем кэше обогащения (не создавая `enrichment` с нуля).
+ */
+export async function bindMaxContactIdentityInTx(
+  tx: TransactionClient,
+  opts: {
+    tenantId: string;
+    contactId: string;
+    chatId: string;
+    userId?: string | null;
+    username?: string | null;
+    phone?: string | null;
+    socialValue?: string | null;
+    extraSets?: string[];
+    extraParams?: Array<string | null>;
+  },
+): Promise<void> {
+  const cleanChatId = opts.chatId.trim();
+  if (!cleanChatId) return;
+
+  const cleanUserId = opts.userId?.trim() || null;
+  const cleanUsername = opts.username?.replace(/^@/, "").trim() || null;
+  const cleanPhone = opts.phone?.trim() || null;
+  const resolvedSocialValue =
+    opts.socialValue?.trim() ||
+    (cleanUsername ? `@${cleanUsername}` : cleanPhone || cleanChatId);
+
+  const enrichmentMaxChannelJson = JSON.stringify({
+    exists: true,
+    userId: cleanUserId,
+    username: cleanUsername,
+    phone: cleanPhone,
+    error: null,
+  });
+
+  const params: Array<string | null> = [
+    cleanChatId,
+    opts.tenantId,
+    opts.contactId,
+    cleanUserId,
+    resolvedSocialValue,
+    enrichmentMaxChannelJson,
+    ...(opts.extraParams ?? []),
+  ];
+  const extraSql =
+    opts.extraSets && opts.extraSets.length > 0 ? `,\n           ${opts.extraSets.join(",\n           ")}` : "";
+
+  await tx.query(
+    `UPDATE contacts
+     SET messenger_id = COALESCE(messenger_id, $1),
+         messenger_name = COALESCE(messenger_name, 'Макс'),
+         socials = CASE
+           WHEN NOT EXISTS (
+             SELECT 1 FROM jsonb_array_elements(COALESCE(socials, '[]'::jsonb)) AS s
+             WHERE s->>'kind' = 'max'
+           )
+           THEN COALESCE(socials, '[]'::jsonb) || jsonb_build_array(jsonb_build_object('kind', 'max', 'value', $5::text))
+           ELSE socials
+         END,
+         custom_fields = CASE
+           WHEN jsonb_typeof(COALESCE(custom_fields, '{}'::jsonb)->'enrichment'->'channels') = 'object'
+           THEN jsonb_set(
+             jsonb_set(
+               jsonb_set(COALESCE(custom_fields, '{}'::jsonb), '{max_chat_id}', to_jsonb($1::text), true),
+               '{max_user_id}',
+               CASE WHEN $4::text IS NOT NULL THEN to_jsonb($4::text) ELSE COALESCE(custom_fields->'max_user_id', 'null'::jsonb) END,
+               true
+             ),
+             '{enrichment,channels,max}',
+             $6::jsonb,
+             true
+           )
+           ELSE jsonb_set(
+             jsonb_set(COALESCE(custom_fields, '{}'::jsonb), '{max_chat_id}', to_jsonb($1::text), true),
+             '{max_user_id}',
+             CASE WHEN $4::text IS NOT NULL THEN to_jsonb($4::text) ELSE COALESCE(custom_fields->'max_user_id', 'null'::jsonb) END,
+             true
+           )
+         END${extraSql},
+         updated_at = now()
+     WHERE tenant_id = $2 AND id = $3`,
+    params,
+  );
+}
+
+/**
  * Привязывает MAX-идентификаторы контакта (max_chat_id, max_user_id) и безопасно
  * дозаполняет только пустые телефон/ФИО из профиля MAX, не затрагивая уже заполненные поля.
  */
@@ -301,17 +388,13 @@ export async function syncMaxContactIdentityFromDialog(opts: {
       nextLast = identity.lastName;
     }
 
-    const params: Array<string | null> = [
-      opts.dialog.chatId,
-      opts.tenantId,
-      opts.contactId,
-      opts.dialog.userId ?? null,
-    ];
+    const baseParamCount = 6;
+    const extraParams: Array<string | null> = [];
     const extraSets: string[] = [];
 
     if (backfillPhone !== null) {
-      params.push(backfillPhone);
-      const idx = params.length;
+      extraParams.push(backfillPhone);
+      const idx = baseParamCount + extraParams.length;
       extraSets.push(
         `phone = CASE WHEN (phone IS NULL OR BTRIM(phone) = '') THEN $${idx} ELSE phone END`,
         `phone_calling_code = CASE WHEN (phone IS NULL OR BTRIM(phone) = '') THEN COALESCE(NULLIF(phone_calling_code, ''), '+7') ELSE phone_calling_code END`,
@@ -319,30 +402,24 @@ export async function syncMaxContactIdentityFromDialog(opts: {
       );
     }
     if (nextFirst !== null) {
-      params.push(nextFirst);
-      extraSets.push(`first_name = $${params.length}`);
+      extraParams.push(nextFirst);
+      extraSets.push(`first_name = $${baseParamCount + extraParams.length}`);
     }
     if (nextLast !== null) {
-      params.push(nextLast);
-      extraSets.push(`last_name = $${params.length}`);
+      extraParams.push(nextLast);
+      extraSets.push(`last_name = $${baseParamCount + extraParams.length}`);
     }
 
-    const extraSql = extraSets.length > 0 ? `,\n           ${extraSets.join(",\n           ")}` : "";
-
-    await tx.query(
-      `UPDATE contacts
-       SET messenger_id = COALESCE(messenger_id, $1),
-           messenger_name = COALESCE(messenger_name, 'Макс'),
-           custom_fields = jsonb_set(
-             jsonb_set(COALESCE(custom_fields, '{}'::jsonb), '{max_chat_id}', to_jsonb($1::text), true),
-             '{max_user_id}',
-             CASE WHEN $4::text IS NOT NULL THEN to_jsonb($4::text) ELSE COALESCE(custom_fields->'max_user_id', 'null'::jsonb) END,
-             true
-           )${extraSql},
-           updated_at = now()
-       WHERE tenant_id = $2 AND id = $3`,
-      params,
-    );
+    await bindMaxContactIdentityInTx(tx, {
+      tenantId: opts.tenantId,
+      contactId: opts.contactId,
+      chatId: opts.dialog.chatId,
+      userId: opts.dialog.userId ?? null,
+      username: opts.dialog.username ?? null,
+      phone: identity.phone || backfillPhone || currentPhone || null,
+      extraSets,
+      extraParams,
+    });
 
     if (nextFirst !== null || nextLast !== null) {
       const resolvedFull = `${nextFirst ?? currentFirst} ${nextLast ?? currentLast}`.trim();

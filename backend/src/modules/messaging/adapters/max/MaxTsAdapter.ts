@@ -1162,6 +1162,104 @@ export class MaxTsAdapter implements IMessagingAdapter {
     this.emitEvent(event);
   }
 
+  private isRawContactBot(raw: RawMaxContact): boolean {
+    return (
+      raw.isBot === true ||
+      Boolean(
+        raw.options?.some((o) => {
+          const v = typeof o === "string" ? o : (o?.value ?? "");
+          return v.toUpperCase().includes("BOT") && !v.toUpperCase().includes("ONEME");
+        }),
+      )
+    );
+  }
+
+  private findSessionContactByPhoneTail(
+    session: ActiveSession,
+    tail10: string,
+    phoneE164: string,
+  ): {
+    exists: true;
+    userId: string;
+    username?: string;
+    firstName?: string;
+    lastName?: string;
+    phone: string;
+    link?: string;
+  } | null {
+    for (const raw of session.contacts.values()) {
+      if (raw.id === undefined) continue;
+      const uid = asStrId(raw.id);
+      if (!uid || (session.selfUserId && uid === session.selfUserId)) continue;
+      if (this.isRawContactBot(raw)) continue;
+
+      const phoneCandidates: Array<string | number | undefined> = [
+        raw.phone,
+        ...(Array.isArray(raw.phones) ? raw.phones.map((p) => p?.number) : []),
+      ];
+      const matchedNormalized = phoneCandidates
+        .map((c) => normalizeMaxPhone(c, session.selfPhone))
+        .find((norm) => norm !== undefined && norm.replace(/\D/g, "").slice(-10) === tail10);
+
+      if (!matchedNormalized) continue;
+
+      const identity = extractMaxIdentity({
+        names: raw.names,
+        username: raw.username,
+        phone: matchedNormalized,
+        selfPhone: session.selfPhone,
+      });
+      return {
+        exists: true,
+        userId: uid,
+        username: raw.username,
+        firstName: identity.firstName,
+        lastName: identity.lastName,
+        phone: identity.phone ?? matchedNormalized ?? phoneE164,
+        link: raw.link,
+      };
+    }
+
+    for (const chat of session.chats.values()) {
+      const idNum = Number(chat.id);
+      if (!Number.isNaN(idNum) && idNum <= 0) continue;
+      const chatType = String(chat.type ?? "").toUpperCase();
+      if (chatType && chatType !== "DIALOG") continue;
+
+      const chatId = asStrId(chat.id);
+      let peerUserId = "";
+      if (chat.participants) {
+        peerUserId =
+          Object.keys(chat.participants).find((k) => k !== session.selfUserId && k !== "0") ?? "";
+      }
+      if (
+        !peerUserId &&
+        session.selfUserId &&
+        /^\d+$/.test(chatId) &&
+        /^\d+$/.test(session.selfUserId)
+      ) {
+        peerUserId = (BigInt(chatId) ^ BigInt(session.selfUserId)).toString();
+      }
+      if (!peerUserId || (session.selfUserId && peerUserId === session.selfUserId)) continue;
+
+      const cached = this.contactCache.get(`${session.channelAccountId}:${peerUserId}`);
+      if (!cached || cached.isBot || !cached.phone) continue;
+      if (cached.phone.replace(/\D/g, "").slice(-10) !== tail10) continue;
+
+      return {
+        exists: true,
+        userId: peerUserId,
+        username: cached.username,
+        firstName: cached.firstName,
+        lastName: cached.lastName,
+        phone: cached.phone,
+        link: cached.link,
+      };
+    }
+
+    return null;
+  }
+
   private async lookupContactInfo(
     session: ActiveSession,
     userId: string,
@@ -1211,14 +1309,7 @@ export class MaxTsAdapter implements IMessagingAdapter {
       phone: rawPhone !== undefined ? String(rawPhone) : undefined,
       selfPhone: session.selfPhone,
     });
-    const isBot =
-      rawContact.isBot === true ||
-      Boolean(
-        rawContact.options?.some((o) => {
-          const v = typeof o === "string" ? o : (o?.value ?? "");
-          return v.toUpperCase().includes("BOT") && !v.toUpperCase().includes("ONEME");
-        }),
-      );
+    const isBot = this.isRawContactBot(rawContact);
 
     const result = {
       firstName: identity.firstName,
@@ -1875,21 +1966,26 @@ export class MaxTsAdapter implements IMessagingAdapter {
     username?: string;
     firstName?: string;
     lastName?: string;
+    phone?: string;
     link?: string;
     error?: string;
   }> {
+    let session: ActiveSession | null = null;
+    let digits = "";
+    let phoneE164 = "";
     try {
-      const session = await this.getOrCreateSession(tenantId, channelAccountId);
-      const digits = phone.replace(/\D/g, "");
+      session = await this.getOrCreateSession(tenantId, channelAccountId);
+      digits = phone.replace(/\D/g, "");
       if (digits.length < 10) {
         return { exists: false, error: "Invalid phone number" };
       }
-      const phoneE164 =
+      phoneE164 =
         digits.length === 11 && digits.startsWith("8") ? `+7${digits.slice(1)}` : `+${digits}`;
       const res = await this.sendRpc(session, MaxOpcode.CONTACT_INFO_BY_PHONE, { phone: phoneE164 });
       const contact = res.contact as RawMaxContact | undefined;
       if (!contact?.id) {
-        return { exists: false };
+        const fallback = this.findSessionContactByPhoneTail(session, digits.slice(-10), phoneE164);
+        return fallback ?? { exists: false };
       }
       const identity = extractMaxIdentity({
         names: contact.names,
@@ -1903,9 +1999,14 @@ export class MaxTsAdapter implements IMessagingAdapter {
         username: contact.username,
         firstName: identity.firstName,
         lastName: identity.lastName,
+        phone: identity.phone ?? phoneE164,
         link: contact.link,
       };
     } catch (err) {
+      if (session && digits.length >= 10) {
+        const fallback = this.findSessionContactByPhoneTail(session, digits.slice(-10), phoneE164);
+        if (fallback) return fallback;
+      }
       if (err instanceof MaxProtocolError && err.code.includes("not.found")) {
         return { exists: false };
       }
@@ -2142,7 +2243,13 @@ export class MaxTsAdapter implements IMessagingAdapter {
   }
 
   private emitEvent(event: IncomingEvent): void {
-    this.emitEvent(event);
+    for (const handler of this.eventSubscribers) {
+      try {
+        handler(event);
+      } catch (err) {
+        console.error("[MaxTsAdapter] Error in event subscriber:", err);
+      }
+    }
   }
 
   /** Запрос нативной транскрибации аудио/видеосообщения средствами MAX (opcode 202). */

@@ -278,6 +278,7 @@ export async function syncMaxDialogHistory(opts: {
   channelAccountId: string;
   peerId: string;
   peerPhone?: string | null;
+  peerPhones?: string[];
   peerUserId?: string | null;
   senderName?: string;
   preloadedDialogs?: MaxPrivateDialogsResponse;
@@ -304,13 +305,23 @@ export async function syncMaxDialogHistory(opts: {
 
   if (!resp.ok || !Array.isArray(resp.dialogs)) return 0;
 
-  const cleanPhone = opts.peerPhone ? opts.peerPhone.replace(/\D/g, "") : "";
+  const candidateTail10s = Array.from(
+    new Set(
+      [opts.peerPhone, ...(opts.peerPhones ?? [])]
+        .map((raw) => (raw ? raw.replace(/\D/g, "") : ""))
+        .filter((d) => d.length >= 10)
+        .map((d) => d.slice(-10)),
+    ),
+  );
   const cleanPeerUserId = opts.peerUserId ? opts.peerUserId.trim() : "";
   const cleanPeerId = opts.peerId ? opts.peerId.trim() : "";
   const target = resp.dialogs.find((d) => {
     if (cleanPeerId && (d.chatId === cleanPeerId || d.userId === cleanPeerId)) return true;
     if (cleanPeerUserId && (d.userId === cleanPeerUserId || d.chatId === cleanPeerUserId)) return true;
-    if (cleanPhone.length >= 10 && d.phone && d.phone.replace(/\D/g, "").endsWith(cleanPhone.slice(-10))) return true;
+    if (candidateTail10s.length > 0 && d.phone) {
+      const dialogTail10 = d.phone.replace(/\D/g, "").slice(-10);
+      if (dialogTail10.length === 10 && candidateTail10s.includes(dialogTail10)) return true;
+    }
     return false;
   });
 

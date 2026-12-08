@@ -33,11 +33,30 @@ interface CrmContactForSync {
   first_name: string | null;
   last_name: string | null;
   phone: string | null;
+  additional_phones?: Array<{ number?: string }> | null;
   telegram_chat_id: string | number | null;
   telegram_username: string | null;
   messenger_id: string | null;
   socials: Array<{ kind?: string; value?: string }> | null;
   custom_fields: Record<string, unknown> | null;
+}
+
+function collectContactSyncPhones(
+  primaryPhone?: string | null,
+  additionalPhones?: Array<{ number?: string }> | null,
+): string[] {
+  const result: string[] = [];
+  if (typeof primaryPhone === "string" && primaryPhone.trim()) {
+    result.push(primaryPhone.trim());
+  }
+  if (Array.isArray(additionalPhones)) {
+    for (const entry of additionalPhones) {
+      if (typeof entry?.number === "string" && entry.number.trim()) {
+        result.push(entry.number.trim());
+      }
+    }
+  }
+  return result;
 }
 
 const SYNC_SUPPORTED_CHANNELS = new Set<string>(["max", "telegram", "whatsapp"]);
@@ -291,12 +310,13 @@ export async function runChannelHistorySync(data: ChannelHistorySyncJobData): Pr
 
   const contacts = await runWithTenantContext(tenantId, () =>
     query<CrmContactForSync>(
-      `SELECT id, first_name, last_name, phone, telegram_chat_id, telegram_username,
+      `SELECT id, first_name, last_name, phone, additional_phones, telegram_chat_id, telegram_username,
               messenger_id, socials, custom_fields
        FROM contacts
        WHERE tenant_id = $1 AND deleted_at IS NULL
          AND (
            (phone IS NOT NULL AND phone <> '')
+           OR (additional_phones IS NOT NULL AND jsonb_array_length(additional_phones) > 0)
            OR telegram_chat_id IS NOT NULL
            OR (telegram_username IS NOT NULL AND telegram_username <> '')
            OR (messenger_id IS NOT NULL AND messenger_id <> '')
@@ -358,14 +378,20 @@ export async function runChannelHistorySync(data: ChannelHistorySyncJobData): Pr
           const maxChatId = typeof cf.max_chat_id === "string" ? cf.max_chat_id.trim() : "";
           const maxUserId = typeof cf.max_user_id === "string" ? cf.max_user_id.trim() : "";
           const maxSocial = contact.socials?.find((s) => s.kind === "max")?.value?.trim() ?? "";
-          const p10 = digitsLast10(contact.phone);
+          const candidatePhones = collectContactSyncPhones(contact.phone, contact.additional_phones);
+          const phoneDialogMatch = candidatePhones
+            .map((p) => {
+              const tail10 = digitsLast10(p);
+              return tail10 ? byPhone10.get(tail10) : undefined;
+            })
+            .find((d) => d !== undefined);
 
           const dialog =
             (maxChatId ? byChatOrUser.get(maxChatId) : undefined) ??
             (maxUserId ? byChatOrUser.get(maxUserId) : undefined) ??
             (contact.messenger_id ? byChatOrUser.get(contact.messenger_id.trim()) : undefined) ??
             (maxSocial ? byChatOrUser.get(maxSocial) : undefined) ??
-            (p10 ? byPhone10.get(p10) : undefined);
+            phoneDialogMatch;
 
           if (dialog && Array.isArray(dialog.messages) && dialog.messages.length > 0) {
             try {
@@ -393,6 +419,7 @@ export async function runChannelHistorySync(data: ChannelHistorySyncJobData): Pr
                   channelAccountId,
                   peerId: dialog.chatId,
                   peerPhone: contact.phone,
+                  peerPhones: candidatePhones,
                   peerUserId: dialog.userId ?? (maxUserId || null),
                   senderName: contactDisplayName(contact),
                   preloadedDialogs: dialogsResp,

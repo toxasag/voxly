@@ -11,6 +11,25 @@
 - Внешний домен: https://getvoxly.com / https://vibecode.team-big.ru/.
 - Интеграции: Telegram bot / user api, CRM deals & contacts pipeline.
 
+## 2026-12-08: Определение MAX у контактов с несколькими телефонами и активной перепиской (+ P0-фикс `MaxTsAdapter.emitEvent`)
+- **Root Cause (подтверждено на карточке `5ffeb718-8549-4573-a584-c633a32c3df2` тенанта `remtoua` и в логах `getvoxly-backend-1`):**
+  1. У контакта `5ffeb718` уже были `messenger_id = '7125608'`, `messenger_name = 'Макс'`, `custom_fields.max_chat_id = '7125608'`, `custom_fields.max_user_id = '256269133'` и реальная переписка MAX в сделке `6d82d599` (аккаунт `021eb35f`), но `socials` оставался `[]`, а `custom_fields.enrichment` хранил устаревший кэш `2026-12-03` (`channels.max.exists = false` без `checked_phones`).
+  2. `MaxTsAdapter.emitEvent` (`backend/src/modules/messaging/adapters/max/MaxTsAdapter.ts`) содержал бесконечную рекурсию (`this.emitEvent(event)` вместо рассылки в `this.eventSubscribers`), что роняло `getvoxly-backend-1` с `RangeError: Maximum call stack size exceeded` при каждом входящем MAX-событии.
+  3. `MaxTsAdapter.lookupProfileByPhone` при privacy-ответе `not.found` не искал контакт в `session.contacts` / `session.chats` (`contactCache`).
+  4. `CrmEnrichmentService.defaultMaxProvider` выходил на первом же подключённом MAX-аккаунте при `{ exists: false }`, не опрашивая остальные аккаунты тенанта; `skipIfAlreadyChecked` пропускал проверку даже при появлении новых номеров (отсутствующих в `checked_phones`) или наличии `max_user_id`/`max_chat_id` при `enrichment.channels.max.exists !== true`.
+  5. `syncMaxContactIdentityFromDialog` и `CrmPipelineService` (`processIncoming` / `processNativeOutbound`) привязывали `max_chat_id`/`max_user_id`, не примиряя `enrichment.channels.max` и (в ветке outbound fallback) не добавляя `socials` с `kind = 'max'`.
+  6. `channel-history-sync.service.ts`, `syncMaxDialogHistory` и `DealMessagingService.getContactSendFromOptions` не учитывали `additional_phones` и `max_user_id`/`max_chat_id` контакта.
+  7. `ContactCard.tsx` в блоке «Мессенджеры и профиль» не учитывал `max_user_id` и выводил `"Макс: Макс"`.
+- **Что изменено:**
+  - `backend/src/modules/messaging/adapters/max/MaxTsAdapter.ts`: исправлен `emitEvent` (итерация по `this.eventSubscribers` с `try/catch`); добавлен fallback `findSessionContactByPhoneTail` в `lookupProfileByPhone` с фильтрацией `selfUserId` и ботов (`isRawContactBot`).
+  - `backend/src/modules/crm/enrichment.service.ts`: `defaultMaxProvider` перебирает все активные MAX-аккаунты до первого `exists: true`; `skipIfAlreadyChecked` перепроверяет при непроверенных телефонах или неподтверждённом `max` с `max_user_id`/`max_chat_id`; при обновлении `custom_fields` сохраняется `max_user_id` и защищается подтверждённый `max` при транзиентной ошибке.
+  - `backend/src/modules/channels/max-identity.ts` и `backend/src/modules/crm/crm-pipeline.service.ts`: выделен общий helper `bindMaxContactIdentityInTx` (обновляет `messenger_id`, `messenger_name`, `socials` с `kind = 'max'`, `max_chat_id`, `max_user_id` и примиряет существующий `enrichment.channels.max`).
+  - `backend/src/modules/channels/channel-history-sync.service.ts`, `backend/src/modules/channels/max-integration.routes.ts`, `backend/src/modules/crm/deals/deal-messaging.service.ts`: добавлен учёт `additional_phones`, `max_user_id` и `max_chat_id` при матчинге диалогов и проверке `send-from-options`.
+  - `frontend/src/components/crm/contacts/ContactCard.tsx`: добавлен учёт `customFields?.max_user_id` и нормализована подпись бейджа `Макс:`.
+  - `backend/src/tests/max-adapter-fixes.test.ts`, `backend/src/tests/crm-enrichment.test.ts`, `backend/src/tests/channel-history-sync.test.ts`: добавлены unit-тесты на все исправленные ветки.
+- **Где ещё используется:** `CrmEnrichmentService`, `CrmPipelineService`, `MaxTsAdapter`, `DealMessagingService`, `channel-history-sync.service.ts`, `ContactCard`.
+- **Статус:** исправления и тесты закоммичены и влиты в ветку `vtm/v-servise-https-remtoua`; записи 2026-12-08 про MAX и про синхронизацию имени клиента с нарядами сведены в этом файле без потерь. Деплой на прод не выполнен: нет подтверждения `GETVOXLY_RESTORE_VERIFIED` (restore rehearsal на отдельном стенде).
+
 ## 2026-12-08: Синхронизация имени клиента между карточкой контакта CRM и нарядами (`repair_orders`)
 - **Root Cause (подтверждено в БД прода на наряде `a5e4699b-ce88-4aab-9048-7b48e9ee32b6` / `№0061` и контакте `25a84f39-1dd8-4267-a496-2605c3405609`):**
   1. `repair_orders` хранит денормализованную колонку `customer_name`, а `ContactsService.update()`, `CrmEnrichmentService.enrichContact()`, `ContactDedupeService.mergeContacts()` (ранее вообще не перепривязывавший `repair_orders.customer_id`), `CrmPipelineService` и `leads.routes.ts` обновляли только `contacts` без синхронизации `repair_orders.customer_name`.
