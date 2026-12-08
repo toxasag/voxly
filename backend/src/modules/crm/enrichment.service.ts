@@ -5,6 +5,10 @@ import { WhatsappEvolutionService } from "../channels/whatsapp-evolution.service
 import { resolveTelegramPhone } from "../channels/outbound-registry.js";
 import { isPlaceholderName, parseNameFromTelegramUsername, cleanContactDisplayName } from "./identity-resolution.js";
 import { isFakeOrDummyPhone } from "./channel-identity.js";
+import {
+  formatContactFullName,
+  syncRepairOrdersFromContactInTx,
+} from "../../lib/contact-name.js";
 
 // ---------------------------------------------------------------------------
 // Автоматическое кросс-канальное обогащение контактов по номеру телефона (4.2).
@@ -148,6 +152,7 @@ export class CrmEnrichmentService {
       id: string;
       first_name: string;
       last_name: string | null;
+      middle_name?: string | null;
       phone: string;
       additional_phones?: ContactPhoneJson[] | null;
       telegram_username: string | null;
@@ -157,7 +162,7 @@ export class CrmEnrichmentService {
       messenger_id?: string | null;
       custom_fields?: Record<string, unknown> | null;
     }>(
-      `SELECT id, first_name, last_name, phone, additional_phones, telegram_username,
+      `SELECT id, first_name, last_name, middle_name, phone, additional_phones, telegram_username,
               telegram_chat_id::text, whatsapp, socials, messenger_id, custom_fields
        FROM contacts
        WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL`,
@@ -542,6 +547,20 @@ export class CrmEnrichmentService {
                AND (title ILIKE 'Заявка от Клиент%' OR title ILIKE 'Заявка от Посетитель%' OR title ILIKE 'Заявка от +%' OR title ILIKE 'Заявка от Отладчик%' OR title ILIKE 'Заявка от Без имени%')`,
             [resolvedFullName, contactId, tenantId],
           );
+        }
+
+        if (enrichedFields.includes("name") || resolvedMaxPhone !== null) {
+          await syncRepairOrdersFromContactInTx(tx, tenantId, contactId, {
+            fullName: enrichedFields.includes("name")
+              ? formatContactFullName({
+                  firstName: updatedFirstName,
+                  lastName: updatedLastName,
+                  middleName: contact.middle_name ?? "",
+                })
+              : undefined,
+            phone: resolvedMaxPhone ?? undefined,
+            previousPhone: contact.phone ?? "",
+          });
         }
       });
     }

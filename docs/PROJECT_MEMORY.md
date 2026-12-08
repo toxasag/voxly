@@ -30,6 +30,22 @@
 - **Где ещё используется:** `CrmEnrichmentService`, `CrmPipelineService`, `MaxTsAdapter`, `DealMessagingService`, `channel-history-sync.service.ts`, `ContactCard`.
 - **Статус:** исправления и тесты подготовлены локально в worktree (без деплоя и без `git commit`).
 
+## 2026-12-08: Синхронизация имени клиента между карточкой контакта CRM и нарядами (`repair_orders`)
+- **Root Cause (подтверждено в БД прода на наряде `a5e4699b-ce88-4aab-9048-7b48e9ee32b6` / `№0061` и контакте `25a84f39-1dd8-4267-a496-2605c3405609`):**
+  1. `repair_orders` хранит денормализованную колонку `customer_name`, а `ContactsService.update()`, `CrmEnrichmentService.enrichContact()`, `ContactDedupeService.mergeContacts()` (ранее вообще не перепривязывавший `repair_orders.customer_id`), `CrmPipelineService` и `leads.routes.ts` обновляли только `contacts` без синхронизации `repair_orders.customer_name`.
+  2. `RepairsService.get()`, `list()`, `buildRepairsWhereClause()`, `searchEquipmentBySerial()`, `getDealActs()`, `PrintTemplatesService.renderForOrder()`, `InvoicesService.fromRepair()`/`fromRepairOrders()`, `FinanceService.batchPayment()` читали `ro.customer_name` напрямую, даже когда `LEFT JOIN contacts` уже присутствовал.
+  3. `RepairsService.update()` собирал ФИО при смене `customer_id` в порядке `first_name last_name` (без `middle_name`), расходясь с каноническим порядком «Фамилия Имя Отчество» (`contactFullName`), и не синхронизировал `middle_name`/остальные наряды клиента при правке имени из наряда.
+  4. На фронтенде `useUpdateContact()`, `useMergeContacts()`, `useEnrichContact()`, `useDeleteContact()` не инвалидировали `["repairs"]`, `["deals"]`, `["inbox"]`, `["finance"]`, `["crm-chat"]`, `["tasks"]` (плюс битые ключи `["crm", "deals"]`/`["crm", "tasks"]` в `useMergeContacts`), а `useUpdateRepair()` не инвалидировал `["contacts"]`.
+- **Что изменено:**
+  1. `backend/src/lib/contact-name.ts`: общий хелпер `formatContactFullName`, `liveContactFullNameSql`, `parseFullNameToContactParts`, `syncRepairOrdersFromContactInTx`.
+  2. Write-sync в `repair_orders` (`WHERE tenant_id = $1 AND customer_id = $2`): `ContactsService.update` (имя и безопасная синхронизация `customer_phone`), `ContactDedupeService.mergeContacts` (перепривязка `repair_orders.customer_id` + `customer_name`), `CrmEnrichmentService.enrichContact`, `CrmPipelineService` (авто-обогащение имени), `leads.routes.ts`.
+  3. Live read (`LEFT JOIN contacts ... AND deleted_at IS NULL` + `liveContactFullNameSql`): `RepairsService` (`get`, `list`, `buildRepairsWhereClause`, `resolveRepairTargetIds`, `searchEquipmentBySerial`, `getDealActs`, `update`), `PrintTemplatesService.renderForOrder`, `InvoicesService.fromRepair`/`fromRepairOrders`, `FinanceService.batchPayment`.
+  4. Миграция backfill `backend/src/db/migrations/0148_sync_repair_orders_customer_name_from_contacts.sql`.
+  5. Инвалидация кэша TanStack Query в `frontend/src/lib/api/use-contacts.ts` и `frontend/src/lib/api/use-repairs.ts`.
+  6. Тесты: `backend/src/tests/contact-repair-name-sync.test.ts`, обновлены `crm-enrichment.test.ts` и `crm-dedupe.test.ts`.
+- **Где ещё используется (Blast Radius):** таблица/карточка нарядов, поиск и сортировка нарядов, печатные формы актов/договоров, создание счетов по актам, пакетная оплата нарядов, слияние дубликатов контактов, кросс-канальное обогащение и входящий pipeline.
+- **Осталось:** для исправления существующих строк в БД (7 нарядов у `remtoua` / 6 с несовпадением ФИО по платформе) нужен деплой бэкенда/фронтенда и применение миграции `0148_sync_repair_orders_customer_name_from_contacts.sql`.
+
 ## 2026-12-04: Комплексный аудит и исправление мобильной версии GETVOXLY (Волны 1 + 2 + 3)
 - **Root Cause (выявлено в Playwright на 390×844 / 375×812 на `getvoxly.ru` и `remtoua.getvoxly.ru`):**
   1. `Hero.tsx` содержал неразрывные пробелы `&nbsp;` и `text-4xl`, из-за чего `<h1>` растягивался до `417px` и обрезался по краям на 375/390px; CTA в `Hero.tsx`/`Pricing.tsx` вели на `/login` вместо `/register`, а тариф «Бизнес» не имел знака `₽`.
