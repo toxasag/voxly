@@ -107,6 +107,17 @@ function normalizePhoneDigits(raw: string): string {
 
 // isPlaceholderName импортирован из identity-resolution.js со строгой проверкой шаблонов («Клиент +7...», «Посетитель сайта...»)
 
+/** Совпадение имён с учётом кратких форм («Стас» / «Станислав»): равенство или общий префикс от 3 символов. */
+function firstNamesCompatible(a: string, b: string): boolean {
+  const x = a.trim().toLowerCase();
+  const y = b.trim().toLowerCase();
+  if (x === y) return true;
+  const limit = Math.min(x.length, y.length);
+  let common = 0;
+  while (common < limit && x[common] === y[common]) common += 1;
+  return common >= 3;
+}
+
 export class CrmEnrichmentService {
   private providers: CrossChannelProviders;
 
@@ -480,7 +491,7 @@ export class CrmEnrichmentService {
       const cleanedMax = cleanContactDisplayName(`${maxRes.firstName || ""} ${maxRes.lastName}`.trim());
       if (
         cleanedMax?.lastName &&
-        (!cleanedMax.firstName || !updatedFirstName || cleanedMax.firstName.toLowerCase() === updatedFirstName.trim().toLowerCase())
+        (!cleanedMax.firstName || !updatedFirstName || firstNamesCompatible(cleanedMax.firstName, updatedFirstName))
       ) {
         updatedLastName = cleanedMax.lastName;
         enrichedFields.push("name");

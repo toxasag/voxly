@@ -216,7 +216,8 @@ describe("RepairsService live contact name queries", () => {
     const tenantId = "tenant-1";
     const orderId = "order-1";
 
-    mockQueryOne.mockResolvedValueOnce(null);
+    // 1) recalculateRepairPaymentStatus() читает наряд, 2) сам SELECT в get()
+    mockQueryOne.mockResolvedValueOnce(null).mockResolvedValueOnce(null);
     await repairsService.get(tenantId, orderId);
 
     const getQueryCall = mockQueryOne.mock.calls.find(
