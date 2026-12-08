@@ -229,38 +229,38 @@ export function WebchatManagementView({
                 className="flex flex-col justify-between rounded-xl border border-[#e5e5e5] bg-white p-5 shadow-2xs transition-all hover:border-[#cccccc]"
               >
                 <div>
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="flex items-center gap-3">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="flex min-w-0 flex-1 items-center gap-3">
                       <div
                         className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-white font-bold"
                         style={{ backgroundColor: accent }}
                       >
                         <Globe className="h-5 w-5" />
                       </div>
-                      <div>
-                        <div className="flex items-center gap-2">
-                          <h3 className="font-semibold text-[#111111]">{acc.label}</h3>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="truncate font-semibold text-[#111111]">{acc.label}</h3>
                           {Boolean(acc.credentials?.locale === "en" || acc.credentials?.language === "en") ? (
-                            <span className="inline-flex items-center gap-1 rounded-[4px] border border-blue-200 bg-blue-50 px-1.5 py-0.5 text-[10px] font-medium text-blue-700">
+                            <span className="inline-flex shrink-0 items-center gap-1 rounded-[4px] border border-blue-200 bg-blue-50 px-1.5 py-0.5 text-[10px] font-medium text-blue-700">
                               🇬🇧 EN
                             </span>
                           ) : (
-                            <span className="inline-flex items-center gap-1 rounded-[4px] border border-[#e5e5e5] bg-[#fafafa] px-1.5 py-0.5 text-[10px] font-medium text-[#666666]">
+                            <span className="inline-flex shrink-0 items-center gap-1 rounded-[4px] border border-[#e5e5e5] bg-[#fafafa] px-1.5 py-0.5 text-[10px] font-medium text-[#666666]">
                               🇷🇺 RU
                             </span>
                           )}
                         </div>
-                        <p className="flex items-center gap-1.5 text-xs text-[#666666]">
-                          <span>{acc.externalId}</span>
+                        <p className="flex flex-wrap items-center gap-1.5 text-xs text-[#666666]">
+                          <span className="break-all">{acc.externalId}</span>
                           <span
                             className={cn(
-                              "inline-block h-1.5 w-1.5 rounded-full",
+                              "inline-block h-1.5 w-1.5 shrink-0 rounded-full",
                               acc.status === "disabled" ? "bg-slate-400" : "bg-emerald-500",
                             )}
                           />
                           <span
                             className={cn(
-                              "font-medium",
+                              "font-medium shrink-0",
                               acc.status === "disabled" ? "text-[#888888]" : "text-emerald-700",
                             )}
                           >
@@ -270,7 +270,7 @@ export function WebchatManagementView({
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-2">
+                    <div className="flex shrink-0 items-center gap-2">
                       <div
                         className="flex items-center"
                         title={

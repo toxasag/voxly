@@ -84,10 +84,21 @@ export interface IncomingEvent {
   tenantId: string;
   channelAccountId: string;
   channel: "max" | "telegram" | "whatsapp" | "webchat";
-  eventType: "message" | "delivery_status" | "typing" | "presence";
+  eventType:
+    | "message"
+    | "delivery_status"
+    | "typing"
+    | "presence"
+    | "message_deleted"
+    | "transcription"
+    | "reaction";
   chatId: string;
   message?: NormalizedMessage;
   status?: "sent" | "delivered" | "read" | "failed";
+  deletedMessageIds?: string[];
+  deletedRange?: { startTime: number; endTime: number };
+  transcription?: { messageId: string; mediaId: string; text: string; status: number };
+  reaction?: { messageId: string; reactions?: Record<string, unknown> };
   timestamp: number;
 }
 

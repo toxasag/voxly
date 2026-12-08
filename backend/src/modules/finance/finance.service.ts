@@ -17,6 +17,7 @@ import {
 } from "./finance.types.js";
 import { query, queryOne, withTenant, type SqlParam, type TransactionClient } from "../../db/client.js";
 import { NotFoundError, ValidationError } from "../../plugins/errorHandler.js";
+import { liveContactFullNameSql } from "../../lib/contact-name.js";
 import { dealsService } from "../crm/deals/deals.service.js";
 import {
   appendExcludedIdsCondition,
@@ -1282,9 +1283,12 @@ export class FinanceService {
         estimated_cost: string | number;
         final_cost: string | number | null;
       }>(
-        `SELECT id, ticket_number, deal_id, customer_name, customer_phone, estimated_cost, final_cost
-         FROM repair_orders
-         WHERE tenant_id = $1 AND id = ANY($2) AND deleted_at IS NULL`,
+        `SELECT ro.id, ro.ticket_number, ro.deal_id,
+                ${liveContactFullNameSql("ct", "ro.customer_name")} AS customer_name,
+                ro.customer_phone, ro.estimated_cost, ro.final_cost
+         FROM repair_orders ro
+         LEFT JOIN contacts ct ON ct.id = ro.customer_id AND ct.tenant_id = ro.tenant_id AND ct.deleted_at IS NULL
+         WHERE ro.tenant_id = $1 AND ro.id = ANY($2) AND ro.deleted_at IS NULL`,
         [tenantId, payload.repair_order_ids],
       );
 

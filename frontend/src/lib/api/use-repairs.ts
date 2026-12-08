@@ -951,6 +951,7 @@ export function useUpdateRepair(): UseMutationResult<RepairOrderDTO, ApiClientEr
       void queryClient.invalidateQueries({ queryKey: repairKeys.all });
       void queryClient.invalidateQueries({ queryKey: repairKeys.detail(order.id) });
       void queryClient.invalidateQueries({ queryKey: ["deals"] });
+      void queryClient.invalidateQueries({ queryKey: ["contacts"] });
       if (order.customerId) {
         void queryClient.invalidateQueries({ queryKey: ["contacts", order.customerId, "deals-history"] });
       }
@@ -989,6 +990,7 @@ export function useChangeRepairStatus(): UseMutationResult<RepairOrderDTO, ApiCl
       void queryClient.invalidateQueries({ queryKey: repairKeys.all });
       void queryClient.invalidateQueries({ queryKey: repairKeys.detail(order.id) });
       void queryClient.invalidateQueries({ queryKey: ["deals"] });
+      void queryClient.invalidateQueries({ queryKey: ["contacts"] });
       if (order.customerId) {
         void queryClient.invalidateQueries({ queryKey: ["contacts", order.customerId, "deals-history"] });
       }
@@ -1018,6 +1020,7 @@ export function useUpdateRepairPaymentStatus(): UseMutationResult<
       void queryClient.invalidateQueries({ queryKey: repairKeys.all });
       void queryClient.invalidateQueries({ queryKey: repairKeys.detail(order.id) });
       void queryClient.invalidateQueries({ queryKey: ["deals"] });
+      void queryClient.invalidateQueries({ queryKey: ["contacts"] });
       if (order.customerId) {
         void queryClient.invalidateQueries({ queryKey: ["contacts", order.customerId, "deals-history"] });
       }

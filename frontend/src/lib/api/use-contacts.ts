@@ -241,6 +241,12 @@ export function useUpdateContact(): UseMutationResult<
     onSuccess: (contact) => {
       queryClient.setQueryData(contactKeys.detail(contact.id), contact);
       void queryClient.invalidateQueries({ queryKey: contactKeys.all });
+      void queryClient.invalidateQueries({ queryKey: ["repairs"] });
+      void queryClient.invalidateQueries({ queryKey: ["deals"] });
+      void queryClient.invalidateQueries({ queryKey: ["inbox"] });
+      void queryClient.invalidateQueries({ queryKey: ["finance"] });
+      void queryClient.invalidateQueries({ queryKey: ["crm-chat"] });
+      void queryClient.invalidateQueries({ queryKey: ["tasks"] });
     },
   });
 }
@@ -276,6 +282,8 @@ export function useDeleteContact(): UseMutationResult<
     onSuccess: (result) => {
       queryClient.removeQueries({ queryKey: contactKeys.detail(result.id) });
       void queryClient.invalidateQueries({ queryKey: contactKeys.all });
+      void queryClient.invalidateQueries({ queryKey: ["repairs"] });
+      void queryClient.invalidateQueries({ queryKey: ["deals"] });
     },
   });
 }
@@ -346,8 +354,12 @@ export function useMergeContacts(): UseMutationResult<
       }
       void queryClient.invalidateQueries({ queryKey: contactKeys.detail(result.primaryContactId) });
       void queryClient.invalidateQueries({ queryKey: contactKeys.all });
-      void queryClient.invalidateQueries({ queryKey: ["crm", "deals"] });
-      void queryClient.invalidateQueries({ queryKey: ["crm", "tasks"] });
+      void queryClient.invalidateQueries({ queryKey: ["repairs"] });
+      void queryClient.invalidateQueries({ queryKey: ["deals"] });
+      void queryClient.invalidateQueries({ queryKey: ["tasks"] });
+      void queryClient.invalidateQueries({ queryKey: ["inbox"] });
+      void queryClient.invalidateQueries({ queryKey: ["finance"] });
+      void queryClient.invalidateQueries({ queryKey: ["crm-chat"] });
     },
   });
 }
@@ -412,6 +424,9 @@ export function useEnrichContact(): UseMutationResult<
     onSuccess: (_, contactId) => {
       void queryClient.invalidateQueries({ queryKey: contactKeys.all });
       void queryClient.invalidateQueries({ queryKey: contactKeys.detail(contactId) });
+      void queryClient.invalidateQueries({ queryKey: ["repairs"] });
+      void queryClient.invalidateQueries({ queryKey: ["deals"] });
+      void queryClient.invalidateQueries({ queryKey: ["inbox"] });
     },
   });
 }

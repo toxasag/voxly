@@ -422,6 +422,7 @@ export interface AdminLlmProviderDTO {
   baseUrl: string;
   apiKeysCount: number;
   maskedKeys: string[];
+  keyFingerprints?: string[];
   chatModel: string;
   embeddingModel: string;
   isActive: boolean;
@@ -434,6 +435,7 @@ export interface AdminLlmProviderPayload {
   providerType: LlmProviderType;
   baseUrl: string;
   apiKeys?: string[];
+  keyFingerprints?: (string | null)[];
   chatModel: string;
   embeddingModel: string;
   isActive: boolean;
@@ -517,7 +519,8 @@ export interface LlmModelItem {
 export interface LlmKeyVerifyResult {
   index: number;
   maskedKey: string;
-  status: "valid" | "invalid" | "pending_activation";
+  fingerprint?: string;
+  status: "valid" | "invalid" | "pending_activation" | "rate_limited";
   statusCode?: number;
   message: string;
   modelsCount?: number;
@@ -532,6 +535,7 @@ export interface VerifyLlmKeysResponse {
     valid: number;
     invalid: number;
     pendingActivation?: number;
+    rateLimited?: number;
   };
   results: LlmKeyVerifyResult[];
   models?: LlmModelItem[];
@@ -581,7 +585,12 @@ export function useFetchLlmModels(): UseMutationResult<
 export function useVerifyLlmKeys(): UseMutationResult<
   VerifyLlmKeysResponse,
   ApiClientError,
-  { baseUrl?: string; providerId?: string; keys?: string[] }
+  {
+    baseUrl?: string;
+    providerId?: string;
+    keys?: string[];
+    keyFingerprints?: (string | null)[];
+  }
 > {
   return useMutation({
     mutationFn: async (payload) =>
@@ -614,8 +623,11 @@ export function useVerifySingleGeminiKey(): UseMutationResult<
           modelsCount?: number;
         }>("/api/integrations/gemini/verify", payload)
       ).data,
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["admin", "integrations", "config"] });
+    onSuccess: (_data, variables) => {
+      // Не сбрасываем локальный несохранённый пул, если проверка запущена с save=false
+      if (variables.save) {
+        void queryClient.invalidateQueries({ queryKey: ["admin", "integrations", "config"] });
+      }
       void queryClient.invalidateQueries({ queryKey: ["ai", "models"] });
       void queryClient.invalidateQueries({ queryKey: ["ai-bots"] });
       void queryClient.invalidateQueries({ queryKey: ["tenant", "integrations"] });
@@ -648,25 +660,62 @@ export function useCheckLlmModelHealth(): UseMutationResult<
   });
 }
 
+export interface RemoveInvalidLlmKeysPayload {
+  providerId: string;
+  invalidKeys: string[];
+  invalidFingerprints?: string[];
+  invalidIndices?: number[];
+}
+
+export interface RemoveInvalidLlmKeysResponse {
+  success: boolean;
+  removedCount: number;
+  remainingCount?: number;
+  remainingMaskedKeys?: string[];
+  remainingKeyFingerprints?: string[];
+}
+
 export function useRemoveInvalidLlmKeys(): UseMutationResult<
-  { success: boolean; removedCount: number },
+  RemoveInvalidLlmKeysResponse,
   ApiClientError,
-  { providerId: string; invalidKeys: string[] }
+  RemoveInvalidLlmKeysPayload
 > {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async (payload) =>
       (
-        await apiClient.post<{ success: boolean; removedCount: number }>(
+        await apiClient.post<RemoveInvalidLlmKeysResponse>(
           "/api/v1/admin/integrations/llm/remove-invalid-keys",
           payload,
         )
       ).data,
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["admin", "integrations", "config"] });
+    onSuccess: (data, variables) => {
+      // Обновляем кэш конфигурации точечно без слепого refetch, чтобы не терять локальные статусы и несохранённые ключи
+      if (Array.isArray(data.remainingMaskedKeys)) {
+        queryClient.setQueryData<AdminIntegrationsConfigDTO>(
+          ["admin", "integrations", "config"],
+          (prev) => {
+            if (!prev) return prev;
+            return {
+              ...prev,
+              llmProviders: prev.llmProviders.map((prov) =>
+                prov.id === variables.providerId
+                  ? {
+                      ...prov,
+                      apiKeysCount: data.remainingMaskedKeys?.length ?? prov.apiKeysCount,
+                      maskedKeys: data.remainingMaskedKeys ?? prov.maskedKeys,
+                      keyFingerprints: data.remainingKeyFingerprints ?? prov.keyFingerprints,
+                    }
+                  : prov,
+              ),
+            };
+          },
+        );
+      }
       void queryClient.invalidateQueries({ queryKey: ["ai", "models"] });
       void queryClient.invalidateQueries({ queryKey: ["ai-bots"] });
       void queryClient.invalidateQueries({ queryKey: ["tenant", "integrations"] });
+      void queryClient.invalidateQueries({ queryKey: ["ai-agent", "providers"] });
     },
   });
 }

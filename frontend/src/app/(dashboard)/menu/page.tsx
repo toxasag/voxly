@@ -6,8 +6,6 @@ import {
   Check,
   Loader2,
   LogOut,
-  Plug,
-  PlusCircle,
   ShieldCheck,
   Building2,
   ArrowRight,
@@ -21,12 +19,13 @@ import { useTenantModules } from "@/lib/api/use-tenant-modules";
 import { useProfile } from "@/lib/api/use-profile";
 import { userInitials } from "@/lib/api/use-tenant-users";
 import { Logo } from "@/components/brand";
-import { CreateTenantDialog } from "@/components/partner/CreateTenantDialog";
 import {
+  INBOX_NAV,
   PLATFORM_NAV,
   TENANT_MENU,
   visibleChannelNav,
   visibleMainNav,
+  visibleMarketingNav,
   type NavItem,
 } from "@/lib/navigation/nav-items";
 
@@ -87,10 +86,15 @@ export default function MenuPage() {
   // в общем модуле.
   const permissions = user?.permissions ?? null;
 
-  const mainNav = visibleMainNav(installedSlugs, permissions);
+  const mainNav = useMemo(() => {
+    const base = visibleMainNav(installedSlugs, permissions);
+    const panel = base[0];
+    const rest = base.slice(1);
+    return panel ? [panel, INBOX_NAV, ...rest] : [INBOX_NAV, ...base];
+  }, [installedSlugs, permissions]);
+  const marketingNav = visibleMarketingNav(installedSlugs, permissions);
   const channelNav = visibleChannelNav(installedSlugs, permissions);
   const isPlatformOwner = user?.platform_role === "platform_owner";
-  const [createTenantOpen, setCreateTenantOpen] = useState(false);
   const [switchingSlug, setSwitchingSlug] = useState<string | null>(null);
 
   const { data: workspacesData } = useWorkspaces();
@@ -151,13 +155,6 @@ export default function MenuPage() {
       setSwitchingSlug(null);
     }
   };
-
-  const canCreateTenant =
-    user?.role === "partner" ||
-    user?.role === "owner" ||
-    user?.role === "admin" ||
-    user?.platform_role === "platform_owner" ||
-    Boolean(user?.permissions?.has("tenant:admin"));
 
   const displayName = profile?.name ?? user?.name ?? "";
   const displayEmail = profile?.email ?? user?.email ?? "";
@@ -246,6 +243,8 @@ export default function MenuPage() {
 
       <NavSection title="Рабочее пространство" items={mainNav} />
 
+      {marketingNav.length > 0 && <NavSection title="Маркетинг" items={marketingNav} />}
+
       {channelNav.length > 0 && <NavSection title="Каналы связи" items={channelNav} />}
 
       {/* Список организаций / переключатель пространств */}
@@ -331,26 +330,6 @@ export default function MenuPage() {
               </span>
             </Link>
           ))}
-          {canCreateTenant && (
-            <button
-              type="button"
-              onClick={() => setCreateTenantOpen(true)}
-              className="flex w-full items-start gap-3 px-4 py-3 text-left transition-colors hover:bg-[#fafafa]"
-            >
-              <PlusCircle className="mt-0.5 h-4 w-4 shrink-0 text-[#4a38f5]" />
-              <span className="min-w-0 flex-1">
-                <span className="flex items-center gap-1.5 text-[13px] font-medium text-[#111111]">
-                  Создать компанию
-                  <span className="rounded-[4px] bg-[#4a38f5]/10 px-1.5 py-0.2 text-[10px] font-semibold text-[#4a38f5]">
-                    Партнёр
-                  </span>
-                </span>
-                <span className="block truncate text-xs text-[#666666]">
-                  Новый клиентский портал
-                </span>
-              </span>
-            </button>
-          )}
         </div>
       </section>
 
@@ -379,13 +358,6 @@ export default function MenuPage() {
 
       <section className="space-y-1">
         <div className="overflow-hidden rounded-[8px] border border-[#e5e5e5] bg-white divide-y divide-[#f0f0f0] shadow-2xs">
-          <Link
-            href="/integrations"
-            className="flex items-center gap-3 px-4 py-3 text-[13px] text-[#111111] transition-colors hover:bg-[#fafafa]"
-          >
-            <Plug className="h-4 w-4 shrink-0 text-[#666666]" />
-            Интеграции
-          </Link>
           {/*
             Выход без диалога подтверждения, в отличие от сайдбара: там кнопка
             стоит рядом с пунктами меню и нажимается случайно, а здесь это
@@ -405,11 +377,6 @@ export default function MenuPage() {
           </button>
         </div>
       </section>
-
-      <CreateTenantDialog
-        open={createTenantOpen}
-        onClose={() => setCreateTenantOpen(false)}
-      />
     </div>
   );
 }

@@ -321,7 +321,7 @@ function RepairsPageContent() {
     <Guard requiredPermission="service_center:read" requiredModule="service_center">
       <div className="space-y-3.5">
         {/* Page Header */}
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h1 className="text-[15px] font-semibold text-[#111111]">Сервисный центр</h1>
             <p className="mt-0.5 text-xs text-[#666666]">
@@ -332,11 +332,11 @@ function RepairsPageContent() {
             type="button"
             onClick={() => setCreateModalOpen(true)}
             className={cn(
-              "flex items-center gap-2 rounded-[8px] px-3.5 py-1.5 text-[13px] font-medium transition-colors shadow-2xs",
+              "flex shrink-0 whitespace-nowrap items-center gap-2 rounded-[8px] px-3.5 py-1.5 text-[13px] font-medium transition-colors shadow-2xs",
               "bg-[#4a38f5] text-white hover:bg-[#3d2ee0]",
             )}
           >
-            <Plus className="h-4 w-4" />
+            <Plus className="h-4 w-4 shrink-0" />
             Новая приёмка
           </button>
         </div>

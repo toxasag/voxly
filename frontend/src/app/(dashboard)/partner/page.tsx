@@ -188,9 +188,9 @@ export default function PartnerPage() {
   const totalUsers = list.reduce((acc, t) => acc + (t.users_count || 1), 0);
 
   return (
-    <div className="min-h-screen bg-white">
+    <div className="bg-white">
       {/* Шапка раздела */}
-      <div className="border-b border-[#e5e5e5] bg-white px-6 py-5">
+      <div className="border-b border-[#e5e5e5] bg-white px-0 py-3 md:px-2 md:py-4">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
             <div className="flex items-center gap-2">
@@ -257,8 +257,8 @@ export default function PartnerPage() {
       </div>
 
       {/* Основная таблица / список */}
-      <div className="p-6">
-        <div className="mb-4 flex items-center justify-between gap-3">
+      <div className="px-0 py-4 md:px-2 md:py-5">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
           <div className="relative max-w-sm flex-1">
             <Search className="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#888888]" />
             <input

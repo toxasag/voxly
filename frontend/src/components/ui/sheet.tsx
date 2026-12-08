@@ -159,7 +159,7 @@ export function SheetHeader({
             onClick={onOpenFullPage}
             aria-label="Открыть на отдельной странице"
             title="Открыть на отдельной странице"
-            className="flex h-8 w-8 items-center justify-center rounded-[6px] text-[#666666] hover:bg-black/[0.04] hover:text-[#111111] transition-colors cursor-pointer"
+            className="flex h-10 w-10 items-center justify-center rounded-[6px] text-[#666666] hover:bg-black/[0.04] hover:text-[#111111] transition-colors cursor-pointer md:h-8 md:w-8"
           >
             <ExternalLink className="h-4 w-4" />
           </button>
@@ -170,7 +170,7 @@ export function SheetHeader({
             onClick={onClose}
             aria-label="Закрыть"
             title="Закрыть"
-            className="flex h-8 w-8 items-center justify-center rounded-[6px] text-[#666666] hover:bg-black/[0.04] hover:text-[#111111] transition-colors cursor-pointer"
+            className="flex h-10 w-10 items-center justify-center rounded-[6px] text-[#666666] hover:bg-black/[0.04] hover:text-[#111111] transition-colors cursor-pointer md:h-8 md:w-8"
           >
             <X className="h-4 w-4" />
           </button>

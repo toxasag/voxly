@@ -5,8 +5,10 @@ import {
   isFatalMaxAuthError,
   lz4CompressBlock,
   lz4DecompressBlock,
+  MAX_APP_VERSION,
   MAX_HEADER_SIZE,
   MAX_PROTOCOL_VERSION,
+  MAX_SEQ_LIMIT,
   MaxCommand,
   MaxOpcode,
   packMaxFrame,
@@ -15,6 +17,36 @@ import {
 } from "../modules/messaging/adapters/max/max-protocol.js";
 
 describe("max-protocol (web.max.ru ver=10 binary framing)", () => {
+  it("matches current web.max.ru appVersion, Int16 seq limit and opcodes", () => {
+    expect(MAX_APP_VERSION).toBe("26.12.2");
+    expect(MAX_SEQ_LIMIT).toBe(32767);
+    expect(MaxOpcode.CONTACT_UPDATE).toBe(34);
+    expect("CONTACT_ADD" in MaxOpcode).toBe(false);
+    expect(MaxOpcode.AUTH_DETAILS_2FA).toBe(104);
+    expect(MaxOpcode.NOTIF_MSG_DELETE_RANGE).toBe(140);
+    expect(MaxOpcode.NOTIF_MSG_DELETE).toBe(142);
+    expect(MaxOpcode.NOTIF_REACTIONS_CHANGED).toBe(155);
+    expect(MaxOpcode.NOTIF_YOU_REACTED).toBe(156);
+    expect(MaxOpcode.MSG_REACT).toBe(178);
+    expect(MaxOpcode.MSG_CANCEL_REACTION).toBe(179);
+    expect(MaxOpcode.MSG_GET_REACTIONS).toBe(180);
+    expect(MaxOpcode.MSG_GET_DETAILED_REACTIONS).toBe(181);
+    expect(MaxOpcode.TRANSCRIBE_MEDIA).toBe(202);
+    expect(MaxOpcode.PHOTO_URL_REFRESH).toBe(203);
+    expect(MaxOpcode.NOTIF_TRANSCRIPTION).toBe(293);
+    expect(MaxOpcode.AUDIO_PLAY).toBe(301);
+
+    const maxSeqFrame = packMaxFrame({
+      cmd: MaxCommand.ACK,
+      seq: MAX_SEQ_LIMIT,
+      opcode: MaxOpcode.PING,
+    });
+    const decodedAck = unpackMaxFrame(maxSeqFrame);
+    expect(decodedAck.cmd).toBe(MaxCommand.ACK);
+    expect(decodedAck.seq).toBe(MAX_SEQ_LIMIT);
+    expect(decodedAck.payloadLen).toBe(0);
+  });
+
   it("packs and unpacks small uncompressed ver=10 frames with exact header fields", () => {
     const frame = packMaxFrame({
       cmd: MaxCommand.REQUEST,

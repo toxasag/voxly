@@ -580,8 +580,8 @@ export default function RepairDetailPage() {
   if (isLoading || !ticket) {
     return (
       <Guard requiredPermission="service_center:read" requiredModule="service_center">
-        <div className="flex flex-col md:h-[calc(100vh-4rem)] -m-6 bg-white">
-          <div className="shrink-0 flex items-center justify-between border-b border-[#e5e5e5] bg-white px-6 py-3">
+        <div className="flex flex-col -mx-4 -mt-3 -mb-20 h-[calc(100dvh-2.75rem-4rem)] md:-mx-5 md:-my-4 md:h-[calc(100dvh-2.75rem)] bg-white">
+          <div className="shrink-0 flex items-center justify-between border-b border-[#e5e5e5] bg-white px-4 py-3 md:px-6">
             <div className="h-4 w-32 bg-[#f0f0f0] rounded animate-pulse" />
             <div className="h-8 w-48 bg-[#f0f0f0] rounded animate-pulse" />
           </div>
@@ -595,9 +595,9 @@ export default function RepairDetailPage() {
 
   return (
     <Guard requiredPermission="service_center:read" requiredModule="service_center">
-      <div className="flex flex-col h-[calc(100vh-4rem)] -m-6 bg-white">
+      <div className="flex flex-col -mx-4 -mt-3 -mb-20 h-[calc(100dvh-2.75rem-4rem)] md:-mx-5 md:-my-4 md:h-[calc(100dvh-2.75rem)] bg-white">
         {/* Top Bar с кнопками «Акт приемки» и «Акт выполненных работ» */}
-        <div className="shrink-0 flex flex-wrap items-center justify-between gap-y-2 border-b border-[#e5e5e5] bg-white px-6 py-3">
+        <div className="shrink-0 flex flex-wrap items-center justify-between gap-y-2 border-b border-[#e5e5e5] bg-white px-4 py-3 md:px-6">
           <div className="flex items-center gap-3">
             <Link
               href="/repairs"
