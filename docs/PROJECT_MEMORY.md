@@ -28,7 +28,7 @@
   - `frontend/src/components/crm/contacts/ContactCard.tsx`: добавлен учёт `customFields?.max_user_id` и нормализована подпись бейджа `Макс:`.
   - `backend/src/tests/max-adapter-fixes.test.ts`, `backend/src/tests/crm-enrichment.test.ts`, `backend/src/tests/channel-history-sync.test.ts`: добавлены unit-тесты на все исправленные ветки.
 - **Где ещё используется:** `CrmEnrichmentService`, `CrmPipelineService`, `MaxTsAdapter`, `DealMessagingService`, `channel-history-sync.service.ts`, `ContactCard`.
-- **Статус:** исправления и тесты подготовлены локально в worktree (без деплоя и без `git commit`).
+- **Статус:** исправления и тесты закоммичены и влиты в ветку `vtm/v-servise-https-remtoua`; записи 2026-12-08 про MAX и про синхронизацию имени клиента с нарядами сведены в этом файле без потерь. Деплой на прод не выполнен: нет подтверждения `GETVOXLY_RESTORE_VERIFIED` (restore rehearsal на отдельном стенде).
 
 ## 2026-12-08: Синхронизация имени клиента между карточкой контакта CRM и нарядами (`repair_orders`)
 - **Root Cause (подтверждено в БД прода на наряде `a5e4699b-ce88-4aab-9048-7b48e9ee32b6` / `№0061` и контакте `25a84f39-1dd8-4267-a496-2605c3405609`):**
