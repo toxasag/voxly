@@ -51,53 +51,53 @@ export default function AnalyticsPage() {
       </div>
 
       {/* Вкладки: Сводка / Серверные конверсии и пиксели */}
-      <div className="flex items-center gap-2 border-b border-[#e5e5e5]">
+      <div className="flex max-w-full items-center gap-2 overflow-x-auto no-scrollbar border-b border-[#e5e5e5]">
         <button
           type="button"
           onClick={() => setActiveTab("overview")}
-          className={`flex items-center gap-2 border-b-2 px-3.5 py-2.5 text-[13px] font-medium transition-colors ${
+          className={`flex shrink-0 whitespace-nowrap items-center gap-2 border-b-2 px-3.5 py-2.5 text-[13px] font-medium transition-colors ${
             activeTab === "overview"
               ? "border-[#4a38f5] text-[#4a38f5]"
               : "border-transparent text-[#666666] hover:text-[#111111]"
           }`}
         >
-          <BarChart2 className="h-4 w-4" />
+          <BarChart2 className="h-4 w-4 shrink-0" />
           Сводка показателей
         </button>
         <button
           type="button"
           onClick={() => setActiveTab("conversions")}
-          className={`flex items-center gap-2 border-b-2 px-3.5 py-2.5 text-[13px] font-medium transition-colors ${
+          className={`flex shrink-0 whitespace-nowrap items-center gap-2 border-b-2 px-3.5 py-2.5 text-[13px] font-medium transition-colors ${
             activeTab === "conversions"
               ? "border-[#4a38f5] text-[#4a38f5]"
               : "border-transparent text-[#666666] hover:text-[#111111]"
           }`}
         >
-          <Radio className="h-4 w-4" />
+          <Radio className="h-4 w-4 shrink-0" />
           Серверные конверсии и пиксели
         </button>
         <button
           type="button"
           onClick={() => setActiveTab("webchat")}
-          className={`flex items-center gap-2 border-b-2 px-3.5 py-2.5 text-[13px] font-medium transition-colors ${
+          className={`flex shrink-0 whitespace-nowrap items-center gap-2 border-b-2 px-3.5 py-2.5 text-[13px] font-medium transition-colors ${
             activeTab === "webchat"
               ? "border-[#4a38f5] text-[#4a38f5]"
               : "border-transparent text-[#666666] hover:text-[#111111]"
           }`}
         >
-          <MessageSquareText className="h-4 w-4" />
+          <MessageSquareText className="h-4 w-4 shrink-0" />
           Воронка онлайн-чатов
         </button>
         <button
           type="button"
           onClick={() => setActiveTab("prechat")}
-          className={`flex items-center gap-2 border-b-2 px-3.5 py-2.5 text-[13px] font-medium transition-colors ${
+          className={`flex shrink-0 whitespace-nowrap items-center gap-2 border-b-2 px-3.5 py-2.5 text-[13px] font-medium transition-colors ${
             activeTab === "prechat"
               ? "border-[#4a38f5] text-[#4a38f5]"
               : "border-transparent text-[#666666] hover:text-[#111111]"
           }`}
         >
-          <Split className="h-4 w-4" />
+          <Split className="h-4 w-4 shrink-0" />
           Pre-Chat Модал & A/B
         </button>
       </div>

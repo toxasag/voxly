@@ -45,9 +45,9 @@ export const RepairStatusStepper = memo(function RepairStatusStepper({
   const isRejected = current === "rejected";
 
   return (
-    <div className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-[#e5e5e5] bg-white px-3 py-1.5 shadow-2xs min-h-[38px]">
+    <div className="flex flex-nowrap items-center justify-between gap-2 rounded-[8px] border border-[#e5e5e5] bg-white px-3 py-1.5 shadow-2xs min-h-[38px]">
       {/* Горизонтальная компактная лента основных статусов */}
-      <div className="flex items-center gap-1.5 overflow-x-auto min-w-0 flex-1 py-0.5">
+      <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pr-1 min-w-0 flex-1 py-0.5">
         <span className="text-[11px] font-semibold text-[#888888] uppercase tracking-wider mr-1 shrink-0 hidden sm:inline">
           Статус:
         </span>
@@ -95,7 +95,7 @@ export const RepairStatusStepper = memo(function RepairStatusStepper({
       </div>
 
       {/* Правая часть: кнопка/дропдаун для доп. статусов и отказа */}
-      <div className="flex items-center gap-1.5 shrink-0 relative" ref={dropdownRef}>
+      <div className="flex items-center gap-1.5 shrink-0 relative border-l border-[#e5e5e5] pl-2" ref={dropdownRef}>
         {isRejected ? (
           <span className="inline-flex items-center gap-1 rounded-[6px] border border-rose-200 bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-700">
             <AlertTriangle className="h-3 w-3" />

@@ -48,11 +48,12 @@ export function ImpersonationBanner() {
 
   const isPlatformOwner = user?.platform_role === "platform_owner";
   const isPartner = Boolean(
-    impersonator?.is_partner ||
-      user?.is_partner ||
-      tenant?.is_partner ||
-      user?.role === "partner" ||
-      (backup?.isPartner && !backup?.isPlatformOwner),
+    !backup?.isPlatformOwner &&
+      (impersonator?.is_partner ||
+        (backup?.isPartner && !backup?.isPlatformOwner) ||
+        (!impersonator &&
+          !backup &&
+          (user?.is_partner || tenant?.is_partner || user?.role === "partner"))),
   );
 
   const isPrivilegedUser =
@@ -163,7 +164,7 @@ export function ImpersonationBanner() {
           role="region"
           aria-label="Клиентский портал партнера"
           data-testid="partner-client-portal-banner"
-          className="sticky top-0 z-50 flex w-full flex-wrap items-center justify-between gap-3 border-b border-[#4a38f5]/20 bg-[#4a38f5]/[0.05] px-4 py-2 text-[#4a38f5] shadow-2xs transition-all"
+          className="relative z-40 flex w-full flex-wrap items-center justify-between gap-3 border-b border-[#4a38f5]/20 bg-[#4a38f5]/[0.05] px-4 py-2 text-[#4a38f5] shadow-2xs transition-all"
         >
           <div className="flex items-center gap-2 text-xs">
             <Building2 className="h-4 w-4 shrink-0 text-[#4a38f5]" />
@@ -217,7 +218,7 @@ export function ImpersonationBanner() {
       role="alert"
       aria-label="Режим просмотра аккаунта клиента"
       data-testid="impersonation-banner"
-      className="sticky top-0 z-50 flex w-full flex-wrap items-center justify-between gap-3 border-b border-[#fef08a] bg-[#fefce8] px-4 py-2 text-[#854d0e] shadow-2xs transition-all"
+      className="relative z-40 flex w-full flex-wrap items-center justify-between gap-3 border-b border-[#fef08a] bg-[#fefce8] px-4 py-2 text-[#854d0e] shadow-2xs transition-all"
     >
       <div className="flex items-center gap-2 text-xs">
         <ShieldAlert className="h-4 w-4 shrink-0 text-[#854d0e]" />

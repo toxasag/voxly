@@ -30,7 +30,7 @@ interface QuickAction {
 }
 
 const QUICK_ACTIONS: QuickAction[] = [
-  { label: "Новая сделка", icon: Handshake, href: "/crm/deals" },
+  { label: "Новая сделка", icon: Handshake, href: "/crm/deals?create=1" },
   {
     label: "Новая приёмка",
     icon: Wrench,
@@ -40,12 +40,19 @@ const QUICK_ACTIONS: QuickAction[] = [
   { label: "Новый AI-бот", icon: Bot, href: "/modules/ai-bots", moduleSlug: "ai_bots" },
 ];
 
-export function Header() {
+export function Header({ onOpenSearch }: { onOpenSearch?: () => void }) {
   const pathname = usePathname();
   const { tenant, impersonator } = useAuth();
   const displayTenant = tenant ?? { tenantName: "", slug: "", plan: "", is_partner: false, installedModules: [] };
   const [quickActionOpen, setQuickActionOpen] = useState(false);
-  const [commandOpen, setCommandOpen] = useState(false);
+  const [localCommandOpen, setLocalCommandOpen] = useState(false);
+  const handleOpenSearch = () => {
+    if (onOpenSearch) {
+      onOpenSearch();
+    } else {
+      setLocalCommandOpen(true);
+    }
+  };
 
   const quickActionRef = useRef<HTMLDivElement>(null);
 
@@ -66,7 +73,7 @@ export function Header() {
         <div className="relative hidden min-w-0 flex-1 max-w-sm md:block">
           <button
             type="button"
-            onClick={() => setCommandOpen(true)}
+            onClick={handleOpenSearch}
             className="flex h-7 w-full items-center gap-2 rounded-lg border border-[#e5e5e5] bg-[#fafafa] px-2.5 text-left text-[12px] text-[#888888] transition-colors hover:border-[#cccccc] hover:text-[#444444]"
           >
             <Search className="h-3.5 w-3.5 shrink-0" />
@@ -125,7 +132,7 @@ export function Header() {
             {quickActionOpen && (
               <div className="absolute right-0 top-full mt-1.5 w-52 rounded-xl border border-[#e5e5e5] bg-white p-1 shadow-lg">
                 {visibleActions.map((action) => (
-                  <a
+                  <Link
                     key={action.href}
                     href={action.href}
                     onClick={() => setQuickActionOpen(false)}
@@ -133,7 +140,7 @@ export function Header() {
                   >
                     <action.icon className="h-4 w-4 text-[#666666]" />
                     {action.label}
-                  </a>
+                  </Link>
                 ))}
               </div>
             )}
@@ -147,7 +154,7 @@ export function Header() {
         </div>
       </header>
 
-      <CommandMenu open={commandOpen} onOpenChange={setCommandOpen} />
+      {!onOpenSearch && <CommandMenu open={localCommandOpen} onOpenChange={setLocalCommandOpen} />}
     </>
   );
 }

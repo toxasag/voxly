@@ -11,6 +11,24 @@
 - Внешний домен: https://getvoxly.com / https://vibecode.team-big.ru/.
 - Интеграции: Telegram bot / user api, CRM deals & contacts pipeline.
 
+## 2026-12-04: Комплексный аудит и исправление мобильной версии GETVOXLY (Волны 1 + 2 + 3)
+- **Root Cause (выявлено в Playwright на 390×844 / 375×812 на `getvoxly.ru` и `remtoua.getvoxly.ru`):**
+  1. `Hero.tsx` содержал неразрывные пробелы `&nbsp;` и `text-4xl`, из-за чего `<h1>` растягивался до `417px` и обрезался по краям на 375/390px; CTA в `Hero.tsx`/`Pricing.tsx` вели на `/login` вместо `/register`, а тариф «Бизнес» не имел знака `₽`.
+  2. `middleware.ts` не включал `/menu`, `/partner`, `/services` в `PROTECTED_PREFIXES`, что вызывало рендер оболочки и шторм `401` без сессии.
+  3. `CommandMenu.tsx` монтировался дважды (`Header` + `MobileNavigationBar`), не имел кнопки закрытия на мобильном, показывал десктопные хоткеи и не фильтровал разделы по установленным модулям.
+  4. `/menu` пропускал `INBOX_NAV` и `visibleMarketingNav`, вёл по битой ссылке `/integrations` (404) и дублировал кнопку «Создать компанию».
+  5. `/inbox`, `/crm/deals/[id]`, `/repairs/[id]` использовали `-m-6 h-[calc(100vh-4rem)]`, давая `overflowX: +8px`, заезд под `Header` и перекрытие поля ввода чата нижним баром `MobileNavigationBar`; в `PinnedPageTabs.tsx` при `flex-col` полоса вкладок оказывалась под длинным списком полей «Главной».
+  6. `/warehouse` (`+413px`), `/finance` (`+136px`), `/analytics` (`+110px`), `/integrations/webchat` (`+24px`) имели нескроллируемые/непереносимые шапки и панели вкладок; на вкладке «Товары» показывался `items.length` (`25`) вместо `stats.totalItemsCount` (`543`).
+  7. `Logo.tsx` использовал статические `id="voxly-b-grad"`/`"voxly-w-grad"`, ссылаясь на скрытый `<aside className="hidden md:flex">` в `Sidebar.tsx`, из-за чего пропадал левый знак логотипа на мобильном.
+  8. `ImpersonationBanner.tsx` определял `isPartner` по `tenant?.is_partner` даже для суперадмина (`backup.isPlatformOwner`) и конфликтовал по `sticky top-0` с `Header`.
+  9. `NotificationDropdown.tsx` выходил за левый край на 375px и вёл по битому адресу `/crm/contacts/:id`; `PushNotificationPromptBanner.tsx` использовал `sm:` вместо `md:` и не скрывался при открытых оверлеях; `VisualPrintTemplateEditor.tsx`, `RecordDetailShell.tsx`, `TelegramComposer.tsx`, `ReceiptSupplierOrderModal.tsx` не имели `useOverlay` / мобильного адаптива.
+- **Что изменено:**
+  - Волна 1 (P0): `Hero.tsx`, `Pricing.tsx`, `middleware.ts`, `CommandMenu.tsx`, `DashboardShell.tsx`, `Header.tsx`, `MobileNavigationBar.tsx`, `app/(dashboard)/menu/page.tsx`, `app/(dashboard)/inbox/page.tsx`, `CrmChatView.tsx`, `app/(dashboard)/crm/deals/[id]/page.tsx`, `app/(dashboard)/repairs/[id]/page.tsx`, `PinnedPageTabs.tsx`, `app/(dashboard)/warehouse/page.tsx`, `app/(dashboard)/finance/page.tsx`, `app/(dashboard)/analytics/page.tsx`, `app/(dashboard)/repairs/page.tsx`, `NotificationDropdown.tsx`, `PushNotificationPromptBanner.tsx`, `app/layout.tsx`.
+  - Волна 2 (P1): `Logo.tsx` (`useId()`), `ImpersonationBanner.tsx`, `WebchatManagementView.tsx`, `VisualPrintTemplateEditor.tsx`, `RecordDetailShell.tsx`, `TelegramComposer.tsx`, `ReceiptSupplierOrderModal.tsx`, `RepairStatusStepper.tsx`, `app/(dashboard)/partner/page.tsx`.
+  - Волна 3 (P2): `DealsToolbar.tsx`, `LoginForm.tsx`, `PasswordField.tsx`, `RegisterForm.tsx`, `sheet.tsx`, `app/(auth)/login/page.tsx`, `app/(auth)/register/page.tsx`, `app/(auth)/reset-password/page.tsx`, `app/(dashboard)/settings/notifications/page.tsx`.
+- **Где ещё используется (Blast Radius):** `DashboardShell` (все страницы `(dashboard)`), `Header`, `MobileNavigationBar`, `CommandMenu`, `NotificationDropdown`, `RecordDetailShell` (`ContactCard`, `CompanyCard`), `PinnedPageTabs` (`crm/deals/[id]`), `VisualPrintTemplateEditor` (`PrintTemplateSettingsDrawer`), `ReceiptSupplierOrderModal` (`warehouse/page.tsx`), `middleware.ts` (Edge), `Logo` (весь сайт).
+- **Ограничения среды:** в worktree отсутствуют локальные `node_modules`; проверка выполнена по `tsc --noEmit` и `vitest` с использованием внешнего `node_modules` в read-only режиме. Деплой и `git commit` не выполнялись.
+
 ## 2026-12-04: Аудит и исправление интеграции MAX (протокол web.max.ru, маршрутизация и утечки max-bridge)
 - **Root Cause:**
   1. `MaxTsAdapter` (`max-protocol.ts`, `MaxTsAdapter.ts`, `max-native-auth.service.ts`) имел расхождения с актуальным клиентом `https://web.max.ru/` (`appVersion` `26.11.10` вместо `26.12.2`; несуществующий opcode `33` `CONTACT_ADD` вместо `34` `CONTACT_UPDATE`; лишние ACK на server-push `129`/`130`/`135`/`136`; отсутствие обработки `NOTIF_ATTACH.error`; `seq` до `0xffff` вместо signed `Int16` `32767`; лишние поля в `FILE_UPLOAD`/`PHOTO_UPLOAD` и `Content-Range` без префикса `bytes `; редкий heartbeat `15s`/`20s` при read-timeout `35s`; отсутствие 1-кратного ретрая при транзиентном обрыве WS).
