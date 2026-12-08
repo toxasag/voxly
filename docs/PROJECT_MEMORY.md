@@ -11,6 +11,22 @@
 - Внешний домен: https://getvoxly.com / https://vibecode.team-big.ru/.
 - Интеграции: Telegram bot / user api, CRM deals & contacts pipeline.
 
+## 2026-12-08: Исправление скачивания и отображения видео MAX (`okcdn.ru` User-Agent, восстановление, `CrmChatView`)
+- **Root Cause (подтверждено на сделке `6d82d599-27e5-4599-bc7b-1a225cbeffef` тенанта `remtoua`):**
+  1. `MaxTsAdapter.downloadMedia()` скачивал видео с CDN `okcdn.ru` (`srcAg=CHROME`) голым `fetch(mediaUrl)` без браузерного `User-Agent`, из-за чего CDN возвращал `HTTP 400`, а в БД сохранялись сообщения `[видео]` с `attachment = NULL`.
+  2. Выбор качества видео через `.find(([k]) => k.startsWith("MP4"))` брал первый попавшийся ключ вместо максимального `MP4_<quality>`, без fallback на `dynamicUrl`/`url` и с таймаутом `30s`.
+  3. Ошибки скачивания в `storeMaxMessageAttachments` молча терялись, если вызывающий код не передавал `log`, а `messaging-registry.ts` при неудаче не сохранял `external_attachment_id` в `metadata`.
+  4. `GET /api/v1/crm/messages/:id/attachment` в `app.ts` при восстановлении MAX-вложения перебирал диалоги по совпадению текста вместо прямого использования `metadata.external_attachment_id` / `external_message_id`.
+  5. `CrmChatView.tsx` скрывал текст `[видео]` даже при `hasAttachment === false` (пустой пузырь), а `<video>` не имел `playsInline`.
+- **Что изменено:**
+  - `backend/src/modules/messaging/adapters/max/MaxTsAdapter.ts`: добавлены `MAX_CDN_DOWNLOAD_HEADERS` (`User-Agent: MAX_DEFAULT_HEADER_UA`, `Accept: */*`, без `Origin`), `selectMaxVideoPlayUrl` (выбор максимального `MP4_<quality>` + fallback `dynamicUrl`/`url`) и таймаут `60s` для видео.
+  - `backend/src/modules/channels/max-attachments.ts`, `backend/src/modules/messaging/messaging-registry.ts`, `backend/src/modules/channels/max-integration.routes.ts`, `backend/src/modules/crm/deals/deal-messaging.service.ts`: добавлен `console.warn` при отсутствии `opts.log`, сохранение `external_attachment_id` в fallback `metadata`, передача `log` из `DealMessagingService` в `syncMaxDialogHistory`.
+  - `backend/src/app.ts`: прямое восстановление вложения по `metadata.external_attachment_id` и приоритетный матч по `external_message_id`.
+  - `frontend/src/components/crm/shared/CrmChatView.tsx`: системный плейсхолдер скрывается только при `hasAttachment`, добавлен `playsInline` на `<video>`.
+  - `backend/src/tests/max-adapter-fixes.test.ts`: добавлены тесты на `selectMaxVideoPlayUrl` и CDN-заголовки `downloadMedia`, исправлены два предсуществующих теста (`NOTIF_ATTACH` timing и `MaxBridgeService` env stubs).
+- **Где ещё используется:** все входящие и синхронизируемые медиафайлы MAX (`native-ts`), чат сделки и инбокс (`CrmChatView`), эндпоинт `/api/v1/crm/messages/:id/attachment`.
+- **Верификация:** `backend` `tsc --noEmit` без ошибок, `vitest` (`max-adapter-fixes.test.ts`, `max-forwarded-multi-media.test.ts`, `max-protocol.test.ts`) — 25/25 passed.
+
 ## 2026-12-08: Определение MAX у контактов с несколькими телефонами и активной перепиской (+ P0-фикс `MaxTsAdapter.emitEvent`)
 - **Root Cause (подтверждено на карточке `5ffeb718-8549-4573-a584-c633a32c3df2` тенанта `remtoua` и в логах `getvoxly-backend-1`):**
   1. У контакта `5ffeb718` уже были `messenger_id = '7125608'`, `messenger_name = 'Макс'`, `custom_fields.max_chat_id = '7125608'`, `custom_fields.max_user_id = '256269133'` и реальная переписка MAX в сделке `6d82d599` (аккаунт `021eb35f`), но `socials` оставался `[]`, а `custom_fields.enrichment` хранил устаревший кэш `2026-12-03` (`channels.max.exists = false` без `checked_phones`).

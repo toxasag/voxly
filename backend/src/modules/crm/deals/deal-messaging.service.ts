@@ -1203,6 +1203,15 @@ export class DealMessagingService {
               peerPhones,
               peerUserId,
               senderName,
+              log: this.log
+                ? {
+                    warn: (obj: unknown, msg: string) =>
+                      this.log?.warn(
+                        typeof obj === "object" && obj !== null ? obj : { detail: obj },
+                        msg,
+                      ),
+                  }
+                : undefined,
             });
             totalSynced += count;
           } catch (err) {

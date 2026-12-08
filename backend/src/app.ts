@@ -684,10 +684,11 @@ export async function buildApp(): Promise<FastifyInstance> {
         content: string;
         attachment: string | null;
         attachment_type: string | null;
+        metadata: Record<string, unknown> | null;
         direction: string;
         created_at: Date;
       }>(
-        `SELECT id, deal_id, channel, channel_account_id, content, attachment, attachment_type, direction, created_at
+        `SELECT id, deal_id, channel, channel_account_id, content, attachment, attachment_type, metadata, direction, created_at
          FROM deal_messages
          WHERE id = $1 AND tenant_id = $2`,
         [id, request.tenant_id],
@@ -746,82 +747,111 @@ export async function buildApp(): Promise<FastifyInstance> {
           const { ChatMediaService } = await import("./modules/crm/chat/media.service.js");
           const bridge = useNative ? null : new MaxBridgeService();
 
-          const resp = useNative
-            ? await messagingRegistry
-                .getMaxTsAdapter()
-                .getPrivateDialogs(request.tenant_id, message.channel_account_id, 25, 50)
-            : await bridge!.getPrivateDialogs({
-                botId: message.channel_account_id,
-                dialogLimit: 25,
-                messageLimit: 50,
-              });
+          const fileMatch = message.content.match(/\[файл:\s*([^\]]+)\]/i);
+          const expectedFileName = fileMatch && fileMatch[1] ? fileMatch[1].trim() : null;
+          const metaAttachmentId =
+            typeof message.metadata?.external_attachment_id === "string"
+              ? message.metadata.external_attachment_id.trim()
+              : "";
+          const metaMessageId =
+            typeof message.metadata?.external_message_id === "string"
+              ? message.metadata.external_message_id.trim()
+              : "";
 
-          if (resp.ok && Array.isArray(resp.dialogs)) {
-            // Ищем диалог
-            let matchingAttach: { fileId?: string; fileName?: string; mimeType?: string } | null = null;
-            const fileMatch = message.content.match(/\[файл:\s*([^\]]+)\]/i);
-            const expectedFileName = fileMatch && fileMatch[1] ? fileMatch[1].trim() : null;
+          let matchingAttach: { fileId?: string; fileName?: string; mimeType?: string } | null =
+            metaAttachmentId.startsWith("max:")
+              ? { fileId: metaAttachmentId, fileName: expectedFileName ?? undefined }
+              : null;
 
-            for (const d of resp.dialogs) {
-              for (const m of d.messages) {
-                if (Array.isArray(m.attachments) && m.attachments.length > 0) {
-                  for (const att of m.attachments) {
-                    if (expectedFileName && att.fileName && att.fileName.trim().toLowerCase() === expectedFileName.toLowerCase()) {
-                      matchingAttach = att;
+          if (!matchingAttach) {
+            const resp = useNative
+              ? await messagingRegistry
+                  .getMaxTsAdapter()
+                  .getPrivateDialogs(request.tenant_id, message.channel_account_id, 25, 50)
+              : await bridge!.getPrivateDialogs({
+                  botId: message.channel_account_id,
+                  dialogLimit: 25,
+                  messageLimit: 50,
+                });
+
+            if (resp.ok && Array.isArray(resp.dialogs)) {
+              for (const d of resp.dialogs) {
+                for (const m of d.messages) {
+                  if (Array.isArray(m.attachments) && m.attachments.length > 0) {
+                    if (metaMessageId && m.id != null && String(m.id) === metaMessageId) {
+                      matchingAttach = m.attachments[0] ?? null;
                       break;
                     }
-                    if (m.text && m.text.trim() === message.content.trim()) {
-                      matchingAttach = att;
-                      break;
+                    for (const att of m.attachments) {
+                      if (
+                        expectedFileName &&
+                        att.fileName &&
+                        att.fileName.trim().toLowerCase() === expectedFileName.toLowerCase()
+                      ) {
+                        matchingAttach = att;
+                        break;
+                      }
+                      if (m.text && m.text.trim() === message.content.trim()) {
+                        matchingAttach = att;
+                        break;
+                      }
                     }
                   }
+                  if (matchingAttach) break;
                 }
                 if (matchingAttach) break;
               }
-              if (matchingAttach) break;
             }
+          }
 
-            if (matchingAttach && matchingAttach.fileId) {
-              const downloaded = useNative
-                ? await messagingRegistry
-                    .getMaxTsAdapter()
-                    .downloadMedia(request.tenant_id, message.channel_account_id, matchingAttach.fileId)
-                : await bridge!.downloadMedia({
-                    botId: message.channel_account_id,
-                    fileId: matchingAttach.fileId,
-                  });
-
-              if (downloaded.ok && downloaded.buffer) {
-                const cleanName = matchingAttach.fileName || expectedFileName || "file.bin";
-                const ext = path.extname(cleanName).toLowerCase();
-                const realMime = downloaded.mimeType || extensionToMime(ext);
-
-                const mediaService = new ChatMediaService();
-                const stored = await mediaService.storeBuffer({
-                  buffer: downloaded.buffer,
-                  originalName: cleanName,
-                  mimeType: realMime,
-                  tenantId: request.tenant_id,
+          if (matchingAttach && matchingAttach.fileId) {
+            const downloaded = useNative
+              ? await messagingRegistry
+                  .getMaxTsAdapter()
+                  .downloadMedia(request.tenant_id, message.channel_account_id, matchingAttach.fileId)
+              : await bridge!.downloadMedia({
+                  botId: message.channel_account_id,
+                  fileId: matchingAttach.fileId,
                 });
 
-                // Обновляем запись в базе
-                await query(
-                  `UPDATE deal_messages
-                   SET attachment = $1, attachment_type = $2
-                   WHERE id = $3 AND tenant_id = $4`,
-                  [stored.url, stored.mimeType, message.id, request.tenant_id],
-                );
+            if (downloaded.ok && downloaded.buffer) {
+              const cleanName = matchingAttach.fileName || expectedFileName || "file.bin";
+              const ext = path.extname(cleanName).toLowerCase();
+              const realMime = downloaded.mimeType || extensionToMime(ext);
 
-                const safeFilename = path.basename(stored.url);
-                const filePath = path.join(process.cwd(), "uploads", safeFilename);
-                const stat = await fs.stat(filePath);
-                const isInline = !isDownload && (realMime.startsWith("image/") || realMime.startsWith("audio/") || realMime.startsWith("video/") || realMime === "application/pdf");
-                const disposition = isInline
-                  ? "inline"
-                  : `attachment; filename="${encodeURIComponent(cleanName)}"; filename*=UTF-8''${encodeURIComponent(cleanName)}`;
+              const mediaService = new ChatMediaService();
+              const stored = await mediaService.storeBuffer({
+                buffer: downloaded.buffer,
+                originalName: cleanName,
+                mimeType: realMime,
+                tenantId: request.tenant_id,
+              });
 
-                return streamFileWithRange(filePath, stat, realMime, disposition, request, reply);
-              }
+              const resolvedMime = stored.mimeType;
+              const resolvedName = stored.filename || cleanName;
+
+              // Обновляем запись в базе
+              await query(
+                `UPDATE deal_messages
+                 SET attachment = $1, attachment_type = $2
+                 WHERE id = $3 AND tenant_id = $4`,
+                [stored.url, resolvedMime, message.id, request.tenant_id],
+              );
+
+              const safeFilename = path.basename(stored.url);
+              const filePath = path.join(process.cwd(), "uploads", safeFilename);
+              const stat = await fs.stat(filePath);
+              const isInline =
+                !isDownload &&
+                (resolvedMime.startsWith("image/") ||
+                  resolvedMime.startsWith("audio/") ||
+                  resolvedMime.startsWith("video/") ||
+                  resolvedMime === "application/pdf");
+              const disposition = isInline
+                ? "inline"
+                : `attachment; filename="${encodeURIComponent(resolvedName)}"; filename*=UTF-8''${encodeURIComponent(resolvedName)}`;
+
+              return streamFileWithRange(filePath, stat, resolvedMime, disposition, request, reply);
             }
           }
         } catch (err) {
