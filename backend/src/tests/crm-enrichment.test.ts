@@ -1,10 +1,25 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { CrmEnrichmentService } from "../modules/crm/enrichment.service.js";
+import {
+  CrmEnrichmentService,
+  prioritizeMaxLookupAccounts,
+  extractWhatsAppLookupInstances,
+  formatMessengerAuditLabel,
+} from "../modules/crm/enrichment.service.js";
 
 const mockQueryOne = vi.fn();
 const mockQuery = vi.fn();
 const mockTxQuery = vi.fn();
 const mockLookupProfileByPhone = vi.fn();
+const mockWaCheckNumberStatus = vi.fn();
+const mockWaFetchProfile = vi.fn();
+
+vi.mock("../modules/channels/whatsapp-evolution.service.js", () => ({
+  WhatsappEvolutionService: class {
+    isConfigured = true;
+    checkNumberStatus = (...args: unknown[]) => mockWaCheckNumberStatus(...args);
+    fetchProfile = (...args: unknown[]) => mockWaFetchProfile(...args);
+  },
+}));
 
 vi.mock("../db/client.js", () => ({
   queryOne: (...args: unknown[]) => mockQueryOne(...args),
@@ -352,5 +367,135 @@ describe("CrmEnrichmentService (Block 4.2 Cross-Channel Enrichment)", () => {
     expect(mockLookupProfileByPhone).toHaveBeenCalledTimes(2);
     expect(res.enrichedFields).toContain("socials:max");
     expect(res.enrichedFields).toContain("name");
+  });
+
+  it("defaultMaxProvider falls back to platform MAX account with owner tenant_id when tenant has none", async () => {
+    mockQueryOne.mockResolvedValueOnce({
+      id: "contact-no-max",
+      first_name: "Заявка",
+      last_name: "",
+      phone: "+79855014040",
+      additional_phones: [],
+      telegram_username: null,
+      telegram_chat_id: null,
+      whatsapp: null,
+      socials: [],
+      custom_fields: {},
+    });
+
+    // Первый запрос (собственные MAX-аккаунты тенанта) -> пусто;
+    // второй запрос (платформенный fallback) -> аккаунт другого тенанта; далее update/deal lookups.
+    mockQuery
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([
+        { id: "acc-max-platform", tenant_id: "tenant-remtoua", credentials: { provider: "native-ts" } },
+      ])
+      .mockResolvedValue([]);
+
+    mockLookupProfileByPhone.mockResolvedValueOnce({
+      exists: true,
+      userId: "99887766",
+      firstName: "Антон",
+      lastName: "Петров",
+      phone: "+79855014040",
+    });
+
+    const service = new CrmEnrichmentService({
+      checkTelegram: vi.fn().mockResolvedValue({ exists: false }),
+      checkWhatsApp: vi.fn().mockResolvedValue({ exists: false }),
+      checkMaxByContact: vi.fn().mockResolvedValue({ exists: false }),
+    });
+
+    const res = await service.enrichContact("tenant-platform", "contact-no-max", {
+      channels: ["max"],
+    });
+
+    expect(res.ok).toBe(true);
+    expect(mockLookupProfileByPhone).toHaveBeenCalledWith(
+      "tenant-remtoua",
+      "acc-max-platform",
+      "+79855014040",
+    );
+    expect(res.enrichedFields).toContain("socials:max");
+  });
+
+  it("defaultWhatsAppProvider falls back to platform WhatsApp instance and skips failing instance", async () => {
+    mockQueryOne.mockResolvedValueOnce({
+      id: "contact-no-wa",
+      first_name: "Антон",
+      last_name: "",
+      phone: "+79855014040",
+      additional_phones: [],
+      telegram_username: null,
+      telegram_chat_id: null,
+      whatsapp: null,
+      socials: [],
+      custom_fields: {},
+    });
+
+    // Первый запрос (собственные WA-инстансы тенанта) -> пусто;
+    // второй запрос (платформенные WA-инстансы) -> 2 инстанса, первый падает/пустой, второй отвечает.
+    mockQuery
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([
+        { credentials: { instanceName: "broken_inst" } },
+        { credentials: { instanceName: "remtoua_wa" } },
+      ])
+      .mockResolvedValue([]);
+
+    mockWaCheckNumberStatus
+      .mockRejectedValueOnce(new Error("Instance offline"))
+      .mockResolvedValueOnce([{ exists: true, jid: "79855014040@s.whatsapp.net", number: "79855014040" }]);
+    mockWaFetchProfile.mockResolvedValueOnce({ exists: true, name: "Антон" });
+
+    const service = new CrmEnrichmentService({
+      checkTelegram: vi.fn().mockResolvedValue({ exists: false }),
+      checkMax: vi.fn().mockResolvedValue({ exists: false }),
+      checkMaxByContact: vi.fn().mockResolvedValue({ exists: false }),
+    });
+
+    const res = await service.enrichContact("tenant-platform", "contact-no-wa", {
+      channels: ["whatsapp"],
+    });
+
+    expect(res.ok).toBe(true);
+    expect(mockWaCheckNumberStatus).toHaveBeenNthCalledWith(1, "broken_inst", ["79855014040"]);
+    expect(mockWaCheckNumberStatus).toHaveBeenNthCalledWith(2, "remtoua_wa", ["79855014040"]);
+    expect(res.enrichedFields).toContain("whatsapp");
+  });
+
+  it("helper functions prioritize preferred/live accounts and format disconnected audit status", () => {
+    const orderedMax = prioritizeMaxLookupAccounts(
+      [
+        { id: "acc-1", tenant_id: "t1" },
+        { id: "acc-2", tenant_id: "t2" },
+        { id: "acc-3", tenant_id: "t3" },
+      ],
+      new Set(["acc-2"]),
+      "acc-3",
+    );
+    expect(orderedMax.map((a) => a.id)).toEqual(["acc-3", "acc-2", "acc-1"]);
+
+    const waInstances = extractWhatsAppLookupInstances(
+      [
+        { credentials: { instanceName: "inst-a" } },
+        { credentials: { instanceName: "inst-b" } },
+        { credentials: { instanceName: "inst-a" } },
+      ],
+      "inst-pref",
+      new Set(["inst-b"]),
+    );
+    expect(waInstances).toEqual(["inst-pref", "inst-a"]);
+
+    expect(
+      formatMessengerAuditLabel("MAX", { exists: false, error: "No active MAX account" }),
+    ).toBe("MAX: канал не подключён");
+    expect(
+      formatMessengerAuditLabel("WhatsApp", { exists: false, error: "HTTP 502" }),
+    ).toBe("WhatsApp: ошибка проверки");
+    expect(formatMessengerAuditLabel("Telegram", { exists: false })).toBe("Telegram: не найден");
+    expect(formatMessengerAuditLabel("Telegram", { exists: true }, "найден (@user)")).toBe(
+      "Telegram: найден (@user)",
+    );
   });
 });
