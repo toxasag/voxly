@@ -11,6 +11,29 @@
 - Внешний домен: https://getvoxly.com / https://vibecode.team-big.ru/.
 - Интеграции: Telegram bot / user api, CRM deals & contacts pipeline.
 
+## 2026-12-10: Объединение контактов из списка и безопасное удаление контактов
+- **Разбор логов удаления тестового контакта на проде (`150.241.98.135`, тенант `remtoua` / `b9ea05c5-a1af-4ecd-86a6-ad75db68fe58`):**
+  - Запрос: `POST /api/v1/crm/contacts/bulk-delete` (`req-4z`, `2026-12-10 09:50:04.875Z`, `statusCode: 200`, `27ms`) с `ids: ["29398be9-7747-4e02-a063-faa01ac78ff8"]` (контакт `Александр`, `+79991234567`).
+  - Фактическое поведение до фикса: контакт скрыт (`deleted_at`), связанная сделка `95fd8743-f389-4dea-bd17-7e470d94a61e` («Заявка с сайта: https://pistolet-toua.ru/») была каскадно скрыта с физическим удалением `deal_messages`, но 5 записей `contact_activities` и 2 `deal_stage_history` остались в БД (всего по БД 8 висячих `contact_activities`), а `repair_orders`, `crm_tasks`, `notes`, `invoices` (в т.ч. оплаченные) и `transactions` вообще не проверялись и не обрабатывались.
+- **Root Cause:**
+  1. На `/crm/contacts` в `TableBulkBar` отсутствовала кнопка объединения при выделении 2+ контактов через `useTableSelection`.
+  2. `ContactDedupeService.mergeContacts` переносил только `deals`, `crm_tasks`, `repair_orders`, пропуская `notes`, `contact_activities`, `yandex_chat_conversions`, а также не заполнял пустой основной `phone`, `last_name`, `middle_name`, `city`, `address`, `linkedin_link`, `notes`.
+  3. Не существовало preflight-проверки всех связей контакта перед удалением и выбора стратегии (`transfer` на другой контакт или `cascade` с защитой оплаченных счетов/транзакций).
+- **Что изменено:**
+  1. **Backend:**
+     - `backend/src/modules/crm/contacts/contacts.types.ts`: схемы и DTO для `relations-preview`, стратегий удаления (`cascade` / `transfer`) и детальной сводки.
+     - `backend/src/modules/crm/contacts/contacts.service.ts`: `getRelationsPreview()` (все связанные сущности + per-contact счётчики + конфликты полей), `deleteContactsWithStrategy()`, `softDeleteWithStrategy()`, обновлённый `bulkDelete()` внутри транзакций `withTenant` с защитой оплаченных счетов/транзакций и очисткой `contact_activities`, `crm_tasks`, `notes`, `yandex_chat_conversions`.
+     - `backend/src/modules/crm/contacts/dedupe.service.ts`: `mergeContacts` дополнен перепривязкой `notes`, `contact_activities`, `yandex_chat_conversions`, обогащением `last_name`/`middle_name`/`phone`/`city`/`address`/`linkedin_link`/`notes` и обновлением `repair_orders.customer_name`.
+     - `backend/src/modules/crm/contacts/contacts.routes.ts`: `POST /relations-preview`, обновлённые `POST /bulk-delete` и `DELETE /:id`.
+  2. **Frontend:**
+     - `frontend/src/lib/api/use-contacts.ts`: `useContactRelationsPreview`, обновлённые `useDeleteContact` и `useBulkDeleteContacts` с инвалидацией `contacts/repairs/deals/tasks/inbox/finance/crm-chat`.
+     - `frontend/src/components/crm/contacts/ContactMergeModal.tsx`: поддержка слияния 2+ выбранных контактов из таблицы, выбор целевого контакта через `Select`, preflight-сводка переносимых связей и конфликтов полей.
+     - `frontend/src/components/crm/contacts/ContactDeleteDialog.tsx`: модалка безопасного удаления с preflight-сводкой связей и выбором стратегии («Перенести на другой контакт» через `CreatableCombobox` или «Удалить вместе со связями» с защитой оплаченных документов).
+     - `frontend/src/app/(dashboard)/crm/contacts/page.tsx`: кнопка «Объединить контакты» в `TableBulkBar` при `>=2` выбранных контактах, кэш просмотренных контактов между страницами, подключение `ContactMergeModal` и `ContactDeleteDialog` с обновлением/закрытием `?record=id`.
+  3. **Тесты:** `backend/src/tests/contacts-safe-delete-and-preview.test.ts`, обновлены `backend/src/tests/crm-dedupe.test.ts` и `frontend/src/components/crm/contacts/contact-merge-modal.test.tsx`.
+- **Где ещё используется (Blast Radius):** `ContactCard.tsx` (кнопка слияния), `/crm/companies` и `deal-tabs.tsx` (`ContactCard`), глобальный кэш контактов/сделок/нарядов/задач/инбокса/финансов.
+- **Осталось:** деплой не выполнялся; предыдущая миграция `0148_sync_repair_orders_customer_name_from_contacts.sql` также ещё ожидает деплоя.
+
 ## 2026-12-10: Доопределение телефона MAX-клиентов (`contactCache`, `NOTIF_CONTACT`/`CHAT`/`MARK`, `CrmPipelineService`)
 - **Root Cause (подтверждено на сделке `9af2e6ec-dc51-4355-a2b4-d765f6b63789` / контакте `1daf9687-b312-4ca3-a0c0-50c8c74798be`, `max_user_id = 165171366` тенанта `remtoua`):**
   1. На момент первого сообщения в чате `490960096` (`2026-12-10 06:53:46Z`, `participantSettings: 1`) `CONTACT_INFO` (opcode 32) вернул имя `"Евгений"` без `phone`, и `MaxTsAdapter.lookupContactInfo()` закэшировал этот негативный результат на **10 минут** (`contactCache`), из-за чего на последующих сообщениях (`06:53:52`, `06:53:53`) телефон повторно не запрашивался, хотя позже `CONTACT_INFO` на аккаунте `98074187` (`79918829870`) уже отдавал `"phone": 79850996780`.
