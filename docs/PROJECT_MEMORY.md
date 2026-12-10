@@ -2458,6 +2458,15 @@
   - `backend/src/modules/channels/webchat.service.ts`: fallback-заглушка «Мы зафиксировали заявку в CRM...» заменена на честное сообщение о временной недоступности чата с запросом номера телефона и обещанием перезвонить.
 - **Верификация:** `rg` подтвердил отсутствие старой заглушки, `git diff --check` и проверка на `any`/`@ts-ignore` пройдены; `tsc`/`vitest` не запускались в worktree (нет `node_modules`). Деплой на прод не выполнялся.
 
+### 2026-12-10 — Передача известных телефонов и `context_entities` CRM в AI-агента + дозапись нового номера
+- **Первопричина:** В сделке `7aea3a9b` (бот `372efd5a`) телефон `+79150946944` уже был в `contacts`, но: (1) `agent-pipeline.service.ts` не читал `additional_phones` и `context_entities` (`companies`, `crm_tasks`, `repair_orders`, `invoices` были только в UI); (2) в `dialogue-guards.ts` при `hasKnownPhone = true` был сухой запрет без номера и сценария подтверждения актуальности, конфликтовавший с `<primary_objective>` промпта; (3) в `crm-pipeline.service.ts` новый номер от контакта с уже заполненным `phone` игнорировался вместо записи в `additional_phones`.
+- **Что изменено:**
+  - `backend/src/modules/ai/agent-pipeline.service.ts`: чтение `phone` + `additional_phones`, фильтрация и подмешивание CRM-контекста по `context_entities` (`contacts`, `deals`, `companies`, `crm_tasks`, `repair_orders`, `invoices`).
+  - `backend/src/modules/ai/dialogue-guards.ts`: директива `[LEAD CAPTURE STATE]` теперь передаёт известные номера и требует уточнить актуальность (`«Звонить на <номер>, ничего не изменилось?»`) вместо запроса с нуля.
+  - `backend/src/modules/crm/crm-pipeline.service.ts`: при новом номере у контакта с уже заполненным `phone` номер нормализуется и добавляется в `contacts.additional_phones` без дублей.
+  - `backend/src/tests/dialogue-guards.test.ts`: добавлен тест на сценарий известного телефона.
+- **Верификация:** `git diff --check` и проверка на `any`/`@ts-ignore` пройдены; `tsc`/`vitest` в worktree не запускались (нет `node_modules`). Деплой на прод не выполнялся.
+
 ### 2026-12-04 — Аудит и фикс пула API-ключей на `/admin/integrations` (маскирование, парсинг пачки, точечное удаление нерабочих)
 - **Root Cause:**
   1. В `backend/src/modules/admin/platform-config.service.ts` (`getIntegrationsConfig`) вызов `p.apiKeys.map(maskApiKey)` передавал индекс массива во второй параметр `prefixLen` (`maskApiKey(key, prefixLen)`), из-за чего ключи с индексом ≥35 раскрывались целиком в UI, а маски с индексом ≠4 не совпадали при сохранении/удалении/проверке.

@@ -101,6 +101,7 @@ interface AgentRow {
   company_profile_approved?: boolean | null;
   company_profile_approved_at?: Date | string | null;
   feedback_learning_enabled?: boolean | null;
+  context_entities?: string[] | null;
   wizard_config: WizardConfig | null;
 }
 
@@ -148,7 +149,7 @@ export class AgentPipelineService {
               a.consultant_source, a.consultant_name, a.consultant_role,
               a.fallback_models, a.knowledge_base_md, a.company_profile_summary,
               a.company_profile_approved, a.company_profile_approved_at,
-              a.feedback_learning_enabled, a.wizard_config
+              a.feedback_learning_enabled, a.context_entities, a.wizard_config
        FROM ai_agent_channel_bindings b
        JOIN ai_agents a ON a.id = b.agent_id
        WHERE b.tenant_id = $1
@@ -292,10 +293,16 @@ export class AgentPipelineService {
     }
 
     // Загружаем предыдущую историю сообщений диалога для поддержания целостного контекста
+    const enabledEntities = new Set(
+      Array.isArray(agent.context_entities) && agent.context_entities.length > 0
+        ? agent.context_entities
+        : ["contacts", "deals"],
+    );
     let conversationHistory: Array<{ role: "user" | "assistant"; content: string }> = [];
     let contactProfileContext = "";
     let knownContactName: string | undefined;
     let hasKnownPhone = false;
+    const knownPhones: string[] = [];
     let contactId: string | null = null;
     if (input.dealId) {
       try {
@@ -305,11 +312,24 @@ export class AgentPipelineService {
           channel?: string;
         }
 
-        // 1. Находим contact_id сделки для сквозной памяти по всем каналам (Webchat -> Telegram -> WhatsApp)
-        contactId = null;
+        // 1. Находим contact_id и метаданные сделки для сквозной памяти по всем каналам
+        let dealInfo: {
+          contact_id: string | null;
+          company_id: string | null;
+          title: string;
+          stage_name: string | null;
+        } | null = null;
         if (input.dealId) {
-          const dealInfo = await queryOne<{ contact_id: string | null }>(
-            `SELECT contact_id FROM deals WHERE id = $1 AND tenant_id = $2`,
+          dealInfo = await queryOne<{
+            contact_id: string | null;
+            company_id: string | null;
+            title: string;
+            stage_name: string | null;
+          }>(
+            `SELECT d.contact_id, d.company_id, d.title, s.name AS stage_name
+             FROM deals d
+             LEFT JOIN stages s ON s.id = d.stage_id
+             WHERE d.id = $1 AND d.tenant_id = $2`,
             [input.dealId, input.tenantId],
           );
           contactId = dealInfo?.contact_id ?? null;
@@ -333,9 +353,12 @@ export class AgentPipelineService {
           contactId = resolved?.id ?? null;
         }
 
+        const profileParts: string[] = [];
         let rows: HistoryMessageRow[] = [];
-        if (contactId) {
-          // Сквозная выборка истории: все сообщения контакта по всем каналам и сделкам (Webchat, Telegram, WhatsApp)
+        let companyId: string | null = dealInfo?.company_id ?? null;
+
+        if (contactId && enabledEntities.has("deals")) {
+          // Сквозная выборка истории: все сообщения контакта по всем каналам и сделкам
           rows = await query<HistoryMessageRow>(
             `SELECT m.direction, m.content, m.channel
              FROM deal_messages m
@@ -345,45 +368,6 @@ export class AgentPipelineService {
              LIMIT 16`,
             [input.tenantId, contactId],
           );
-
-          // Профиль контакта (имя, телефон, ниша, заметки) для постоянной памяти агента
-          const contactRow = await queryOne<{
-            first_name: string;
-            last_name: string;
-            phone: string;
-            notes: string;
-            custom_fields: Record<string, unknown> | null;
-          }>(
-            `SELECT first_name, last_name, phone, notes, custom_fields
-             FROM contacts
-             WHERE id = $1 AND tenant_id = $2`,
-            [contactId, input.tenantId],
-          );
-
-          if (contactRow) {
-            if (contactRow.phone && contactRow.phone.trim().length > 0) {
-              hasKnownPhone = true;
-            }
-            const profileParts: string[] = [];
-            const fullName = `${contactRow.first_name || ""} ${contactRow.last_name || ""}`.trim();
-            const hasRealName = fullName.length > 0 && !isPlaceholderName(contactRow.first_name, contactRow.last_name);
-            if (hasRealName) {
-              knownContactName = contactRow.first_name;
-              profileParts.push(`Имя клиента: ${fullName}`);
-              profileParts.push(`Имя клиента УЖЕ известно (${contactRow.first_name}). Обязательно обращайся к нему по имени и КАТЕГОРИЧЕСКИ НЕ СПРАШИВАЙ его имя повторно!`);
-            } else {
-              profileParts.push(`Имя клиента пока неизвестно. Представься сам на языке клиента (в русском: «Здравствуйте! Меня зовут {{consultant.name}}, менеджер {{tenant.name}}», в английском: "Hello! My name is {{consultant.name}}, manager at {{tenant.name}}") и вежливо спроси суть его задачи на языке клиента: «Подскажите, какой вопрос хотите решить?» / "How can I help you today?". Не трать отдельный вопрос на выяснение имени клиента.`);
-            }
-            if (contactRow.phone) profileParts.push(`Телефон: ${contactRow.phone}`);
-            if (contactRow.notes && contactRow.notes.trim()) profileParts.push(`Заметки менеджера: ${contactRow.notes.trim()}`);
-            if (contactRow.custom_fields && typeof contactRow.custom_fields === "object") {
-              const cf = contactRow.custom_fields;
-              if (cf.business_niche) profileParts.push(`Сфера деятельности клиента: ${cf.business_niche}`);
-            }
-            if (profileParts.length > 0) {
-              contactProfileContext = `ПРОФИЛЬ И КОНТЕКСТ КЛИЕНТА В CRM:\n${profileParts.join("\n")}`;
-            }
-          }
         } else {
           rows = await query<HistoryMessageRow>(
             `SELECT direction, content, channel
@@ -393,6 +377,129 @@ export class AgentPipelineService {
              LIMIT 16`,
             [input.tenantId, input.dealId],
           );
+        }
+
+        if (contactId && enabledEntities.has("contacts")) {
+          // Профиль контакта (имя, основной + доп. телефоны, ниша, заметки)
+          const contactRow = await queryOne<{
+            first_name: string;
+            last_name: string;
+            phone: string;
+            additional_phones: Array<{ number?: string }> | null;
+            company_id: string | null;
+            notes: string;
+            custom_fields: Record<string, unknown> | null;
+          }>(
+            `SELECT first_name, last_name, phone, additional_phones, company_id, notes, custom_fields
+             FROM contacts
+             WHERE id = $1 AND tenant_id = $2`,
+            [contactId, input.tenantId],
+          );
+
+          if (contactRow) {
+            if (!companyId && contactRow.company_id) {
+              companyId = contactRow.company_id;
+            }
+            const seenDigits = new Set<string>();
+            const addKnownPhone = (raw: string | undefined | null) => {
+              const trimmed = (raw ?? "").trim();
+              if (!trimmed) return;
+              const digits = trimmed.replace(/\D/g, "");
+              if (digits.length < 7 || seenDigits.has(digits)) return;
+              seenDigits.add(digits);
+              knownPhones.push(trimmed);
+            };
+            addKnownPhone(contactRow.phone);
+            if (Array.isArray(contactRow.additional_phones)) {
+              for (const p of contactRow.additional_phones) {
+                addKnownPhone(p?.number);
+              }
+            }
+            hasKnownPhone = knownPhones.length > 0;
+
+            const fullName = `${contactRow.first_name || ""} ${contactRow.last_name || ""}`.trim();
+            const hasRealName = fullName.length > 0 && !isPlaceholderName(contactRow.first_name, contactRow.last_name);
+            if (hasRealName) {
+              knownContactName = contactRow.first_name;
+              profileParts.push(`Имя клиента: ${fullName}`);
+              profileParts.push(`Имя клиента УЖЕ известно (${contactRow.first_name}). Обязательно обращайся к нему по имени и КАТЕГОРИЧЕСКИ НЕ СПРАШИВАЙ его имя повторно!`);
+            } else {
+              profileParts.push(`Имя клиента пока неизвестно. Представься сам на языке клиента (в русском: «Здравствуйте! Меня зовут {{consultant.name}}, менеджер {{tenant.name}}», в английском: "Hello! My name is {{consultant.name}}, manager at {{tenant.name}}") и вежливо спроси суть его задачи на языке клиента: «Подскажите, какой вопрос хотите решить?» / "How can I help you today?". Не трать отдельный вопрос на выяснение имени клиента.`);
+            }
+            if (knownPhones.length > 0) {
+              profileParts.push(
+                `Телефон клиента УЖЕ есть в CRM: ${knownPhones.join(", ")}. Не запрашивай номер с нуля — при необходимости уточни актуальность («Звонить на ${knownPhones[0]}, ничего не изменилось?»).`,
+              );
+            }
+            if (contactRow.notes && contactRow.notes.trim()) profileParts.push(`Заметки менеджера: ${contactRow.notes.trim()}`);
+            if (contactRow.custom_fields && typeof contactRow.custom_fields === "object") {
+              const cf = contactRow.custom_fields;
+              if (cf.business_niche) profileParts.push(`Сфера деятельности клиента: ${cf.business_niche}`);
+            }
+          }
+        }
+
+        if (dealInfo && enabledEntities.has("deals")) {
+          profileParts.push(`Текущая сделка: ${dealInfo.title}${dealInfo.stage_name ? ` (этап: ${dealInfo.stage_name})` : ""}`);
+        }
+
+        // Дополнительный CRM-контекст (Компании, Задачи, Ремонты, Счета) по настройкам context_entities
+        const [companyRow, taskRows, repairRows, invoiceRows] = await Promise.all([
+          enabledEntities.has("companies") && companyId
+            ? queryOne<{ name: string; inn: string | null }>(
+                `SELECT name, inn FROM companies WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL`,
+                [companyId, input.tenantId],
+              ).catch(() => null)
+            : Promise.resolve(null),
+          enabledEntities.has("tasks")
+            ? query<{ title: string; status: string; due_date: string | null }>(
+                `SELECT title, status, due_date::text
+                 FROM crm_tasks
+                 WHERE tenant_id = $1 AND deleted_at IS NULL AND status != 'done'
+                   AND (deal_id = $2 OR ($3::uuid IS NOT NULL AND contact_id = $3))
+                 ORDER BY created_at DESC LIMIT 3`,
+                [input.tenantId, input.dealId, contactId],
+              ).catch(() => [])
+            : Promise.resolve([]),
+          enabledEntities.has("repairs")
+            ? query<{ ticket_number: string; equipment_brand: string | null; equipment_model: string | null; status: string }>(
+                `SELECT ticket_number, equipment_brand, equipment_model, status
+                 FROM repair_orders
+                 WHERE tenant_id = $1 AND deal_id = $2 AND deleted_at IS NULL
+                 ORDER BY created_at DESC LIMIT 3`,
+                [input.tenantId, input.dealId],
+              ).catch(() => [])
+            : Promise.resolve([]),
+          enabledEntities.has("invoices")
+            ? query<{ invoice_number: string; status: string; total: string | number }>(
+                `SELECT invoice_number, status, total
+                 FROM invoices
+                 WHERE tenant_id = $1 AND deal_id = $2 AND deleted_at IS NULL
+                 ORDER BY created_at DESC LIMIT 3`,
+                [input.tenantId, input.dealId],
+              ).catch(() => [])
+            : Promise.resolve([]),
+        ]);
+
+        if (companyRow) {
+          profileParts.push(`Компания клиента: ${companyRow.name}${companyRow.inn ? ` (ИНН ${companyRow.inn})` : ""}`);
+        }
+        if (taskRows.length > 0) {
+          profileParts.push(`Задачи по сделке: ${taskRows.map((t) => `${t.title} [${t.status}]`).join("; ")}`);
+        }
+        if (repairRows.length > 0) {
+          profileParts.push(
+            `Ремонты: ${repairRows.map((r) => `#${r.ticket_number} (${[r.equipment_brand, r.equipment_model].filter(Boolean).join(" ") || "устройство"} — ${r.status})`).join("; ")}`,
+          );
+        }
+        if (invoiceRows.length > 0) {
+          profileParts.push(
+            `Счета: ${invoiceRows.map((inv) => `№${inv.invoice_number} (${inv.total} руб., ${inv.status})`).join("; ")}`,
+          );
+        }
+
+        if (profileParts.length > 0) {
+          contactProfileContext = `ПРОФИЛЬ И КОНТЕКСТ КЛИЕНТА В CRM:\n${profileParts.join("\n")}`;
         }
 
         const chronological: HistoryMessageRow[] = [...rows].reverse();
@@ -707,6 +814,7 @@ export class AgentPipelineService {
         incomingText: effectiveUserText,
         consultantName: effectiveConsultantName,
         hasKnownPhone,
+        knownPhones,
         channelType: input.channelType,
       });
 
