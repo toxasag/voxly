@@ -68,6 +68,12 @@ import {
   type TransactionClient,
 } from "../../db/client.js";
 import { AppError, NotFoundError, ValidationError } from "../../plugins/errorHandler.js";
+import {
+  formatContactFullName,
+  liveContactFullNameSql,
+  parseFullNameToContactParts,
+  syncRepairOrdersFromContactInTx,
+} from "../../lib/contact-name.js";
 import { normalizePhoneToE164 } from "../crm/contacts/dedupe.service.js";
 import { CrmEnrichmentService } from "../crm/enrichment.service.js";
 import { ensureTenantDefaults } from "../tenant/tenant-defaults.js";
@@ -303,6 +309,10 @@ export class RepairsService {
       conditions.push(
         `(ro.ticket_number ILIKE ${placeholder}
           OR ro.customer_name ILIKE ${placeholder}
+          OR ct.first_name ILIKE ${placeholder}
+          OR ct.last_name ILIKE ${placeholder}
+          OR ct.middle_name ILIKE ${placeholder}
+          OR ${liveContactFullNameSql("ct")} ILIKE ${placeholder}
           OR ro.customer_phone ILIKE ${placeholder}
           OR ro.equipment_brand ILIKE ${placeholder}
           OR ro.equipment_model ILIKE ${placeholder}
@@ -345,7 +355,11 @@ export class RepairsService {
           excludedIds,
         });
         return {
-          sql: `SELECT ro.id FROM repair_orders ro WHERE ${where} ORDER BY ro.id DESC`,
+          sql: `SELECT ro.id
+                FROM repair_orders ro
+                LEFT JOIN contacts ct ON ct.id = ro.customer_id AND ct.tenant_id = ro.tenant_id AND ct.deleted_at IS NULL
+                WHERE ${where}
+                ORDER BY ro.id DESC`,
           params,
         };
       },
@@ -515,6 +529,7 @@ export class RepairsService {
          COUNT(*) FILTER (WHERE ro.payment_status <> 'paid' AND ro.status <> 'rejected')::text AS unpaid_cnt,
          COALESCE(SUM(${effectiveCostExpr}) FILTER (WHERE ro.payment_status <> 'paid' AND ro.status <> 'rejected'), 0)::text AS unpaid_amount
        FROM repair_orders ro
+       LEFT JOIN contacts ct ON ct.id = ro.customer_id AND ct.tenant_id = ro.tenant_id AND ct.deleted_at IS NULL
        WHERE ${where}`,
       params,
     );
@@ -531,7 +546,7 @@ export class RepairsService {
           secondaryExpr: nullableTextExpr("ro.equipment_model"),
           nullable: true,
         },
-        customer_name: nullableTextExpr("ro.customer_name"),
+        customer_name: nullableTextExpr(liveContactFullNameSql("ct", "ro.customer_name")),
         deal: { expr: nullableTextExpr("d.title"), nullable: true },
         deal_title: { expr: nullableTextExpr("d.title"), nullable: true },
         status: "ro.status",
@@ -550,7 +565,8 @@ export class RepairsService {
 
     const rows = await query<RepairOrderRow>(
       `SELECT
-         ro.id, ro.tenant_id, ro.ticket_number, ro.deal_id, ro.customer_id, ro.customer_name, ro.customer_phone,
+         ro.id, ro.tenant_id, ro.ticket_number, ro.deal_id, ro.customer_id,
+         ${liveContactFullNameSql("ct", "ro.customer_name")} AS customer_name, ro.customer_phone,
          ro.equipment_type, ro.equipment_brand, ro.equipment_model, ro.equipment_serial,
          ro.package_contents, ro.package_contents_items, ro.appearance, ro.defect_description, ro.malfunctions, ro.defect_photos,
          ro.additional_contacts, ro.status, ro.payment_status, ro.priority, ro.master_id, ro.master_name,
@@ -579,7 +595,7 @@ export class RepairsService {
        FROM repair_orders ro
        LEFT JOIN deals d ON d.id = ro.deal_id AND d.tenant_id = ro.tenant_id AND d.deleted_at IS NULL
        LEFT JOIN stages st ON st.id = d.stage_id
-       LEFT JOIN contacts ct ON ct.id = ro.customer_id AND ct.tenant_id = ro.tenant_id
+       LEFT JOIN contacts ct ON ct.id = ro.customer_id AND ct.tenant_id = ro.tenant_id AND ct.deleted_at IS NULL
        LEFT JOIN companies c ON c.id = COALESCE(d.company_id, ct.company_id) AND c.tenant_id = ro.tenant_id
        WHERE ${where}
        ORDER BY ${orderBy}
@@ -675,7 +691,8 @@ export class RepairsService {
     await recalculateRepairPaymentStatus(tenantId, id);
     const row = await queryOne<RepairOrderRow>(
       `SELECT
-         ro.id, ro.tenant_id, ro.ticket_number, ro.deal_id, ro.customer_id, ro.customer_name, ro.customer_phone,
+         ro.id, ro.tenant_id, ro.ticket_number, ro.deal_id, ro.customer_id,
+         ${liveContactFullNameSql("ct", "ro.customer_name")} AS customer_name, ro.customer_phone,
          ro.equipment_type, ro.equipment_brand, ro.equipment_model, ro.equipment_serial,
          ro.package_contents, ro.package_contents_items, ro.appearance, ro.defect_description, ro.malfunctions, ro.defect_photos,
          ro.additional_contacts, ro.status, ro.payment_status, ro.priority, ro.master_id, ro.master_name,
@@ -704,7 +721,7 @@ export class RepairsService {
        FROM repair_orders ro
        LEFT JOIN deals d ON d.id = ro.deal_id AND d.tenant_id = ro.tenant_id AND d.deleted_at IS NULL
        LEFT JOIN stages st ON st.id = d.stage_id
-       LEFT JOIN contacts ct ON ct.id = ro.customer_id AND ct.tenant_id = ro.tenant_id
+       LEFT JOIN contacts ct ON ct.id = ro.customer_id AND ct.tenant_id = ro.tenant_id AND ct.deleted_at IS NULL
        LEFT JOIN companies c ON c.id = COALESCE(d.company_id, ct.company_id) AND c.tenant_id = ro.tenant_id
        WHERE ro.tenant_id = $1 AND ro.id = $2 AND ro.deleted_at IS NULL`,
       [tenantId, id],
@@ -1586,12 +1603,21 @@ export class RepairsService {
       const custId = nullIfBlank(payload.customer_id);
       if (custId !== null) {
         push("customer_id", custId);
-        const contact = await queryOne<{ first_name: string; last_name: string; phone: string }>(
-          `SELECT first_name, last_name, phone FROM contacts WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL`,
+        const contact = await queryOne<{
+          first_name: string;
+          last_name: string | null;
+          middle_name: string | null;
+          phone: string;
+        }>(
+          `SELECT first_name, last_name, middle_name, phone FROM contacts WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL`,
           [tenantId, custId],
         );
         if (contact) {
-          const fullName = `${contact.first_name || ""} ${contact.last_name || ""}`.trim();
+          const fullName = formatContactFullName({
+            firstName: contact.first_name,
+            lastName: contact.last_name,
+            middleName: contact.middle_name,
+          });
           if (fullName && payload.customer_name === undefined) {
             push("customer_name", fullName);
           }
@@ -1725,16 +1751,20 @@ export class RepairsService {
     const current = await this.get(tenantId, id);
     if (!current) return null;
 
-    // Синхронизация данных связанного контакта
+    // Синхронизация данных связанного контакта и остальных нарядов клиента
     if (current.customerId && (payload.customer_name || payload.customer_phone || payload.customer_email !== undefined)) {
       const contactAssignments: string[] = [];
       const contactParams: SqlParam[] = [tenantId, current.customerId];
+      let syncedFullName: string | undefined;
       if (payload.customer_name) {
-        const parts = payload.customer_name.trim().split(/\s+/);
-        contactParams.push(parts[0] || payload.customer_name);
+        const parsedName = parseFullNameToContactParts(payload.customer_name);
+        contactParams.push(parsedName.firstName || payload.customer_name.trim());
         contactAssignments.push(`first_name = $${contactParams.length}`);
-        contactParams.push(parts.slice(1).join(" "));
+        contactParams.push(parsedName.lastName);
         contactAssignments.push(`last_name = $${contactParams.length}`);
+        contactParams.push(parsedName.middleName);
+        contactAssignments.push(`middle_name = $${contactParams.length}`);
+        syncedFullName = formatContactFullName(parsedName) || payload.customer_name.trim();
       }
       if (payload.customer_phone) {
         contactParams.push(payload.customer_phone.trim());
@@ -1748,6 +1778,17 @@ export class RepairsService {
         await query(
           `UPDATE contacts SET ${contactAssignments.join(", ")} WHERE tenant_id = $1 AND id = $2`,
           contactParams,
+        ).catch(() => {});
+      }
+      if (syncedFullName) {
+        await syncRepairOrdersFromContactInTx(
+          { query },
+          tenantId,
+          current.customerId,
+          {
+            fullName: syncedFullName,
+            excludeRepairOrderId: id,
+          },
         ).catch(() => {});
       }
     }
@@ -3989,7 +4030,7 @@ export class RepairsService {
       }>(
         `SELECT
            ro.id, ro.ticket_number, ro.deal_id, d.title AS deal_title,
-           ro.customer_id, ro.customer_name, ro.customer_phone,
+           ro.customer_id, ${liveContactFullNameSql("ct", "ro.customer_name")} AS customer_name, ro.customer_phone,
            ro.equipment_type, ro.equipment_brand, ro.equipment_model, ro.equipment_serial,
            ro.package_contents, ro.package_contents_items, ro.defect_description, ro.malfunctions,
            ro.status, ro.master_name, ro.estimated_cost, ro.final_cost,
@@ -4000,6 +4041,7 @@ export class RepairsService {
              '[]'::json
            ) AS works
          FROM repair_orders ro
+         LEFT JOIN contacts ct ON ct.id = ro.customer_id AND ct.tenant_id = ro.tenant_id AND ct.deleted_at IS NULL
          LEFT JOIN deals d ON d.id = ro.deal_id AND d.tenant_id = ro.tenant_id
          WHERE ro.tenant_id = $1
            AND lower(btrim(ro.equipment_serial)) = lower($2)
@@ -4172,12 +4214,13 @@ export class RepairsService {
       created_at: Date | string;
     }>(
       `SELECT DISTINCT ON (ro.id)
-              ro.id, ro.ticket_number, ro.deal_id, ro.customer_id, ro.customer_name, ro.customer_phone,
+              ro.id, ro.ticket_number, ro.deal_id, ro.customer_id,
+              ${liveContactFullNameSql("ct", "ro.customer_name")} AS customer_name, ro.customer_phone,
               ro.equipment_type, ro.equipment_brand, ro.equipment_model, ro.equipment_serial,
               ro.status, ro.payment_status, ro.estimated_cost, ro.final_cost, ro.created_at
        FROM repair_orders ro
        LEFT JOIN deals d ON d.id = ro.deal_id AND d.tenant_id = ro.tenant_id AND d.deleted_at IS NULL
-       LEFT JOIN contacts ct ON ct.id = ro.customer_id AND ct.tenant_id = ro.tenant_id
+       LEFT JOIN contacts ct ON ct.id = ro.customer_id AND ct.tenant_id = ro.tenant_id AND ct.deleted_at IS NULL
        WHERE ro.tenant_id = $1
          AND ro.deleted_at IS NULL
          AND (

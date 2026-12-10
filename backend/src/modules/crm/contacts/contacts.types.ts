@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { toIso } from "../../../lib/date.utils.js";
+import { bulkActionSchema } from "../../../lib/table-query.js";
 
 // ---------------------------------------------------------------------------
 // Контакт.
@@ -491,5 +492,125 @@ export interface CallerIdLookupDTO {
   phone: string;
   normalizedPhone: string;
   contact: CallerIdContactDTO | null;
+}
+
+export const contactDeleteStrategySchema = z.enum(["cascade", "transfer"]);
+export type ContactDeleteStrategy = z.infer<typeof contactDeleteStrategySchema>;
+
+export const contactDeleteOptionsSchema = z
+  .object({
+    strategy: contactDeleteStrategySchema.default("cascade"),
+    target_contact_id: z.string().uuid("target_contact_id must be a UUID").optional(),
+  })
+  .refine(
+    (data) => data.strategy !== "transfer" || Boolean(data.target_contact_id),
+    {
+      message: "Для переноса связей выберите целевой контакт",
+      path: ["target_contact_id"],
+    },
+  );
+
+export const bulkDeleteContactsSchema = bulkActionSchema.extend({
+  strategy: contactDeleteStrategySchema.default("cascade"),
+  target_contact_id: z.string().uuid("target_contact_id must be a UUID").optional(),
+}).refine(
+  (data) => data.strategy !== "transfer" || Boolean(data.target_contact_id),
+  {
+    message: "Для переноса связей выберите целевой контакт",
+    path: ["target_contact_id"],
+  },
+);
+
+export const contactRelationsPreviewSchema = z.union([
+  z.object({
+    ids: z.array(z.string().uuid("id must be a UUID")).min(1, "Укажите хотя бы один контакт"),
+  }),
+  bulkActionSchema,
+]);
+
+export type ContactRelationsPreviewInput = z.infer<typeof contactRelationsPreviewSchema>;
+
+export interface ContactPreviewCardDTO {
+  id: string;
+  fullName: string;
+  firstName: string;
+  lastName: string;
+  middleName: string;
+  phone: string;
+  phones: ContactPhoneDTO[];
+  email: string | null;
+  companyId: string | null;
+  companyName: string;
+  socials: ContactSocialDTO[];
+  channel: ContactChannel;
+  jobTitle: string;
+  city: string;
+  address: string;
+}
+
+export interface ContactPerEntityCountsDTO {
+  deals: number;
+  repairOrders: number;
+  tasks: number;
+  notes: number;
+  activities: number;
+  messages: number;
+  invoices: number;
+  transactions: number;
+}
+
+export interface ContactRelationsPreviewDTO {
+  contactIds: string[];
+  totalContacts: number;
+  contacts: ContactPreviewCardDTO[];
+  counts: {
+    deals: number;
+    repairOrders: number;
+    tasks: number;
+    notes: number;
+    activities: number;
+    messages: number;
+    companies: number;
+    invoices: number;
+    paidInvoices: number;
+    transactions: number;
+    conversions: number;
+  };
+  perContactCounts: Record<string, ContactPerEntityCountsDTO>;
+  hasRelations: boolean;
+  hasProtectedFinance: boolean;
+  items: {
+    deals: Array<{ id: string; title: string; budget: number; currency: string }>;
+    repairOrders: Array<{ id: string; ticketNumber: string; equipmentLabel: string; status: string }>;
+    companies: Array<{ id: string; name: string }>;
+  };
+  conflicts: {
+    names: string[];
+    emails: string[];
+    companies: Array<{ id: string | null; name: string }>;
+    phones: string[];
+    socials: ContactSocialDTO[];
+    hasFieldConflicts: boolean;
+  };
+}
+
+export interface ContactDeleteResultDTO {
+  count: number;
+  strategy: ContactDeleteStrategy;
+  transferredToContactId: string | null;
+  dealsDeleted: number;
+  dealsUnlinked: number;
+  dealsTransferred: number;
+  repairsDeleted: number;
+  repairsUnlinked: number;
+  repairsTransferred: number;
+  tasksDeleted: number;
+  tasksTransferred: number;
+  notesDeleted: number;
+  notesTransferred: number;
+  activitiesCleaned: number;
+  activitiesTransferred: number;
+  messagesDeleted: number;
+  protectedFinancePreserved: boolean;
 }
 

@@ -676,7 +676,7 @@ export function cleanContactDisplayName(raw: string | null | undefined): {
 
   if (words.length >= 2 && words[1]) {
     const rawLast = words[1];
-    if (!isPlaceholderName("", rawLast)) {
+    if (!isLikelyNonNameWord(rawLast)) {
       lastName = rawLast.charAt(0).toUpperCase() + rawLast.slice(1);
     }
   }

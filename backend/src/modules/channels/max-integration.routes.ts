@@ -1,5 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
-import type { FastifyBaseLogger, FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import QRCode from "qrcode";
 
@@ -243,6 +243,11 @@ async function downloadMaxMediaBuffer(opts: {
       });
 }
 
+export interface MaxSyncLogger {
+  warn: (obj: unknown, msg: string) => void;
+  info?: (obj: unknown, msg: string) => void;
+}
+
 async function resolveAndStoreMaxAttachment(opts: {
   tenantId: string;
   botId: string;
@@ -250,7 +255,7 @@ async function resolveAndStoreMaxAttachment(opts: {
   fileName?: string;
   mimeType?: string;
   isNativeTs?: boolean;
-  log?: FastifyBaseLogger;
+  log?: MaxSyncLogger;
 }): Promise<{ url: string; mimeType: string } | null> {
   const stored = await storeMaxMessageAttachments({
     tenantId: opts.tenantId,
@@ -278,10 +283,11 @@ export async function syncMaxDialogHistory(opts: {
   channelAccountId: string;
   peerId: string;
   peerPhone?: string | null;
+  peerPhones?: string[];
   peerUserId?: string | null;
   senderName?: string;
   preloadedDialogs?: MaxPrivateDialogsResponse;
-  log?: FastifyBaseLogger;
+  log?: MaxSyncLogger;
 }): Promise<number> {
   const acc = await runWithTenantContext(opts.tenantId, () =>
     queryOne<{ credentials: Record<string, unknown> | null }>(
@@ -304,13 +310,23 @@ export async function syncMaxDialogHistory(opts: {
 
   if (!resp.ok || !Array.isArray(resp.dialogs)) return 0;
 
-  const cleanPhone = opts.peerPhone ? opts.peerPhone.replace(/\D/g, "") : "";
+  const candidateTail10s = Array.from(
+    new Set(
+      [opts.peerPhone, ...(opts.peerPhones ?? [])]
+        .map((raw) => (raw ? raw.replace(/\D/g, "") : ""))
+        .filter((d) => d.length >= 10)
+        .map((d) => d.slice(-10)),
+    ),
+  );
   const cleanPeerUserId = opts.peerUserId ? opts.peerUserId.trim() : "";
   const cleanPeerId = opts.peerId ? opts.peerId.trim() : "";
   const target = resp.dialogs.find((d) => {
     if (cleanPeerId && (d.chatId === cleanPeerId || d.userId === cleanPeerId)) return true;
     if (cleanPeerUserId && (d.userId === cleanPeerUserId || d.chatId === cleanPeerUserId)) return true;
-    if (cleanPhone.length >= 10 && d.phone && d.phone.replace(/\D/g, "").endsWith(cleanPhone.slice(-10))) return true;
+    if (candidateTail10s.length > 0 && d.phone) {
+      const dialogTail10 = d.phone.replace(/\D/g, "").slice(-10);
+      if (dialogTail10.length === 10 && candidateTail10s.includes(dialogTail10)) return true;
+    }
     return false;
   });
 
@@ -539,7 +555,7 @@ export async function syncMaxDialogHistory(opts: {
     }
   });
 
-  opts.log?.info({ dealId: opts.dealId, insertedCount }, "MAX dialog history synced to deal");
+  opts.log?.info?.({ dealId: opts.dealId, insertedCount }, "MAX dialog history synced to deal");
   return insertedCount;
 }
 

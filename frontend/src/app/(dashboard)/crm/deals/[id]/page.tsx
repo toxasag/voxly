@@ -92,9 +92,9 @@ function DealDetailContent() {
   if (currentDeal === undefined) return null;
 
   return (
-    <div className="-m-6 flex h-[calc(100vh-4rem)] flex-col">
-      <div className="flex shrink-0 items-center gap-3 border-b border-[#e5e5e5] bg-white px-6 py-3">
-        <Link href="/crm/deals" className="flex items-center gap-1.5 rounded-[8px] px-3 py-1.5 text-sm text-[#666666] hover:bg-[#fafafa] hover:text-[#111111]">
+    <div className="flex flex-col -mx-4 -mt-3 -mb-20 h-[calc(100dvh-2.75rem-4rem)] md:-mx-5 md:-my-4 md:h-[calc(100dvh-2.75rem)]">
+      <div className="flex shrink-0 items-center gap-2 border-b border-[#e5e5e5] bg-white px-3 py-2.5 md:gap-3 md:px-6 md:py-3">
+        <Link href="/crm/deals" className="flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-[8px] px-2.5 py-1.5 text-sm text-[#666666] hover:bg-[#fafafa] hover:text-[#111111] md:px-3">
           <ChevronLeft className="h-4 w-4" />
           Назад к воронке
         </Link>
