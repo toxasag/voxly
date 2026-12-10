@@ -16,7 +16,7 @@ import { bulkActionSchema } from "../../../lib/table-query.js";
 // компании, а номер может быть скрыт настройками приватности мессенджера.
 // ---------------------------------------------------------------------------
 
-export const contactChannelSchema = z.enum(["telegram", "whatsapp", "max", "rumax", "phone", "email"]);
+export const contactChannelSchema = z.enum(["telegram", "whatsapp", "max", "rumax", "phone", "email", "web_form"]);
 
 export const contactTypeSchema = z.enum(["customer", "vendor"]);
 export type ContactType = z.infer<typeof contactTypeSchema>;

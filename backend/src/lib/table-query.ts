@@ -136,3 +136,41 @@ export async function resolveBulkTargetIds(options: {
     : await query<{ id: string }>(sql, params);
   return rows.map((r: { id: string }) => r.id);
 }
+
+/**
+ * Извлекает варианты цифрового поиска для телефонных запросов (`79855014040`,
+ * `+7 (985) 501-40-40`, `89855014040`, `985-501-40-40`), чтобы поиск в CRM
+ * не зависел от ведущей 7/8 и форматирования.
+ */
+export function extractPhoneSearchPatterns(rawQuery: string): string[] {
+  const trimmed = rawQuery.trim();
+  if (!trimmed) return [];
+
+  const hasLetters = /[a-zA-Zа-яА-ЯёЁ]/.test(trimmed);
+  const digits = trimmed.replace(/\D/g, "");
+  if (digits.length < 4) return [];
+  if (hasLetters && digits.length < 6) return [];
+
+  const patterns: string[] = [digits];
+  if (digits.length === 11 && (digits.startsWith("7") || digits.startsWith("8"))) {
+    const withSeven = `7${digits.slice(1)}`;
+    if (!patterns.includes(withSeven)) patterns.push(withSeven);
+    const last10 = digits.slice(-10);
+    if (!patterns.includes(last10)) patterns.push(last10);
+  }
+  return patterns;
+}
+
+/**
+ * Канонический цифровой суффикс для LIKE-сравнения через `regexp_replace(..., '\D', '', 'g')`.
+ * Для российских 11-значных номеров возвращает 10 цифр без ведущей 7/8.
+ */
+export function extractCanonicalPhoneNeedle(rawQuery: string): string | null {
+  const patterns = extractPhoneSearchPatterns(rawQuery);
+  if (patterns.length === 0) return null;
+  const trimmedDigits = rawQuery.replace(/\D/g, "");
+  if (trimmedDigits.length === 11 && (trimmedDigits.startsWith("7") || trimmedDigits.startsWith("8"))) {
+    return trimmedDigits.slice(-10);
+  }
+  return patterns[0] ?? null;
+}

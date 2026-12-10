@@ -658,9 +658,13 @@ export class CrmPipelineService {
                  true
                ),
                '{visitor_ids}',
-               CASE 
+               CASE
                  WHEN jsonb_typeof(COALESCE(custom_fields->'visitor_ids', '[]'::jsonb)) = 'array'
-                 THEN (COALESCE(custom_fields->'visitor_ids', '[]'::jsonb) || to_jsonb($1::text))
+                 THEN CASE
+                   WHEN (custom_fields->'visitor_ids') @> to_jsonb($1::text)
+                   THEN (custom_fields->'visitor_ids')
+                   ELSE (COALESCE(custom_fields->'visitor_ids', '[]'::jsonb) || to_jsonb($1::text))
+                 END
                  ELSE jsonb_build_array($1::text)
                END,
                true
@@ -942,7 +946,8 @@ export class CrmPipelineService {
       }
 
       const effectiveThreadId = input.chatThreadId || (input.channel === "max" ? input.chatId : undefined);
-      const activeDeal = await this.findActiveDeal(tx, input.tenantId, contactId, effectiveThreadId);
+      const effectiveSourceWidgetId = input.channel === "webchat" && input.channelAccountId ? input.channelAccountId : undefined;
+      const activeDeal = await this.findActiveDeal(tx, input.tenantId, contactId, effectiveThreadId, effectiveSourceWidgetId);
 
       let dealId: string;
       let isNewDeal = false;
@@ -2227,8 +2232,13 @@ export class CrmPipelineService {
     tenantId: string,
     contactId: string,
     chatThreadId?: string,
+    sourceWidgetId?: string,
   ): Promise<{ id: string } | null> {
     const threadId = chatThreadId?.trim() || null;
+    const rawWidgetId = sourceWidgetId?.trim() || "";
+    const widgetId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawWidgetId)
+      ? rawWidgetId
+      : null;
     const row = await tx.queryOne<{
       id: string;
       stage_name: string;
@@ -2242,14 +2252,22 @@ export class CrmPipelineService {
        WHERE d.tenant_id = $1
          AND (
            ($3::text IS NOT NULL AND d.chat_thread_id = $3)
-           OR (d.contact_id = $2 AND (d.status IS NULL OR d.status != 'duplicate'))
+           OR (
+             d.contact_id = $2
+             AND (d.status IS NULL OR d.status != 'duplicate')
+             AND ($4::uuid IS NULL OR d.source_widget_id IS NULL OR d.source_widget_id = $4::uuid)
+           )
          )
          AND d.deleted_at IS NULL
+         AND d.closed_at IS NULL
          AND s.is_won = false
          AND s.is_lost = false
-       ORDER BY (CASE WHEN $3::text IS NOT NULL AND d.chat_thread_id = $3 THEN 0 ELSE 1 END), d.created_at DESC
+       ORDER BY
+         (CASE WHEN $3::text IS NOT NULL AND d.chat_thread_id = $3 THEN 0 ELSE 1 END),
+         (CASE WHEN $4::uuid IS NOT NULL AND d.source_widget_id = $4::uuid THEN 0 ELSE 1 END),
+         d.created_at DESC
        LIMIT 1`,
-      [tenantId, contactId, threadId],
+      [tenantId, contactId, threadId, widgetId],
     );
 
     if (row && row.is_stale_first_contact) {

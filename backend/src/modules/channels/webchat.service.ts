@@ -1044,7 +1044,8 @@ export class WebchatService {
 
     // 5. Если AI-агент не ответил (нет агента, агент на паузе, ошибка модели, недостаточный баланс) —
     // отправляем автоответ виджета и ОБЯЗАТЕЛЬНО фиксируем его в CRM в deal_messages,
-    // НО никогда не перезаписываем чат заглушкой, если клиент уже оборвал запрос или параллельный ретрай уже ответил.
+    // НО никогда не перезаписываем чат заглушкой, если клиент уже оборвал запрос
+    // или параллельный запрос/ретрай уже отправил живой ответ.
     if (crmResult.dealId) {
       if (input.signal?.aborted) {
         this.log.info(
@@ -1065,18 +1066,22 @@ export class WebchatService {
         };
       }
 
-      const alreadyRepliedDuringRequest = await runWithTenantContext(account.tenantId, async () => {
+      const hasFreshRealReply = await runWithTenantContext(account.tenantId, async () => {
         const row = await queryOne<{ id: string }>(
           `SELECT id FROM deal_messages
-           WHERE tenant_id = $1 AND deal_id = $2 AND direction = 'outbound'
-             AND created_at >= $3
+           WHERE tenant_id = $1 AND deal_id = $2
+             AND direction = 'outbound'
+             AND (
+               created_at >= $3
+               OR (source IN ('ai', 'manager') AND created_at > now() - interval '30 seconds')
+             )
            LIMIT 1`,
           [account.tenantId, crmResult.dealId, requestStartedAt],
         );
         return row !== null;
       }).catch(() => false);
 
-      if (alreadyRepliedDuringRequest) {
+      if (hasFreshRealReply) {
         this.log.info(
           {
             outcomeKind: outcome.kind,
@@ -1085,7 +1090,7 @@ export class WebchatService {
             channelAccountId: account.id,
             visitorId: input.visitorId,
           },
-          "[WebchatService] Parallel retry already delivered outbound reply during request, skipping fallback auto-reply",
+          "[WebchatService] Outbound reply already delivered by a parallel request, skipping fallback auto-reply",
         );
         return {
           dealId: crmResult.dealId,

@@ -75,7 +75,7 @@ import type { ContactChannel, CreateContactPayload } from "@/schemas/contact.sch
 import { cn } from "@/lib/utils";
 
 const CHANNEL_TAG_COLORS: Record<ContactChannel, "sky" | "emerald" | "violet" | "amber" | "cyan"> = {
-  telegram: "sky", whatsapp: "emerald", max: "violet", rumax: "violet", phone: "amber", email: "cyan",
+  telegram: "sky", whatsapp: "emerald", max: "violet", rumax: "violet", phone: "amber", email: "cyan", web_form: "sky",
 };
 
 const CHANNEL_FILTERS = [
@@ -86,6 +86,7 @@ const CHANNEL_FILTERS = [
   { value: "rumax", label: "RuMAX" },
   { value: "phone", label: "Телефон" },
   { value: "email", label: "E-mail" },
+  { value: "web_form", label: "Форма сайта" },
 ] as const;
 
 const CONTACT_TYPE_FILTERS = [
