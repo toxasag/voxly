@@ -66,6 +66,31 @@ function formatCurrency(amount: number, currency: string = "RUB"): string {
   }
 }
 
+function resolveStageColor(rawColor: string | null | undefined): string {
+  const token = (rawColor ?? "").trim().toLowerCase();
+  if (/^#[0-9a-f]{6}$/i.test(token)) {
+    return token;
+  }
+  switch (token) {
+    case "slate":
+      return "#64748b";
+    case "amber":
+      return "#d97706";
+    case "emerald":
+      return "#059669";
+    case "rose":
+      return "#e11d48";
+    case "sky":
+      return "#0284c7";
+    case "indigo":
+      return "#4a38f5";
+    case "violet":
+      return "#7c3aed";
+    default:
+      return "#4a38f5";
+  }
+}
+
 export function RepairClientSection({ form }: RepairClientSectionProps) {
   const customerPhone = form.watch("customer_phone") ?? "";
   const customerName = form.watch("customer_name") ?? "";
@@ -92,6 +117,9 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
     lastLocalPhoneRef.current = customerPhone;
     setPhoneInput(formatted);
     setDebouncedPhone(formatted);
+    if (formatted) {
+      setIsManuallyDetached(false);
+    }
   }, [customerPhone]);
 
   // Организация и реквизиты
@@ -1076,6 +1104,7 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
               {activeDeals.map((deal) => {
                 const isSelected = dealId === deal.id;
                 const isExpanded = expandedDealId === deal.id;
+                const stageHex = resolveStageColor(deal.stageColor);
 
                 return (
                   <div
@@ -1111,13 +1140,13 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
                             <span
                               className="inline-flex items-center gap-1 rounded-[4px] px-1.5 py-0.5 text-[11px] font-medium"
                               style={{
-                                backgroundColor: `${deal.stageColor}18`,
-                                color: deal.stageColor,
+                                backgroundColor: `${stageHex}18`,
+                                color: stageHex,
                               }}
                             >
                               <span
                                 className="h-1.5 w-1.5 rounded-full"
-                                style={{ backgroundColor: deal.stageColor }}
+                                style={{ backgroundColor: stageHex }}
                               />
                               {deal.stageName}
                             </span>

@@ -1093,62 +1093,72 @@ export class DealsService {
     if (!dealId) return;
 
     try {
-      // 1. Проверяем, есть ли наряды у этой сделки и все ли они выданы и оплачены
-      const stats = await queryOne<{
-        total_orders: string;
-        completed_paid_orders: string;
-      }>(
-        `SELECT
-           COUNT(*)::text AS total_orders,
-           COUNT(*) FILTER (WHERE status = 'issued' AND payment_status = 'paid')::text AS completed_paid_orders
-         FROM repair_orders
-         WHERE tenant_id = $1 AND deal_id = $2 AND deleted_at IS NULL`,
-        [tenantId, dealId],
-      );
+      const target = await withTenant(tenantId, async (tx) => {
+        // 1. Проверяем, есть ли активные (не отменённые) наряды у этой сделки и все ли они выданы и оплачены
+        const stats = await tx.queryOne<{
+          active_orders: string;
+          completed_paid_orders: string;
+        }>(
+          `SELECT
+             COUNT(*) FILTER (WHERE status NOT IN ('cancelled', 'rejected'))::text AS active_orders,
+             COUNT(*) FILTER (WHERE status = 'issued' AND payment_status = 'paid')::text AS completed_paid_orders
+           FROM repair_orders
+           WHERE tenant_id = $1 AND deal_id = $2 AND deleted_at IS NULL`,
+          [tenantId, dealId],
+        );
 
-      const total = parseInt(stats?.total_orders ?? "0", 10);
-      const completedPaid = parseInt(stats?.completed_paid_orders ?? "0", 10);
+        const activeOrders = parseInt(stats?.active_orders ?? "0", 10);
+        const completedPaid = parseInt(stats?.completed_paid_orders ?? "0", 10);
 
-      // Если нарядов нет или не все выданы и оплачены — завершать сделку нельзя
-      if (total === 0 || total !== completedPaid) {
+        // Если нарядов нет или не все активные выданы и оплачены — завершать сделку нельзя
+        if (activeOrders === 0 || activeOrders !== completedPaid) {
+          return null;
+        }
+
+        // 2. Получаем сделку и проверяем, не завершена ли она уже успешно
+        const deal = await tx.queryOne<{
+          id: string;
+          pipeline_id: string;
+          stage_id: string;
+          created_by: string;
+          owner_id: string | null;
+          is_won: boolean;
+        }>(
+          `SELECT d.id, d.pipeline_id, d.stage_id, d.created_by, d.owner_id, s.is_won
+           FROM deals d
+           JOIN stages s ON s.id = d.stage_id
+           WHERE d.tenant_id = $1 AND d.id = $2 AND d.deleted_at IS NULL`,
+          [tenantId, dealId],
+        );
+
+        if (!deal || deal.is_won) {
+          return null;
+        }
+
+        // 3. Находим стадию «Успешно реализовано» (is_won = true) воронки сделки
+        const wonStage = await tx.queryOne<{ id: string }>(
+          `SELECT id FROM stages
+           WHERE pipeline_id = $1 AND is_won = true
+           ORDER BY sort_order ASC
+           LIMIT 1`,
+          [deal.pipeline_id],
+        );
+
+        if (!wonStage || wonStage.id === deal.stage_id) {
+          return null;
+        }
+
+        return {
+          stageId: wonStage.id,
+          changedBy: authorId || deal.owner_id || deal.created_by,
+        };
+      });
+
+      if (!target) {
         return;
       }
 
-      // 2. Получаем сделку и проверяем, не завершена ли она уже успешно
-      const deal = await queryOne<{
-        id: string;
-        pipeline_id: string;
-        stage_id: string;
-        created_by: string;
-        owner_id: string | null;
-        is_won: boolean;
-      }>(
-        `SELECT d.id, d.pipeline_id, d.stage_id, d.created_by, d.owner_id, s.is_won
-         FROM deals d
-         JOIN stages s ON s.id = d.stage_id
-         WHERE d.tenant_id = $1 AND d.id = $2 AND d.deleted_at IS NULL`,
-        [tenantId, dealId],
-      );
-
-      if (!deal || deal.is_won) {
-        return;
-      }
-
-      // 3. Находим стадию «Успешно реализовано» (is_won = true) воронки сделки
-      const wonStage = await queryOne<{ id: string }>(
-        `SELECT id FROM stages
-         WHERE pipeline_id = $1 AND is_won = true
-         ORDER BY sort_order ASC
-         LIMIT 1`,
-        [deal.pipeline_id],
-      );
-
-      if (!wonStage || wonStage.id === deal.stage_id) {
-        return;
-      }
-
-      const changedBy = authorId || deal.owner_id || deal.created_by;
-      await this.moveStage(tenantId, dealId, wonStage.id, changedBy);
+      await this.moveStage(tenantId, dealId, target.stageId, target.changedBy);
     } catch (err) {
       console.error("[deals.service] Failed to sync deal completion from repairs:", { err, dealId });
     }

@@ -869,23 +869,59 @@ export interface ServiceDictionariesDTO {
   categories?: DictionaryItemDTO[];
 }
 
+export interface EquipmentHistoryWorkDTO {
+  id: string;
+  description: string;
+  quantity?: number;
+  unitPrice?: number;
+  cost: number;
+  masterName: string;
+}
+
+export interface EquipmentHistoryPartDTO {
+  id: string;
+  name: string;
+  article: string;
+  quantity: number;
+  retailPrice: number;
+  total: number;
+  status: string;
+}
+
+export interface EquipmentHistoryNoteDTO {
+  id: string;
+  authorName: string;
+  kind: string;
+  content: string;
+  fromStatus: string | null;
+  toStatus: string | null;
+  createdAt: string;
+}
+
 export interface EquipmentHistoryItemDTO {
   id: string;
   ticketNumber: string;
   dealId?: string | null;
   dealTitle?: string | null;
+  customerId?: string | null;
   customerName?: string;
   customerPhone?: string;
+  customerCompanyName?: string | null;
   receivedAt: string;
   completedAt: string | null;
   deliveredAt: string | null;
   status: string;
+  paymentStatus?: RepairPaymentStatus | string;
   defectDescription: string;
   malfunctions: string[];
   estimatedCost: number;
   finalCost: number | null;
   masterName: string;
-  works?: { id: string; description: string; cost: number; masterName: string }[];
+  orderNotes?: string;
+  diagnostics?: DiagnosticsData | null;
+  works?: EquipmentHistoryWorkDTO[];
+  parts?: EquipmentHistoryPartDTO[];
+  notes?: EquipmentHistoryNoteDTO[];
 }
 
 export interface EquipmentSearchSerialResultDTO {
@@ -901,6 +937,16 @@ export interface EquipmentSearchSerialResultDTO {
     id: string;
     name: string;
     phone: string;
+    email?: string | null;
+    company?: {
+      id: string;
+      name: string;
+      inn: string;
+      ogrn: string;
+      bik: string;
+      accountNumber: string;
+      legalAddress: string;
+    } | null;
   } | null;
   historyCount: number;
   history: EquipmentHistoryItemDTO[];

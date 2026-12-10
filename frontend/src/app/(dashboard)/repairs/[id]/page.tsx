@@ -1716,7 +1716,7 @@ export default function RepairDetailPage() {
                                   href={`/repairs/${item.id}`}
                                   className="font-mono text-xs font-semibold text-[#4a38f5] hover:underline"
                                 >
-                                  №{item.ticketNumber}
+                                  {item.ticketNumber.startsWith("№") ? item.ticketNumber : `№${item.ticketNumber}`}
                                 </Link>
                                 {isCurrentTicket && (
                                   <span className="rounded bg-[#4a38f5]/10 text-[#4a38f5] text-[10px] font-medium px-1.5 py-0.5">
@@ -1796,6 +1796,60 @@ export default function RepairDetailPage() {
                                       <span className="text-[#111111]">{w.description}</span>
                                       <span className="font-mono tabular-nums text-[#666666]">
                                         {formatCost(w.cost)}
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+
+                            {/* Товары и запчасти */}
+                            {item.parts && item.parts.length > 0 && (
+                              <div className="space-y-1">
+                                <span className="text-[11px] font-medium text-[#888888]">
+                                  Товары и запчасти:
+                                </span>
+                                <div className="space-y-1">
+                                  {item.parts.map((p) => (
+                                    <div
+                                      key={p.id}
+                                      className="flex items-center justify-between text-xs py-1 px-2 rounded bg-[#fafafa] border border-[#f0f0f0]"
+                                    >
+                                      <span className="text-[#111111]">
+                                        {p.name} ({p.quantity} шт.)
+                                      </span>
+                                      <span className="font-mono tabular-nums text-[#666666]">
+                                        {formatCost(p.total)}
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+
+                            {/* Комментарии и заметки */}
+                            {(item.orderNotes?.trim() || (item.notes && item.notes.length > 0)) && (
+                              <div className="space-y-1">
+                                <span className="text-[11px] font-medium text-[#888888]">
+                                  Комментарии и заметки:
+                                </span>
+                                <div className="space-y-1">
+                                  {item.orderNotes?.trim() && (
+                                    <div className="text-xs py-1 px-2 rounded bg-[#fafafa] border border-[#f0f0f0] text-[#333333]">
+                                      {item.orderNotes}
+                                    </div>
+                                  )}
+                                  {item.notes?.map((n) => (
+                                    <div
+                                      key={n.id}
+                                      className="flex items-center justify-between gap-2 text-xs py-1 px-2 rounded bg-[#fafafa] border border-[#f0f0f0]"
+                                    >
+                                      <span className="text-[#333333] truncate">
+                                        {n.content}
+                                        {n.authorName ? ` (${n.authorName})` : ""}
+                                      </span>
+                                      <span className="text-[11px] text-[#888888] shrink-0">
+                                        {formatDate(n.createdAt)}
                                       </span>
                                     </div>
                                   ))}
