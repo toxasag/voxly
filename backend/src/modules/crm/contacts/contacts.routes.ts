@@ -3,7 +3,10 @@ import { z } from "zod";
 import { ContactsService } from "./contacts.service.js";
 import { ContactDedupeService } from "./dedupe.service.js";
 import {
+  bulkDeleteContactsSchema,
   contactChannelSchema,
+  contactDeleteOptionsSchema,
+  contactRelationsPreviewSchema,
   createContactSchema,
   toContactDTO,
   updateContactSchema,
@@ -22,7 +25,6 @@ import { CrmEnrichmentService } from "../enrichment.service.js";
 import { ContactActivityService } from "./contact-activity.service.js";
 import { activityChannelSchema, activityKindSchema } from "./contact-activity.types.js";
 import { notificationEventBus } from "../../notifications/push-notification.service.js";
-import { bulkActionSchema } from "../shared/bulk-action.types.js";
 
 const listQuerySchema = z.object({
   search: z.string().max(200).optional(),
@@ -285,30 +287,46 @@ export async function contactsRoutes(app: FastifyInstance): Promise<void> {
     return reply.send({ data: contact });
   });
 
+  app.post("/relations-preview", { onRequest: canRead }, async (request, reply) => {
+    const payload = contactRelationsPreviewSchema.parse(request.body);
+    const preview = await service.getRelationsPreview(request.tenant_id, payload);
+    return reply.send({ data: preview });
+  });
+
   app.post("/bulk-delete", { onRequest: canDelete }, async (request, reply) => {
-    const payload = bulkActionSchema.parse(request.body);
-    const result = await service.bulkDelete(request.tenant_id, payload);
+    const payload = bulkDeleteContactsSchema.parse(request.body);
+    const result = await service.bulkDelete(request.tenant_id, payload, request.authUser.id);
     return reply.send({ data: result });
   });
 
   app.delete("/:id", { onRequest: canDelete }, async (request, reply) => {
     const { id } = idParamsSchema.parse(request.params);
+    const rawOptions = {
+      ...(typeof request.query === "object" && request.query !== null ? request.query : {}),
+      ...(typeof request.body === "object" && request.body !== null ? request.body : {}),
+    };
+    const options = contactDeleteOptionsSchema.parse(rawOptions);
 
-    const linkedDeals = await service.countLinkedDeals(request.tenant_id, id);
-    const deleted = await service.softDelete(request.tenant_id, id);
+    const summary = await service.softDeleteWithStrategy(request.tenant_id, id, {
+      strategy: options.strategy,
+      targetContactId: options.target_contact_id,
+      actorId: request.authUser.id,
+    });
 
-    if (!deleted) throw new NotFoundError("Contact not found");
+    if (summary === null) throw new NotFoundError("Contact not found");
 
-    // 200 with a cascade note when the contact still had open deals, so the
-    // client can surface it; plain 204 otherwise.
-    if (linkedDeals > 0) {
-      return reply.status(200).send({
-        data: { id, deleted: true },
-        meta: { linkedDeals, warning: "Contact had linked deals; they now reference a deleted contact" },
-      });
-    }
+    const linkedDeals = summary.dealsDeleted + summary.dealsUnlinked;
+    const warning =
+      options.strategy === "cascade" && summary.protectedFinancePreserved
+        ? "Сделки и наряды с оплаченными счетами или транзакциями сохранены и отвязаны от удалённого контакта"
+        : linkedDeals > 0
+          ? "Контакт и связанные сделки перемещены в корзину"
+          : null;
 
-    return reply.status(204).send();
+    return reply.status(200).send({
+      data: { id, deleted: true, summary },
+      meta: { linkedDeals, warning },
+    });
   });
 
   // ---------------------------------------------------------------------------

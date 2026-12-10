@@ -30,6 +30,7 @@ import {
   useToggleSiteActive,
 } from "@/lib/api/use-site-integrations";
 import { SiteDrawer } from "./SiteDrawer";
+import { LeadNotificationChannels } from "@/components/settings/LeadNotificationChannels";
 import { cn } from "@/lib/utils";
 
 function formatDateTime(iso: string | null): string {
@@ -53,10 +54,16 @@ export function SiteIntegrationsView() {
   const [searchQuery, setSearchQuery] = useState("");
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  // Состояние Drawer
+  // Состояние Drawer (храним ID + свежесохранённый объект, чтобы guide после create/regen сразу видел новый URL)
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [selectedSite, setSelectedSite] = useState<SiteIntegrationDTO | null>(null);
+  const [selectedSiteId, setSelectedSiteId] = useState<string | null>(null);
+  const [draftSite, setDraftSite] = useState<SiteIntegrationDTO | null>(null);
   const [drawerMode, setDrawerMode] = useState<"create" | "edit" | "guide">("create");
+
+  const selectedSite = useMemo(() => {
+    if (!selectedSiteId) return null;
+    return sites.find((s) => s.id === selectedSiteId) ?? (draftSite?.id === selectedSiteId ? draftSite : null);
+  }, [sites, selectedSiteId, draftSite]);
 
   const filteredSites = useMemo(() => {
     if (!searchQuery.trim()) return sites;
@@ -77,19 +84,22 @@ export function SiteIntegrationsView() {
   }, [sites]);
 
   const handleOpenCreate = () => {
-    setSelectedSite(null);
+    setSelectedSiteId(null);
+    setDraftSite(null);
     setDrawerMode("create");
     setDrawerOpen(true);
   };
 
   const handleOpenEdit = (site: SiteIntegrationDTO) => {
-    setSelectedSite(site);
+    setSelectedSiteId(site.id);
+    setDraftSite(site);
     setDrawerMode("edit");
     setDrawerOpen(true);
   };
 
   const handleOpenGuide = (site: SiteIntegrationDTO) => {
-    setSelectedSite(site);
+    setSelectedSiteId(site.id);
+    setDraftSite(site);
     setDrawerMode("guide");
     setDrawerOpen(true);
   };
@@ -380,6 +390,11 @@ export function SiteIntegrationsView() {
         </div>
       )}
 
+      {/* Каналы доставки уведомлений и экспорта заявок с сайтов */}
+      <div className="rounded-[8px] border border-[#e5e5e5] bg-white p-4 shadow-2xs">
+        <LeadNotificationChannels />
+      </div>
+
       {/* Боковая шторка добавления / редактирования / инструкции */}
       <SiteDrawer
         open={drawerOpen}
@@ -387,6 +402,10 @@ export function SiteIntegrationsView() {
         site={selectedSite}
         mode={drawerMode}
         onSwitchMode={(mode) => setDrawerMode(mode)}
+        onSiteSaved={(saved) => {
+          setSelectedSiteId(saved.id);
+          setDraftSite(saved);
+        }}
       />
     </div>
   );

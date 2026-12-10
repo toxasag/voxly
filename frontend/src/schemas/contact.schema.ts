@@ -12,7 +12,7 @@ import { z } from "zod";
 // звонка. Обязательно только имя — на Person у Twenty nullable всё остальное.
 // ---------------------------------------------------------------------------
 
-export const contactChannelSchema = z.enum(["telegram", "whatsapp", "max", "rumax", "phone", "email"]);
+export const contactChannelSchema = z.enum(["telegram", "whatsapp", "max", "rumax", "phone", "email", "web_form"]);
 
 export const contactTypeSchema = z.enum(["customer", "vendor"]);
 export type ContactType = z.infer<typeof contactTypeSchema>;

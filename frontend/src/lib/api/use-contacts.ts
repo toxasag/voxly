@@ -103,10 +103,97 @@ export interface ContactsQueryParams {
 }
 
 /** Metadata returned by DELETE when the contact still had linked deals. */
+export type ContactDeleteStrategy = "cascade" | "transfer";
+
+export interface ContactPreviewCardDTO {
+  id: string;
+  fullName: string;
+  firstName: string;
+  lastName: string;
+  middleName: string;
+  phone: string;
+  phones: ContactPhoneDTO[];
+  email: string | null;
+  companyId: string | null;
+  companyName: string;
+  socials: ContactSocialDTO[];
+  channel: ContactChannel;
+  jobTitle: string;
+  city: string;
+  address: string;
+}
+
+export interface ContactPerEntityCountsDTO {
+  deals: number;
+  repairOrders: number;
+  tasks: number;
+  notes: number;
+  activities: number;
+  messages: number;
+  invoices: number;
+  transactions: number;
+}
+
+export interface ContactRelationsPreviewDTO {
+  contactIds: string[];
+  totalContacts: number;
+  contacts: ContactPreviewCardDTO[];
+  counts: {
+    deals: number;
+    repairOrders: number;
+    tasks: number;
+    notes: number;
+    activities: number;
+    messages: number;
+    companies: number;
+    invoices: number;
+    paidInvoices: number;
+    transactions: number;
+    conversions: number;
+  };
+  perContactCounts: Record<string, ContactPerEntityCountsDTO>;
+  hasRelations: boolean;
+  hasProtectedFinance: boolean;
+  items: {
+    deals: Array<{ id: string; title: string; budget: number; currency: string }>;
+    repairOrders: Array<{ id: string; ticketNumber: string; equipmentLabel: string; status: string }>;
+    companies: Array<{ id: string; name: string }>;
+  };
+  conflicts: {
+    names: string[];
+    emails: string[];
+    companies: Array<{ id: string | null; name: string }>;
+    phones: string[];
+    socials: ContactSocialDTO[];
+    hasFieldConflicts: boolean;
+  };
+}
+
+export interface ContactDeleteSummaryDTO {
+  count: number;
+  strategy: ContactDeleteStrategy;
+  transferredToContactId: string | null;
+  dealsDeleted: number;
+  dealsUnlinked: number;
+  dealsTransferred: number;
+  repairsDeleted: number;
+  repairsUnlinked: number;
+  repairsTransferred: number;
+  tasksDeleted: number;
+  tasksTransferred: number;
+  notesDeleted: number;
+  notesTransferred: number;
+  activitiesCleaned: number;
+  activitiesTransferred: number;
+  messagesDeleted: number;
+  protectedFinancePreserved: boolean;
+}
+
 export interface DeleteContactResult {
   id: string;
   linkedDeals: number;
   warning: string | null;
+  summary?: ContactDeleteSummaryDTO;
 }
 
 export interface MergeContactsPayload {
@@ -119,6 +206,9 @@ export interface MergeContactsResult {
   mergedContactIds: string[];
   dealsRetargeted: number;
   tasksRetargeted: number;
+  repairsRetargeted?: number;
+  notesRetargeted?: number;
+  activitiesRetargeted?: number;
   phonesAdded: number;
   socialsAdded: number;
 }
@@ -251,25 +341,59 @@ export function useUpdateContact(): UseMutationResult<
   });
 }
 
+export type DeleteContactVariables =
+  | string
+  | {
+      id: string;
+      strategy?: ContactDeleteStrategy;
+      target_contact_id?: string;
+    };
+
+export type ContactRelationsPreviewInput =
+  | { ids: string[] }
+  | BulkActionPayload;
+
+export function useContactRelationsPreview(
+  input: ContactRelationsPreviewInput | null,
+  enabled = true,
+): UseQueryResult<ContactRelationsPreviewDTO, ApiClientError> {
+  return useQuery<ContactRelationsPreviewDTO, ApiClientError>({
+    queryKey: ["contacts", "relations-preview", input] as const,
+    queryFn: async () => {
+      const res = await apiClient.post<ContactRelationsPreviewDTO>(
+        `${BASE_PATH}/relations-preview`,
+        input,
+      );
+      return res.data;
+    },
+    enabled: enabled && input !== null,
+  });
+}
+
 /**
- * Soft delete.
- *
- * The backend answers 204 when nothing referenced the contact, and 200 with a
- * cascade warning in `meta` when open deals still pointed at it — both are
- * normalised here so callers get one shape.
+ * Soft delete (or transfer links to another contact before soft delete).
  */
 export function useDeleteContact(): UseMutationResult<
   DeleteContactResult,
   ApiClientError,
-  string
+  DeleteContactVariables
 > {
   const queryClient = useQueryClient();
 
-  return useMutation<DeleteContactResult, ApiClientError, string>({
-    mutationFn: async (id) => {
-      const res = await apiClient.delete<{ id: string; deleted: boolean } | undefined>(
-        `${BASE_PATH}/${id}`,
-      );
+  return useMutation<DeleteContactResult, ApiClientError, DeleteContactVariables>({
+    mutationFn: async (variables) => {
+      const id = typeof variables === "string" ? variables : variables.id;
+      const queryParams =
+        typeof variables === "string"
+          ? undefined
+          : {
+              strategy: variables.strategy,
+              target_contact_id: variables.target_contact_id,
+            };
+
+      const res = await apiClient.delete<
+        { id: string; deleted: boolean; summary?: ContactDeleteSummaryDTO } | undefined
+      >(`${BASE_PATH}/${id}`, queryParams ? { query: queryParams } : undefined);
 
       const meta: ApiMeta = res.meta ?? {};
 
@@ -277,6 +401,7 @@ export function useDeleteContact(): UseMutationResult<
         id,
         linkedDeals: typeof meta.linkedDeals === "number" ? meta.linkedDeals : 0,
         warning: typeof meta.warning === "string" ? meta.warning : null,
+        summary: res.data?.summary,
       };
     },
     onSuccess: (result) => {
@@ -284,6 +409,10 @@ export function useDeleteContact(): UseMutationResult<
       void queryClient.invalidateQueries({ queryKey: contactKeys.all });
       void queryClient.invalidateQueries({ queryKey: ["repairs"] });
       void queryClient.invalidateQueries({ queryKey: ["deals"] });
+      void queryClient.invalidateQueries({ queryKey: ["tasks"] });
+      void queryClient.invalidateQueries({ queryKey: ["inbox"] });
+      void queryClient.invalidateQueries({ queryKey: ["finance"] });
+      void queryClient.invalidateQueries({ queryKey: ["crm-chat"] });
     },
   });
 }
@@ -295,19 +424,30 @@ export interface BulkActionPayload {
   filters?: Record<string, unknown>;
 }
 
+export type BulkDeleteContactsPayload = BulkActionPayload & {
+  strategy?: ContactDeleteStrategy;
+  target_contact_id?: string;
+};
+
 export function useBulkDeleteContacts(): UseMutationResult<
-  { count: number },
+  ContactDeleteSummaryDTO,
   ApiClientError,
-  BulkActionPayload
+  BulkDeleteContactsPayload
 > {
   const queryClient = useQueryClient();
-  return useMutation({
+  return useMutation<ContactDeleteSummaryDTO, ApiClientError, BulkDeleteContactsPayload>({
     mutationFn: async (payload) => {
-      const res = await apiClient.post<{ count: number }>(`${BASE_PATH}/bulk-delete`, payload);
+      const res = await apiClient.post<ContactDeleteSummaryDTO>(`${BASE_PATH}/bulk-delete`, payload);
       return res.data;
     },
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: contactKeys.all });
+      void queryClient.invalidateQueries({ queryKey: ["repairs"] });
+      void queryClient.invalidateQueries({ queryKey: ["deals"] });
+      void queryClient.invalidateQueries({ queryKey: ["tasks"] });
+      void queryClient.invalidateQueries({ queryKey: ["inbox"] });
+      void queryClient.invalidateQueries({ queryKey: ["finance"] });
+      void queryClient.invalidateQueries({ queryKey: ["crm-chat"] });
     },
   });
 }

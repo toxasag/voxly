@@ -11,6 +11,94 @@
 - Внешний домен: https://getvoxly.com / https://vibecode.team-big.ru/.
 - Интеграции: Telegram bot / user api, CRM deals & contacts pipeline.
 
+## 2026-12-10: Аудит сделки 7a476cfb (обогащение/дедупликация) и фикс поиска `/crm/deals?q=79855014040`
+- **Проверка сделки `7a476cfb-364f-4f2e-9aa6-08c429b7b085` (контакт `6c715200-56e9-4a99-9df0-2e25bf3ba001`, `+79855014040`, тенант `c0000000-0000-0000-0000-000000000001`):**
+  - **Дедупликация подтверждена:** в БД 1 активный контакт `6c715200` (4 старых записи `2026-08`–`2026-11` уже были удалены) и 1 активная сделка `7a476cfb`; после выкатки `cf1ea60b` повторная отправка `submitted` (`13:49:36 UTC`) склеилась в `7a476cfb` без создания дублей и очистила `title` от `(незавершённая заявка)`.
+  - **Обогащение подтверждено:** `CrmEnrichmentService.enrichContact` отрабатывал в `13:15:38` и `13:49:36.291Z`; Telegram (`@genadich_agency`, `userId: 5973721183`) найден через `gramjs-bridge` и записан в `contacts` + `deal_messages` (`d04e4853`). MAX и WhatsApp вернули `"No active MAX account"` / `"No connected WhatsApp instance"`, т.к. все 8 аккаунтов этих каналов у тенанта `c0000000` в `channel_accounts` имеют `deleted_at IS NOT NULL`. Добавлен `skipIfAlreadyChecked: true` в `sites.service.ts`.
+- **Root Cause бага поиска `/crm/deals?q=79855014040`:**
+  1. На фронтенде (`frontend/src/app/(dashboard)/crm/deals/page.tsx`) поиск по Канбану (`filteredColumns`) и `filteredDeals` фильтровал только `deal.title` и `deal.description`, полностью игнорируя поля контакта (`contactPhone`, `contactName`, `contactTelegramUsername`, `contactWhatsapp`, `contactSocials`), компании, ответственного и без нормализации цифр телефона (`79855014040` ↔ `+79855014040` ↔ `89855014040`).
+  2. На бэкенде (`deals.routes.ts`, `deals.service.ts`, `contacts.service.ts`) `GET /api/v1/crm/deals` не принимал алиас `q`, а SQL `ILIKE` проверял только сырые `ct.phone`/`co.phone` без `regexp_replace` по цифрам, без `additional_phones`, `whatsapp`, `email`, `telegram_username`, `socials` и `CONCAT_WS(' ', first_name, last_name)`.
+- **Что изменено:**
+  - `backend/src/lib/table-query.ts`: `extractPhoneSearchPatterns` и `extractCanonicalPhoneNeedle`.
+  - `backend/src/modules/crm/deals/deals.routes.ts`, `deals.service.ts`: поддержка `?q=` и `regexp_replace`-поиск по телефонам, дополнительным номерам, мессенджерам, email, соцсетям и полному имени контакта/компании.
+  - `backend/src/modules/crm/contacts/contacts.service.ts`: единая нормализация поиска по цифрам телефона и мессенджерам в `list` и `resolveBulkContactIds`.
+  - `backend/src/modules/channels/sites/sites.service.ts`: `skipIfAlreadyChecked: true` в `enrichContact`.
+  - `frontend/src/components/crm/deals/deal-search.ts`, `frontend/src/app/(dashboard)/crm/deals/page.tsx`: `matchesDealSearch()` подключён к `filteredDeals` и `filteredColumns` с сохранением `DealListView` / `SyncedRecordTable` / `RecordTable` / `useRecordParam`.
+  - `backend/src/tests/deals-search-phone.test.ts`: unit-тесты нормализации и SQL-поиска.
+- **Верификация:** `tsc --noEmit` (`backend`: exit 0, `frontend`: exit 0), полная сборка `tsc -p backend/tsconfig.json` (`exit 0`), 16/16 runtime-проверок через `node` (`NODE_ENV=test`) для `extractPhoneSearchPatterns`, `extractCanonicalPhoneNeedle` и `matchesDealSearch` по данным сделки `7a476cfb` (`exit 0`), `git diff --check` чисто. Деплой и `git commit` не выполнялись.
+
+## 2026-12-10: Сквозной аудит и фикс цепочки «/channels/sites → serviceru.ru → вебчат → вебхук → CRM»
+- **Разбор логов и БД прода (`150.241.98.135`, тенант `c0000000-0000-0000-0000-000000000001`, сайт `serviceru.ru` / токен `45ffe5d8...`):**
+  1. `req-3pr` (`13:21:08 UTC`, `144.31.141.17`, `POST /api/v1/webhooks/sites/45ffe5d8...`) вернул `200 OK` за `1ms` без обращения к БД из-за `isTildaTest` в `sites.service.ts` (`rawPayload.test === "test"|"1"|1|true`), которая могла проглатывать реальный лид и не проверяла существование токена.
+  2. На сделке `7a476cfb-364f-4f2e-9aa6-08c429b7b085`: `req-3kr` (`lead_stage: "abandoned"`) создал сделку «... (незавершённая заявка)» и выставил `lead_notified_at`; через 79 сек `req-3mo` (`lead_stage: "submitted"`, тот же `idempotency_key: "vx-sess-33fe092c..."`) склеился в неё, но не снял `(незавершённая заявка)` с `title`, повторно накрутил `leads_count` и пропустил уведомление о завершённой заявке.
+  3. Сайт `serviceru.ru` отправлял `sendBeacon`/`fetch` с `Content-Type: text/plain;charset=UTF-8`, а `sites.service.ts` искал контакты только по телефону/email (без склейки с вебчатом по `ym_client_id`/`ga_client_id`/`visitor_id`), не фильтровал `d.closed_at IS NULL`, не эскалировал сделку из «Первый контакт» и не эмитил `chatEventBus` / `dispatchLeadCreated`.
+  4. Чат `de84ffb4...` на `serviceru.ru` склеился в старую сделку `005d72f5...` виджета `b4ec4e4c...` (`team-big.ru`), дублировал `visitor_ids`, а параллельный сбойный запрос после `llm_failed` записал ложный fallback через 3 секунды после реального ответа AI (`13:13:22` → `13:13:25`).
+  5. На фронтенде в `SiteDrawer.tsx` список этапов всегда был пуст (`(selectedPipeline as unknown as { stages }).stages`), `selectedSite` не обновлялся после создания/перегенерации токена, а SSE-поток `use-inapp-notifications.ts` не инвалидировал кэши `["deals"]`, `["sites"]`, `["contacts"]`.
+- **Что изменено:**
+  - `backend/src/modules/channels/sites/sites.routes.ts`: `parseSiteWebhookPayload()` (JSON с BOM/пробелами, `Buffer`, `text/plain`, `URLSearchParams`, multipart, query params).
+  - `backend/src/modules/channels/sites/sites.service.ts`: `isSiteWebhookHandshake()`, `normalizeLeadStage()`, `extractIdempotencyKey()`, `buildCleanDealTitle()`; склейка по `ym_client_id`/`ga_id`/`visitor_id` и замена заглушки имени, идемпотентность по `idempotency_key`, чистый апгрейд `abandoned` → `submitted` (без накрутки `leads_count`, со сбросом `lead_notified_at` и обновлением `title`), фильтр `d.closed_at IS NULL`, эскалация из «Первый контакт», публикация в `chatEventBus` и `dispatchLeadCreated` после коммита `withTenant`.
+  - `backend/src/modules/crm/crm-pipeline.service.ts`: в `findActiveDeal` добавлены `d.closed_at IS NULL` и приоритет/фильтр `source_widget_id` (с валидацией UUID), устранены дубли в `contacts.custom_fields.visitor_ids`.
+  - `backend/src/modules/channels/webchat.service.ts`: подавление fallback-автоответа при наличии живого `ai`/`manager` ответа за последние 30 секунд.
+  - `backend/src/modules/crm/leads/lead-notification.queue.ts`, `backend/src/modules/integrations/bitrix24/bitrix24.service.ts`, `backend/src/modules/crm/contacts/contacts.types.ts`: уточнён лог причины пропуска, `site`/`web_form` → `site_widget`, добавлен `"web_form"` в `contactChannelSchema`.
+  - `frontend/src/components/channels/SiteDrawer.tsx`, `SiteIntegrationsView.tsx`: загрузка этапов воронки через `useKanban`, сохранение `selectedSiteId`/`draftSite` для немедленного показа реального Webhook URL после создания/перегенерации токена, исправлен `→`, переиспользован `<LeadNotificationChannels />`.
+  - `frontend/src/lib/notifications/use-inapp-notifications.ts`, `frontend/src/schemas/contact.schema.ts`, `frontend/src/types/index.ts`, `frontend/src/app/(dashboard)/crm/contacts/page.tsx`: SSE-инвалидация `["deals"]`/`["sites"]`/`["contacts"]` и поддержка `"web_form"`.
+  - `backend/src/tests/sites-webhook-pipeline.test.ts`: добавлены тесты на парсинг, handshake, эскалацию вебчата, закрытую сделку, апгрейд `abandoned → submitted` и `resolveLeadSource`.
+- **Верификация:** `tsc --noEmit` (`backend`: exit 0, `frontend`: exit 0), полная сборка `tsc -p backend/tsconfig.json` (exit 0), 13/13 runtime-проверок через `node` (`NODE_ENV=test`) по скомпилированным хелперам и `resolveLeadSource` прошли (`exit 0`), `git diff --check` и проверка отсутствия `: any` / секретов чистые. `vitest` в worktree заблокирован `worktree-guard` (`EPERM` на внешнем `esbuild`). Деплой и `git commit` не выполнялись.
+
+## 2026-12-10: Объединение контактов из списка и безопасное удаление контактов
+- **Разбор логов удаления тестового контакта на проде (`150.241.98.135`, тенант `remtoua` / `b9ea05c5-a1af-4ecd-86a6-ad75db68fe58`):**
+  - Запрос: `POST /api/v1/crm/contacts/bulk-delete` (`req-4z`, `2026-12-10 09:50:04.875Z`, `statusCode: 200`, `27ms`) с `ids: ["29398be9-7747-4e02-a063-faa01ac78ff8"]` (контакт `Александр`, `+79991234567`).
+  - Фактическое поведение до фикса: контакт скрыт (`deleted_at`), связанная сделка `95fd8743-f389-4dea-bd17-7e470d94a61e` («Заявка с сайта: https://pistolet-toua.ru/») была каскадно скрыта с физическим удалением `deal_messages`, но 5 записей `contact_activities` и 2 `deal_stage_history` остались в БД (всего по БД 8 висячих `contact_activities`), а `repair_orders`, `crm_tasks`, `notes`, `invoices` (в т.ч. оплаченные) и `transactions` вообще не проверялись и не обрабатывались.
+- **Root Cause:**
+  1. На `/crm/contacts` в `TableBulkBar` отсутствовала кнопка объединения при выделении 2+ контактов через `useTableSelection`.
+  2. `ContactDedupeService.mergeContacts` переносил только `deals`, `crm_tasks`, `repair_orders`, пропуская `notes`, `contact_activities`, `yandex_chat_conversions`, а также не заполнял пустой основной `phone`, `last_name`, `middle_name`, `city`, `address`, `linkedin_link`, `notes`.
+  3. Не существовало preflight-проверки всех связей контакта перед удалением и выбора стратегии (`transfer` на другой контакт или `cascade` с защитой оплаченных счетов/транзакций).
+- **Что изменено:**
+  1. **Backend:**
+     - `backend/src/modules/crm/contacts/contacts.types.ts`: схемы и DTO для `relations-preview`, стратегий удаления (`cascade` / `transfer`) и детальной сводки.
+     - `backend/src/modules/crm/contacts/contacts.service.ts`: `getRelationsPreview()` (все связанные сущности + per-contact счётчики + конфликты полей), `deleteContactsWithStrategy()`, `softDeleteWithStrategy()`, обновлённый `bulkDelete()` внутри транзакций `withTenant` с защитой оплаченных счетов/транзакций и очисткой `contact_activities`, `crm_tasks`, `notes`, `yandex_chat_conversions`.
+     - `backend/src/modules/crm/contacts/dedupe.service.ts`: `mergeContacts` дополнен перепривязкой `notes`, `contact_activities`, `yandex_chat_conversions`, обогащением `last_name`/`middle_name`/`phone`/`city`/`address`/`linkedin_link`/`notes` и обновлением `repair_orders.customer_name`.
+     - `backend/src/modules/crm/contacts/contacts.routes.ts`: `POST /relations-preview`, обновлённые `POST /bulk-delete` и `DELETE /:id`.
+  2. **Frontend:**
+     - `frontend/src/lib/api/use-contacts.ts`: `useContactRelationsPreview`, обновлённые `useDeleteContact` и `useBulkDeleteContacts` с инвалидацией `contacts/repairs/deals/tasks/inbox/finance/crm-chat`.
+     - `frontend/src/components/crm/contacts/ContactMergeModal.tsx`: поддержка слияния 2+ выбранных контактов из таблицы, выбор целевого контакта через `Select`, preflight-сводка переносимых связей и конфликтов полей.
+     - `frontend/src/components/crm/contacts/ContactDeleteDialog.tsx`: модалка безопасного удаления с preflight-сводкой связей и выбором стратегии («Перенести на другой контакт» через `CreatableCombobox` или «Удалить вместе со связями» с защитой оплаченных документов).
+     - `frontend/src/app/(dashboard)/crm/contacts/page.tsx`: кнопка «Объединить контакты» в `TableBulkBar` при `>=2` выбранных контактах, кэш просмотренных контактов между страницами, подключение `ContactMergeModal` и `ContactDeleteDialog` с обновлением/закрытием `?record=id`.
+  3. **Тесты:** `backend/src/tests/contacts-safe-delete-and-preview.test.ts`, обновлены `backend/src/tests/crm-dedupe.test.ts` и `frontend/src/components/crm/contacts/contact-merge-modal.test.tsx`.
+- **Где ещё используется (Blast Radius):** `ContactCard.tsx` (кнопка слияния), `/crm/companies` и `deal-tabs.tsx` (`ContactCard`), глобальный кэш контактов/сделок/нарядов/задач/инбокса/финансов.
+- **Осталось:** деплой не выполнялся; предыдущая миграция `0148_sync_repair_orders_customer_name_from_contacts.sql` также ещё ожидает деплоя.
+
+## 2026-12-10: Доопределение телефона MAX-клиентов (`contactCache`, `NOTIF_CONTACT`/`CHAT`/`MARK`, `CrmPipelineService`)
+- **Root Cause (подтверждено на сделке `9af2e6ec-dc51-4355-a2b4-d765f6b63789` / контакте `1daf9687-b312-4ca3-a0c0-50c8c74798be`, `max_user_id = 165171366` тенанта `remtoua`):**
+  1. На момент первого сообщения в чате `490960096` (`2026-12-10 06:53:46Z`, `participantSettings: 1`) `CONTACT_INFO` (opcode 32) вернул имя `"Евгений"` без `phone`, и `MaxTsAdapter.lookupContactInfo()` закэшировал этот негативный результат на **10 минут** (`contactCache`), из-за чего на последующих сообщениях (`06:53:52`, `06:53:53`) телефон повторно не запрашивался, хотя позже `CONTACT_INFO` на аккаунте `98074187` (`79918829870`) уже отдавал `"phone": 79850996780`.
+  2. `MaxTsAdapter.handleRawFrame` игнорировал события `NOTIF_CONTACT` (`131`), `NOTIF_CHAT` (`135`) и `NOTIF_MARK` (`130`), поэтому последующее раскрытие телефона (например, после прочтения диалога в приложении MAX) не обновляло ни `session.contacts`, ни карточку контакта в CRM.
+  3. `CrmPipelineService.findContact` вызывал `lookupProfileByUserId` внутри транзакции PostgreSQL и отбрасывал полученный `profileRes.phone`, если контакт ещё не существовал (`byMaxPhone === null`), а `createInTx` получал `contactPhonesFrom(input)` вместо `contactPhonesFrom(enrichedInput)`.
+  4. `CrmPipelineService.processIncoming` не запускал `CrmEnrichmentService.enrichContact(..., { channels: ["max"] })` при пустом `validPhone`.
+- **Что изменено:**
+  - `backend/src/modules/messaging/adapters/max/max-protocol.ts`, `backend/src/modules/messaging/adapters/IMessagingAdapter.ts`: добавлен `MaxOpcode.NOTIF_CONTACT = 131` и событие `contact_updated` с `contactUpdate`.
+  - `backend/src/modules/messaging/adapters/max/MaxTsAdapter.ts`: для записей `contactCache` без телефона TTL сокращён до `3_000` мс (`CONTACT_MISSING_PHONE_CACHE_TTL_MS`); добавлена обработка `NOTIF_CONTACT (131)`, `NOTIF_CHAT (135)` и `NOTIF_MARK (130)` (с 3с антифлудом) с эмитом `contact_updated`.
+  - `backend/src/modules/messaging/messaging-registry.ts`: обработка `contact_updated` через `syncMaxContactIdentityFromDialog` (дозаполняет только пустой `phone` / `last_name` в `contacts`).
+  - `backend/src/modules/crm/crm-pipeline.service.ts`: внешний дозапрос профиля MAX (`lookupProfileByUserId` / `MaxBridgeService`) вынесен из транзакции `findContact` в этап до `transaction(...)`, `createInTx` переведён на `enrichedInput`, добавлен post-tx вызов `CrmEnrichmentService.enrichContact` для `max` при пустом телефоне.
+  - `backend/src/tests/max-adapter-fixes.test.ts`, `backend/src/tests/crm-pipeline-null-safety.test.ts`: добавлены unit-тесты на короткий TTL при пустом телефоне, события `NOTIF_CONTACT`/`NOTIF_CHAT`/`NOTIF_MARK` и pre-tx lookup/сохранение телефона в `CrmPipelineService`.
+- **Где ещё используется (Blast Radius):** все входящие сообщения MAX (`native-ts` / `max-bridge`), синхронизация контактов и инбокса CRM (`MaxTsAdapter`, `MessagingRegistry`, `CrmPipelineService`, `CrmEnrichmentService`).
+- **Верификация:** `backend` `tsc --noEmit` (0 ошибок), `vitest` по 7 наборам (`max-adapter-fixes`, `max-identity`, `max-forwarded-multi-media`, `max-protocol`, `channel-history-sync`, `crm-enrichment`, `crm-pipeline-null-safety`) — 48/48 passed. Деплой на прод и правка БД прода не выполнялись.
+
+## 2026-12-08: Исправление скачивания и отображения видео MAX (`okcdn.ru` User-Agent, восстановление, `CrmChatView`)
+- **Root Cause (подтверждено на сделке `6d82d599-27e5-4599-bc7b-1a225cbeffef` тенанта `remtoua`):**
+  1. `MaxTsAdapter.downloadMedia()` скачивал видео с CDN `okcdn.ru` (`srcAg=CHROME`) голым `fetch(mediaUrl)` без браузерного `User-Agent`, из-за чего CDN возвращал `HTTP 400`, а в БД сохранялись сообщения `[видео]` с `attachment = NULL`.
+  2. Выбор качества видео через `.find(([k]) => k.startsWith("MP4"))` брал первый попавшийся ключ вместо максимального `MP4_<quality>`, без fallback на `dynamicUrl`/`url` и с таймаутом `30s`.
+  3. Ошибки скачивания в `storeMaxMessageAttachments` молча терялись, если вызывающий код не передавал `log`, а `messaging-registry.ts` при неудаче не сохранял `external_attachment_id` в `metadata`.
+  4. `GET /api/v1/crm/messages/:id/attachment` в `app.ts` при восстановлении MAX-вложения перебирал диалоги по совпадению текста вместо прямого использования `metadata.external_attachment_id` / `external_message_id`.
+  5. `CrmChatView.tsx` скрывал текст `[видео]` даже при `hasAttachment === false` (пустой пузырь), а `<video>` не имел `playsInline`.
+- **Что изменено:**
+  - `backend/src/modules/messaging/adapters/max/MaxTsAdapter.ts`: добавлены `MAX_CDN_DOWNLOAD_HEADERS` (`User-Agent: MAX_DEFAULT_HEADER_UA`, `Accept: */*`, без `Origin`), `selectMaxVideoPlayUrl` (выбор максимального `MP4_<quality>` + fallback `dynamicUrl`/`url`) и таймаут `60s` для видео.
+  - `backend/src/modules/channels/max-attachments.ts`, `backend/src/modules/messaging/messaging-registry.ts`, `backend/src/modules/channels/max-integration.routes.ts`, `backend/src/modules/crm/deals/deal-messaging.service.ts`: добавлен `console.warn` при отсутствии `opts.log`, сохранение `external_attachment_id` в fallback `metadata`, передача `log` из `DealMessagingService` в `syncMaxDialogHistory`.
+  - `backend/src/app.ts`: прямое восстановление вложения по `metadata.external_attachment_id` и приоритетный матч по `external_message_id`.
+  - `frontend/src/components/crm/shared/CrmChatView.tsx`: системный плейсхолдер скрывается только при `hasAttachment`, добавлен `playsInline` на `<video>`.
+  - `backend/src/tests/max-adapter-fixes.test.ts`: добавлены тесты на `selectMaxVideoPlayUrl` и CDN-заголовки `downloadMedia`, исправлены два предсуществующих теста (`NOTIF_ATTACH` timing и `MaxBridgeService` env stubs).
+- **Где ещё используется:** все входящие и синхронизируемые медиафайлы MAX (`native-ts`), чат сделки и инбокс (`CrmChatView`), эндпоинт `/api/v1/crm/messages/:id/attachment`.
+- **Верификация:** `backend` `tsc --noEmit` без ошибок, `vitest` (`max-adapter-fixes.test.ts`, `max-forwarded-multi-media.test.ts`, `max-protocol.test.ts`) — 25/25 passed.
+
 ## 2026-12-08: Определение MAX у контактов с несколькими телефонами и активной перепиской (+ P0-фикс `MaxTsAdapter.emitEvent`)
 - **Root Cause (подтверждено на карточке `5ffeb718-8549-4573-a584-c633a32c3df2` тенанта `remtoua` и в логах `getvoxly-backend-1`):**
   1. У контакта `5ffeb718` уже были `messenger_id = '7125608'`, `messenger_name = 'Макс'`, `custom_fields.max_chat_id = '7125608'`, `custom_fields.max_user_id = '256269133'` и реальная переписка MAX в сделке `6d82d599` (аккаунт `021eb35f`), но `socials` оставался `[]`, а `custom_fields.enrichment` хранил устаревший кэш `2026-12-03` (`channels.max.exists = false` без `checked_phones`).
@@ -2383,3 +2471,34 @@
   - `backend/src/tests/platform-key-pool.test.ts`, `frontend/src/lib/admin/parse-api-key-pool.test.ts`: добавлены unit-тесты на маскирование 60 ключей, удаление 24 из 55 с сохранением 31 рабочего, защиту `pending_activation`, `429` и парсинг пачек.
 - **Где ещё используется:** `KeyPoolManager`, `GeminiKeyPoolService`, `SmartModelRouter`, `ModelHealthService`, `embeddings.service.ts`, `chat.service.ts`, `ai.routes.ts` (обратная совместимость сохранена).
 - **Верификация:** `tsc --noEmit` (backend + frontend), unit-тесты backend и frontend без ошибок; деплой на прод не выполнялся.
+
+### 2026-12-10 — Платформенный fallback для пробива MAX и WhatsApp и статус канала в аудите сделки
+- **Root Cause:** В `CrmEnrichmentService` (`backend/src/modules/crm/enrichment.service.ts`) `defaultMaxProvider` и `defaultWhatsAppProvider` искали подключённые аккаунты строго по `tenant_id = $1`, тогда как `TelegramTransportService.resolveUserByPhone` при отсутствии сессии в текущем тенанте автоматически использовал любую активную сессию на сервере. Из-за этого в тенантах без собственного подключённого MAX/WhatsApp (например, `Voxly Platform`) пробив возвращал `"No active MAX account"` / `"No connected WhatsApp instance"`, а в аудит-сообщении сделки (`deal_messages`) ошибочно писалось `"не найден"`.
+- **Что изменено:**
+  - `backend/src/modules/crm/enrichment.service.ts`:
+    - Добавлены и экспортированы чистые хелперы `prioritizeMaxLookupAccounts`, `extractWhatsAppLookupInstances`, `formatMessengerAuditLabel` и тип `ActiveMaxAccountRow`.
+    - `getActiveMaxAccounts` расширен режимом `scope: "tenant" | "platform_fallback"`; в fallback-выборку включаются `id, tenant_id, credentials` подключённых MAX-аккаунтов других тенантов с приоритетом `PLATFORM_MAX_LOOKUP_ACCOUNT_ID` и живых ботов.
+    - `defaultMaxProvider` (выделен `tryMaxAccountsByPhone`) при отсутствии своих MAX-аккаунтов или ошибке на них перебирает платформенный fallback, передавая в `MaxTsAdapter.lookupProfileByPhone` именно `account.tenant_id ?? tenantId` (для корректной загрузки сессии через `getOrCreateSession`/`withTenant`). `defaultMaxByContactProvider` оставлен строго tenant-scoped.
+    - `defaultWhatsAppProvider` (выделен `tryWhatsAppInstances`) перебирает сначала свои `instanceName`, а при их отсутствии, ошибке или пустом ответе `checkNumberStatus` (`res.length === 0`) использует платформенный fallback по другим тенантам с приоритетом `PLATFORM_WHATSAPP_LOOKUP_INSTANCE`.
+    - Аудит-сообщение сделки (`tgLabel`, `waLabel`, `maxLabel`) переведено на `formatMessengerAuditLabel` (различает `"канал не подключён"`, `"ошибка проверки"` и `"не найден"`).
+  - `.env.example` и `docker-compose.standalone.yml`: добавлены опциональные переменные `PLATFORM_WHATSAPP_LOOKUP_INSTANCE` и `PLATFORM_MAX_LOOKUP_ACCOUNT_ID`.
+  - `backend/src/tests/crm-enrichment.test.ts`: добавлены 3 unit-теста на платформенный fallback MAX/WhatsApp и хелперы.
+- **Где ещё используется:** `CrmEnrichmentService.enrichContact` и `CrmEnrichmentService.lookupClientByPhone` (все вызовы `checkMax`/`checkWhatsApp` автоматически получают fallback без изменения контракта потребителей).
+- **Верификация:** `tsc --noEmit` в `backend/` (`exit 0`) и `frontend/` (`exit 0`), компиляция `backend` во временный каталог `/tmp/vtm-enrich-test` и 10/10 runtime-ассертов по `prioritizeMaxLookupAccounts`, `extractWhatsAppLookupInstances`, `formatMessengerAuditLabel` и `CrmEnrichmentService` (`ENRICH_RUNTIME_ASSERTIONS_PASSED=10`), `git diff --check` чисто, security-grep на `: any` / `as any` / `@ts-ignore` / `@ts-expect-error` / `console.log` чисто. Деплой на прод не выполнялся.
+
+### 2026-12-10 — Диагностика и исправление задержек, 404-фоллбэков и ложных ошибок AI-агента в виджете веб-чата
+- **Root Cause (по живым логам `getvoxly-backend-1` 13:11:34Z–13:13:26Z и БД прода):**
+  1. `DEFAULT_ATTEMPT_TIMEOUT_MS = 4_000` в `smart-model-router.ts` обрывал живые модели (`qwen-plus` на NoirLight отвечает за `7 742–9 470 мс`, `gemini-3.5-flash-lite` — за `6 478 мс`) и запускал 24-попыточный каскад без общего дедлайна (`req-3jr` суммарно шёл ~80 с).
+  2. `key-pool-manager.ts` из-за `|| Boolean(baseUrl)` подмешивал `env.LLM_API_KEY` (`sk-e9b1...`) во все провайдеры (`custom`, `gemini`, `openai`, `deepseek`), провоцируя лишние 401 и ложные попытки на отключённых провайдерах.
+  3. `model-tier-router.ts` содержал 14+ мёртвых 404-моделей (`qwen3.8-27b`, `step-3.5-flash`, `deepseek-v4-flash`, `gemini-2.5-flash` и др.), из-за чего каскад проваливался в `LlmGatewayExhaustedError`.
+  4. `webchat.routes.ts` не пробрасывал `AbortSignal` при обрыве клиента, `webchat.service.ts` держал `sessionLocks` 20 с и делал слепой второй `prepareReply` после 40 с провала; в итоге после таймаута виджета на 45-й секунде (`req-3jr`) ретрай `req-3jx` ответил клиенту (`13:13:22Z`), а брошенный зомби-запрос `req-3jr` через 3.7 с (`13:13:25Z`) дописал заглушку «чат временно недоступен» в `deal_messages`.
+  5. Thinking-модели (`gemini-3.5-flash` при `finish_reason: "length"`) возвращали пустой `content`, и роутер крутил ключи вместо немедленного переключения модели.
+- **Что изменено:**
+  - `backend/src/modules/ai/gateway/gateway.types.ts`, `smart-model-router.ts`: `DEFAULT_ATTEMPT_TIMEOUT_MS = 15_000`, `DEFAULT_TOTAL_TIMEOUT_MS = 32_000`, `maxAttempts <= 10`, `clearTimeout` после чтения тела ответа, очистка `signal`-слушателей, немедленный fallback модели при пустом `content`.
+  - `backend/src/modules/ai/gateway/key-pool-manager.ts`: изоляция `env.LLM_API_KEY` от пулов БД и посторонних провайдеров.
+  - `backend/src/modules/ai/gateway/model-tier-router.ts`: удалены 404-модели, добавлены живые модели NoirLight (`qwen3.6-27b`, `glm-5.3-flash-cc`, `deepseek-v3.2-guiji-cc`), маппинг старых алиасов, длина цепочки ограничена.
+  - `backend/src/services/chat.service.ts`, `backend/src/modules/ai/agent-pipeline.service.ts`, `backend/src/modules/channels/webchat.routes.ts`, `webchat.service.ts`: сквозной `AbortSignal` + `totalTimeoutMs`, `sessionLocks` 15 с с прерыванием по `signal`, отмена второго `prepareReply` при долгом сбое (≥16 с) и запрет записи fallback-заглушки при отмене клиента или уже отправленном ответе за время запроса.
+  - `frontend/public/widget.js`, `backend/src/modules/channels/widget-script.ts`: таймаут клиента `55000` мс и корректное сохранение `isBotResponding` при запланированном retry.
+  - `backend/src/tests/llm-webchat-resilience.test.ts`: добавлены unit-тесты на все 5 сценариев инцидента.
+- **Где ещё используется:** `GatewayChatProvider`, `AgentPipelineService`, `WebchatService`, `deal-messaging.service.ts`, `lead-summary.service.ts`, `message-translation.service.ts`, `ai.service.ts` (обратная совместимость сохранена).
+- **Верификация:** `tsc --noEmit` (backend + frontend), Vitest + `node:test` без ошибок; деплой не запускался.

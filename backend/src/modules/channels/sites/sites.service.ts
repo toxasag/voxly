@@ -3,7 +3,10 @@ import { query, queryOne, withTenant, runWithPlatformScope, type SqlParam } from
 import { NotFoundError, ValidationError, AppError } from "../../../plugins/errorHandler.js";
 import { quotaService } from "../../quotas/quota.service.js";
 import { normalizePhoneToE164 } from "../../crm/contacts/dedupe.service.js";
-import { leadNotificationQueue } from "../../crm/leads/lead-notification.queue.js";
+import { leadNotificationQueue, isFirstContactStage } from "../../crm/leads/lead-notification.queue.js";
+import { isPlaceholderName } from "../../crm/identity-resolution.js";
+import { chatEventBus } from "../../crm/chat/chat-events.js";
+import { notifyDealStageChanged } from "../../crm/deals/deals.service.js";
 import { notificationQueue } from "../../notifications/notification.queue.js";
 import { conversionDispatcher } from "../../analytics/conversion-dispatcher.service.js";
 import { CrmEnrichmentService } from "../../crm/enrichment.service.js";
@@ -17,6 +20,78 @@ import type {
 } from "./sites.types.js";
 
 const DEFAULT_API_BASE = process.env.API_BASE_URL || "https://api.getvoxly.ru";
+
+const REAL_LEAD_PAYLOAD_KEYS = [
+  "Phone", "phone", "tel", "telephone", "Телефон", "телефон", "Номер", "client_phone",
+  "Email", "email", "E-mail", "e-mail", "mail", "Почта", "почта",
+  "Name", "name", "FIO", "fio", "first_name", "ФИО", "Имя", "имя", "client_name",
+  "COMMENT", "comment", "comments", "message", "msg", "Комментарий", "комментарий", "Сообщение",
+  "lead_stage", "leadStage",
+];
+
+function nonEmptyString(val: unknown): string {
+  return typeof val === "string" ? val.trim() : typeof val === "number" ? String(val) : "";
+}
+
+/**
+ * Определяет чистый handshake-пинг (например, проверку Tilda `test=test`),
+ * но никогда не проглатывает реальную заявку с контактными или заявочными полями.
+ */
+export function isSiteWebhookHandshake(rawPayload: Record<string, unknown>): boolean {
+  const hasRealLeadField = REAL_LEAD_PAYLOAD_KEYS.some((key) => nonEmptyString(rawPayload[key]).length > 0);
+  if (hasRealLeadField) {
+    return false;
+  }
+
+  return (
+    rawPayload.test === "test" ||
+    rawPayload.test === "1" ||
+    rawPayload.test === 1 ||
+    rawPayload.test === true ||
+    (typeof rawPayload.test === "string" &&
+      rawPayload.test.trim().length > 0 &&
+      Object.keys(rawPayload).length <= 2)
+  );
+}
+
+export function normalizeLeadStage(rawPayload: Record<string, unknown> | null | undefined): "abandoned" | "submitted" | null {
+  if (!rawPayload) return null;
+  const raw = nonEmptyString(rawPayload.lead_stage ?? rawPayload.leadStage).toLowerCase();
+  if (raw === "abandoned") return "abandoned";
+  if (raw === "submitted") return "submitted";
+  return null;
+}
+
+export function extractIdempotencyKey(rawPayload: Record<string, unknown> | null | undefined): string | null {
+  if (!rawPayload) return null;
+  const candidates = [
+    rawPayload.idempotency_key,
+    rawPayload.idempotencyKey,
+    rawPayload.lead_session_id,
+    rawPayload.leadSessionId,
+    rawPayload.lead_id,
+    rawPayload.leadId,
+  ];
+  for (const cand of candidates) {
+    const clean = nonEmptyString(cand);
+    if (clean.length > 0) {
+      return clean.slice(0, 128);
+    }
+  }
+  return null;
+}
+
+export function buildCleanDealTitle(
+  siteName: string,
+  rawFormName: string,
+  leadStage: "abandoned" | "submitted" | null,
+): string {
+  const cleanFormName =
+    leadStage === "submitted"
+      ? rawFormName.replace(/\s*\(незавершённая заявка\)\s*/gi, "").trim()
+      : rawFormName.trim();
+  return cleanFormName ? `Заявка с сайта (${siteName}): ${cleanFormName}` : `Заявка с сайта: ${siteName}`;
+}
 
 export class SitesService {
   private toDTO(row: SiteIntegrationRow, apiBase: string = DEFAULT_API_BASE): SiteIntegrationDTO {
@@ -248,22 +323,8 @@ export class SitesService {
   async processWebhook(
     token: string,
     rawPayload: Record<string, unknown>,
-  ): Promise<{ status: "ok"; message?: string; deal_id?: string; contact_id?: string; is_test?: boolean }> {
-    // 1. Проверка тестового пинга (Tilda Handshake / Webhook Verification)
-    const isTildaTest =
-      rawPayload.test === "test" ||
-      rawPayload.test === "1" ||
-      rawPayload.test === 1 ||
-      rawPayload.test === true ||
-      (typeof rawPayload.test === "string" &&
-        rawPayload.test.trim().length > 0 &&
-        Object.keys(rawPayload).length <= 2);
-
-    if (isTildaTest) {
-      return { status: "ok", message: "Handshake successful", is_test: true };
-    }
-
-    // 2. Поиск сайта по токену в контексте платформы (так как вебхук публичный и тенант ещё не известен)
+  ): Promise<{ status: "ok"; message?: string; deal_id?: string; contact_id?: string; is_test?: boolean; deduplicated?: boolean }> {
+    // 1. Проверка существования и активности сайта по токену (в platform scope до RLS-транзакции)
     const site = await runWithPlatformScope(() =>
       queryOne<SiteIntegrationRow>(
         `SELECT * FROM site_integrations WHERE webhook_token = $1 AND is_active = true`,
@@ -271,12 +332,25 @@ export class SitesService {
       ),
     );
 
+    // Проверка тестового пинга (Tilda Handshake / Webhook Verification) без проглатывания реальных заявок
+    if (isSiteWebhookHandshake(rawPayload)) {
+      if (!site) {
+        throw new NotFoundError("Интеграция сайта не найдена или отключена");
+      }
+      return { status: "ok", message: "Handshake successful", is_test: true };
+    }
+
     if (!site) {
       throw new NotFoundError("Интеграция сайта не найдена или отключена");
     }
 
-    // 3. Выполнение логики в RLS-контексте владельца сайта
-    return withTenant(site.tenant_id, async (tx) => {
+    const leadStage = normalizeLeadStage(rawPayload);
+    const idempotencyKey = extractIdempotencyKey(rawPayload);
+    const leadSessionId = nonEmptyString(rawPayload.lead_session_id ?? rawPayload.leadSessionId) || null;
+    const rawVisitorId = nonEmptyString(rawPayload.visitor_id ?? rawPayload.visitorId) || null;
+
+    // 2. Выполнение логики в RLS-контексте владельца сайта
+    const txOutcome = await withTenant(site.tenant_id, async (tx) => {
       // Поиск пользователя арендатора для created_by (владелец либо первый активный сотрудник)
       const fallbackUser = await tx.queryOne<{ id: string }>(
         `SELECT id FROM users
@@ -397,7 +471,7 @@ export class SitesService {
       const trimmedEmail = String(rawEmail || "").trim().toLowerCase();
       const canonicalEmail = trimmedEmail.includes("@") ? trimmedEmail : null;
 
-      // 4. Дедупликация контакта
+      // 4. Дедупликация контакта (телефон -> email -> веб-аналитика/visitor_id без конфликта контактов)
       let contactId: string | null = null;
       let existingContact: ContactRow | null = null;
 
@@ -410,6 +484,7 @@ export class SitesService {
              AND (
                phone = $2
                OR phone LIKE '%' || $3
+               OR right(regexp_replace(COALESCE(phone, ''), '\\D', '', 'g'), 10) = $3
                OR whatsapp = $2
                OR whatsapp LIKE '%' || $3
                OR (
@@ -441,8 +516,77 @@ export class SitesService {
         }
       }
 
+      if (!contactId && (ymClientId || gaClientId || rawVisitorId)) {
+        const webMatch = await tx.queryOne<ContactRow>(
+          `SELECT * FROM contacts
+           WHERE tenant_id = $1
+             AND deleted_at IS NULL
+             AND (
+               ($2::text IS NOT NULL AND (
+                 custom_fields->>'ym_uid' = $2
+                 OR custom_fields->>'webchat_visitor_id' = $2
+                 OR custom_fields->>'webchat_visitor_id' = ('ym_' || $2)
+                 OR (
+                   jsonb_typeof(custom_fields->'visitor_ids') = 'array'
+                   AND (
+                     custom_fields->'visitor_ids' @> $3::jsonb
+                     OR custom_fields->'visitor_ids' @> $4::jsonb
+                   )
+                 )
+               ))
+               OR ($5::text IS NOT NULL AND custom_fields->>'ga_id' = $5)
+               OR ($6::text IS NOT NULL AND (
+                 custom_fields->>'webchat_visitor_id' = $6
+                 OR (
+                   jsonb_typeof(custom_fields->'visitor_ids') = 'array'
+                   AND custom_fields->'visitor_ids' @> $7::jsonb
+                 )
+               ))
+             )
+           ORDER BY created_at ASC
+           LIMIT 1`,
+          [
+            site.tenant_id,
+            ymClientId || null,
+            JSON.stringify(ymClientId ? [ymClientId] : []),
+            JSON.stringify(ymClientId ? [`ym_${ymClientId}`] : []),
+            gaClientId || null,
+            rawVisitorId,
+            JSON.stringify(rawVisitorId ? [rawVisitorId] : []),
+          ],
+        );
+
+        if (webMatch) {
+          const existingPhoneCanonical = webMatch.phone ? normalizePhoneToE164(webMatch.phone) : null;
+          const existingEmailLower = webMatch.email ? webMatch.email.trim().toLowerCase() : null;
+          const phoneConflicts = Boolean(
+            canonicalPhone &&
+            existingPhoneCanonical &&
+            existingPhoneCanonical.slice(-10) !== canonicalPhone.slice(-10),
+          );
+          const emailConflicts = Boolean(
+            canonicalEmail &&
+            existingEmailLower &&
+            existingEmailLower !== canonicalEmail,
+          );
+          if (!phoneConflicts && !emailConflicts) {
+            existingContact = webMatch;
+            contactId = webMatch.id;
+          }
+        }
+      }
+
+      const trimmedRawName = typeof rawName === "string" ? rawName.trim() : "";
+      let parsedFirstName = "";
+      let parsedLastName = "";
+      if (trimmedRawName) {
+        const parts = trimmedRawName.split(/\s+/);
+        parsedFirstName = parts[0] || "";
+        parsedLastName = parts.slice(1).join(" ");
+      }
+
       if (existingContact) {
-        // Обогащаем недостающие поля контакта при необходимости
+        // Обогащаем недостающие поля контакта (телефон, email, имя вместо заглушки, метки веб-аналитики)
         const updates: string[] = [];
         const params: SqlParam[] = [site.tenant_id, existingContact.id];
 
@@ -454,6 +598,26 @@ export class SitesService {
           params.push(canonicalPhone);
           updates.push(`phone = $${params.length}`);
         }
+        if (
+          parsedFirstName &&
+          !isPlaceholderName(parsedFirstName, parsedLastName) &&
+          isPlaceholderName(existingContact.first_name, existingContact.last_name)
+        ) {
+          params.push(parsedFirstName);
+          updates.push(`first_name = $${params.length}`);
+          params.push(parsedLastName);
+          updates.push(`last_name = $${params.length}`);
+        }
+
+        const analyticsPatch: Record<string, unknown> = {};
+        const currentCf = existingContact.custom_fields ?? {};
+        if (ymClientId && !currentCf.ym_uid) analyticsPatch.ym_uid = ymClientId;
+        if (gaClientId && !currentCf.ga_id) analyticsPatch.ga_id = gaClientId;
+        if (rawVisitorId && !currentCf.webchat_visitor_id) analyticsPatch.webchat_visitor_id = rawVisitorId;
+        if (Object.keys(analyticsPatch).length > 0) {
+          params.push(JSON.stringify(analyticsPatch));
+          updates.push(`custom_fields = COALESCE(custom_fields, '{}'::jsonb) || $${params.length}::jsonb`);
+        }
 
         if (updates.length > 0) {
           await tx.query(
@@ -463,13 +627,8 @@ export class SitesService {
         }
       } else {
         // Создание нового контакта
-        let firstName = "";
-        let lastName = "";
-        if (rawName && typeof rawName === "string") {
-          const parts = rawName.trim().split(/\s+/);
-          firstName = parts[0] || "";
-          lastName = parts.slice(1).join(" ");
-        }
+        let firstName = parsedFirstName;
+        let lastName = parsedLastName;
 
         if (!firstName) {
           firstName = canonicalPhone
@@ -495,10 +654,18 @@ export class SitesService {
           page_url: pageUrl || null,
         };
 
+        const contactCustomFields: Record<string, unknown> = {};
+        if (ymClientId) contactCustomFields.ym_uid = ymClientId;
+        if (gaClientId) contactCustomFields.ga_id = gaClientId;
+        if (rawVisitorId) {
+          contactCustomFields.webchat_visitor_id = rawVisitorId;
+          contactCustomFields.visitor_ids = [rawVisitorId];
+        }
+
         const newContact = await tx.queryOneOrThrow<{ id: string }>(
           `INSERT INTO contacts
-             (tenant_id, first_name, last_name, phone, email, channel, source_metadata, notes, created_by)
-           VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9)
+             (tenant_id, first_name, last_name, phone, email, channel, custom_fields, source_metadata, notes, created_by)
+           VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9, $10)
            RETURNING id`,
           [
             site.tenant_id,
@@ -507,6 +674,7 @@ export class SitesService {
             canonicalPhone || null,
             canonicalEmail || null,
             "web_form",
+            JSON.stringify(contactCustomFields),
             JSON.stringify(sourceMetadata),
             rawComment ? `Комментарий: ${rawComment}` : null,
             systemUserId,
@@ -603,9 +771,12 @@ export class SitesService {
       }
       const description = descriptionParts.join("\n\n");
 
-      const dealTitle = rawFormName
-        ? `Заявка с сайта (${site.name}): ${rawFormName}`
-        : `Заявка с сайта: ${site.name}`;
+      const dealTitle = buildCleanDealTitle(site.name, String(rawFormName || ""), leadStage);
+      if (leadStage) extraFields.lead_stage = leadStage;
+      if (leadSessionId) extraFields.lead_session_id = leadSessionId;
+      if (idempotencyKey) extraFields.idempotency_key = idempotencyKey;
+      if (ymClientId) extraFields.ym_uid = ymClientId;
+      if (gaClientId) extraFields.ga_id = gaClientId;
 
       const dealSourceMetadata = {
         channel: "site",
@@ -624,19 +795,74 @@ export class SitesService {
         form_data: rawPayload,
       };
 
-      // 7. Поиск существующей активной сделки контакта или создание новой (дедупликация)
-      let deal: DealRow | null = null;
-      let isNewDeal = false;
+      // 7. Идемпотентность по idempotency_key и поиск открытой сделки контакта
+      type DealWithStageRow = DealRow & {
+        stage_name: string | null;
+        is_won: boolean;
+        is_lost: boolean;
+      };
 
-      if (contactId) {
-        const activeDeal = await tx.queryOne<DealRow>(
-          `SELECT d.*
+      let deal: DealRow | null = null;
+      let existingStageName: string | null = null;
+      let isNewDeal = false;
+      let isAbandonedUpgrade = false;
+      let escalatedFromFirstContact = false;
+
+      if (idempotencyKey) {
+        const sessionDeal = await tx.queryOne<DealWithStageRow>(
+          `SELECT d.*, s.name AS stage_name, s.is_won, s.is_lost
+           FROM deals d
+           JOIN stages s ON s.id = d.stage_id
+           WHERE d.tenant_id = $1
+             AND d.deleted_at IS NULL
+             AND (
+               d.custom_fields->>'idempotency_key' = $2
+               OR d.custom_fields->>'lead_session_id' = $2
+             )
+           ORDER BY d.created_at DESC
+           LIMIT 1`,
+          [site.tenant_id, idempotencyKey],
+        );
+
+        if (sessionDeal) {
+          const prevStage = normalizeLeadStage(sessionDeal.custom_fields);
+          const isSessionClosed = Boolean(sessionDeal.closed_at || sessionDeal.is_won || sessionDeal.is_lost);
+
+          // Повтор того же этапа (или уже отправленной заявки) отдаём идемпотентно без дублирования
+          if (!isSessionClosed && (prevStage === "submitted" || (leadStage !== null && prevStage === leadStage))) {
+            return {
+              status: "ok" as const,
+              deal: sessionDeal,
+              contactId: sessionDeal.contact_id ?? contactId,
+              isNewDeal: false,
+              isAbandonedUpgrade: false,
+              escalatedFromFirstContact: false,
+              inboundMessage: null as { id: string; content: string; createdAt: string } | null,
+              canonicalPhone,
+              deduplicated: true,
+            };
+          }
+
+          if (!isSessionClosed) {
+            deal = sessionDeal;
+            existingStageName = sessionDeal.stage_name;
+            if (prevStage === "abandoned" && leadStage === "submitted") {
+              isAbandonedUpgrade = true;
+            }
+          }
+        }
+      }
+
+      if (!deal && contactId) {
+        const activeDeal = await tx.queryOne<DealWithStageRow>(
+          `SELECT d.*, s.name AS stage_name, s.is_won, s.is_lost
            FROM deals d
            JOIN stages s ON s.id = d.stage_id
            WHERE d.tenant_id = $1
              AND d.contact_id = $2
              AND (d.status IS NULL OR d.status != 'duplicate')
              AND d.deleted_at IS NULL
+             AND d.closed_at IS NULL
              AND s.is_won = false
              AND s.is_lost = false
            ORDER BY (CASE WHEN d.pipeline_id = $3 THEN 0 ELSE 1 END), d.created_at DESC
@@ -646,51 +872,134 @@ export class SitesService {
 
         if (activeDeal) {
           deal = activeDeal;
+          existingStageName = activeDeal.stage_name;
         }
       }
 
+      let inboundMessage: { id: string; content: string; createdAt: string } | null = null;
+
       if (deal) {
-        // Обогащаем существующую активную сделку данными повторной заявки
+        const wasFirstContact = isFirstContactStage(existingStageName);
+        if (wasFirstContact) {
+          escalatedFromFirstContact = true;
+        }
+
+        const shouldPromoteTitle =
+          isAbandonedUpgrade ||
+          (leadStage !== "abandoned" &&
+            (/незавершённая заявка/i.test(deal.title) ||
+              /^Заявка от (Посетитель|Клиент|Лид с сайта|\+)/i.test(deal.title)));
+
+        const messagePrefix = isAbandonedUpgrade
+          ? `Заявка завершена и отправлена с формы «${rawFormName || "Форма"}»`
+          : wasFirstContact
+            ? `Заявка с формы «${rawFormName || "Форма"}»`
+            : `Повторная заявка с формы «${rawFormName || "Форма"}»`;
+
         const appendedDescription = deal.description && deal.description.trim()
-          ? `${deal.description.trim()}\n\n---\nПовторная заявка с формы «${rawFormName || "Форма"}»:\n${description}`
+          ? `${deal.description.trim()}\n\n---\n${messagePrefix}:\n${description}`
           : description;
 
-        await tx.query(
-          `UPDATE deals
-           SET description = $1,
-               source_metadata = COALESCE(source_metadata, '{}'::jsonb) || $2::jsonb,
-               custom_fields = COALESCE(custom_fields, '{}'::jsonb) || $3::jsonb,
-               budget = CASE WHEN $4::numeric > 0 AND (budget IS NULL OR budget = 0) THEN $4::numeric ELSE budget END,
-               updated_at = now()
-           WHERE id = $5 AND tenant_id = $6`,
-          [
-            appendedDescription,
-            JSON.stringify(dealSourceMetadata),
-            JSON.stringify(extraFields),
-            budget,
-            deal.id,
-            site.tenant_id,
-          ],
-        );
+        if (wasFirstContact) {
+          const firstPos = await tx.queryOne<{ position: number | null }>(
+            `SELECT MIN(position) AS position FROM deals
+             WHERE tenant_id = $1 AND stage_id = $2 AND deleted_at IS NULL`,
+            [site.tenant_id, stageId],
+          );
 
-        await tx.query(
+          await tx.query(
+            `UPDATE deals
+             SET pipeline_id = $1,
+                 stage_id = $2,
+                 position = $3,
+                 title = CASE WHEN $4::boolean THEN $5 ELSE title END,
+                 description = $6,
+                 source_metadata = COALESCE(source_metadata, '{}'::jsonb) || $7::jsonb,
+                 custom_fields = COALESCE(custom_fields, '{}'::jsonb) || $8::jsonb,
+                 budget = CASE WHEN $9::numeric > 0 AND (budget IS NULL OR budget = 0) THEN $9::numeric ELSE budget END,
+                 lead_notified_at = CASE WHEN $10::boolean THEN NULL ELSE lead_notified_at END,
+                 updated_at = now()
+             WHERE id = $11 AND tenant_id = $12`,
+            [
+              pipelineId,
+              stageId,
+              (firstPos?.position ?? 1) - 1,
+              shouldPromoteTitle,
+              dealTitle,
+              appendedDescription,
+              JSON.stringify(dealSourceMetadata),
+              JSON.stringify(extraFields),
+              budget,
+              isAbandonedUpgrade,
+              deal.id,
+              site.tenant_id,
+            ],
+          );
+
+          await tx.query(
+            `INSERT INTO deal_stage_history (tenant_id, deal_id, from_stage_id, to_stage_id, changed_by)
+             VALUES ($1, $2, $3, $4, NULL)`,
+            [site.tenant_id, deal.id, deal.stage_id, stageId],
+          );
+
+          deal.pipeline_id = pipelineId;
+          deal.stage_id = stageId;
+        } else {
+          await tx.query(
+            `UPDATE deals
+             SET title = CASE WHEN $1::boolean THEN $2 ELSE title END,
+                 description = $3,
+                 source_metadata = COALESCE(source_metadata, '{}'::jsonb) || $4::jsonb,
+                 custom_fields = COALESCE(custom_fields, '{}'::jsonb) || $5::jsonb,
+                 budget = CASE WHEN $6::numeric > 0 AND (budget IS NULL OR budget = 0) THEN $6::numeric ELSE budget END,
+                 lead_notified_at = CASE WHEN $7::boolean THEN NULL ELSE lead_notified_at END,
+                 updated_at = now()
+             WHERE id = $8 AND tenant_id = $9`,
+            [
+              shouldPromoteTitle,
+              dealTitle,
+              appendedDescription,
+              JSON.stringify(dealSourceMetadata),
+              JSON.stringify(extraFields),
+              budget,
+              isAbandonedUpgrade,
+              deal.id,
+              site.tenant_id,
+            ],
+          );
+        }
+
+        const msgContent = `${messagePrefix}:\n${description}`;
+        const insertedMsg = await tx.queryOne<{ id: string; created_at: Date | string }>(
           `INSERT INTO deal_messages (
             tenant_id, deal_id, source, direction, sender_name, content, channel,
             delivery_status, created_at, metadata
-          ) VALUES ($1, $2, 'system', 'inbound', $3, $4, 'site', 'delivered', now(), $5::jsonb)`,
+          ) VALUES ($1, $2, 'system', 'inbound', $3, $4, 'site', 'delivered', now(), $5::jsonb)
+          RETURNING id, created_at`,
           [
             site.tenant_id,
             deal.id,
             site.name || "Сайт",
-            `Повторная заявка с формы «${rawFormName || "Заявка с сайта"}»:\n${description}`,
+            msgContent,
             JSON.stringify({
               site_id: site.id,
               form_name: rawFormName,
               page_url: pageUrl,
               form_data: rawPayload,
+              lead_stage: leadStage,
             }),
           ],
         );
+        if (insertedMsg) {
+          inboundMessage = {
+            id: insertedMsg.id,
+            content: msgContent,
+            createdAt:
+              insertedMsg.created_at instanceof Date
+                ? insertedMsg.created_at.toISOString()
+                : String(insertedMsg.created_at),
+          };
+        }
       } else {
         const isSuppressed = existingContact?.suppress_deal_creation ?? false;
         if (isSuppressed) {
@@ -737,8 +1046,15 @@ export class SitesService {
           );
 
           return {
-            status: "ok",
-            contact_id: contactId ?? undefined,
+            status: "ok" as const,
+            deal: null as DealRow | null,
+            contactId,
+            isNewDeal: false,
+            isAbandonedUpgrade: false,
+            escalatedFromFirstContact: false,
+            inboundMessage: null as { id: string; content: string; createdAt: string } | null,
+            canonicalPhone,
+            deduplicated: false,
           };
         }
 
@@ -813,42 +1129,102 @@ export class SitesService {
         );
       }
 
-      // 9. Обновление счетчика сайта
+      // 9. Обновление счетчика сайта (не накручиваем дубль при апгрейде abandoned -> submitted)
       await tx.query(
         `UPDATE site_integrations
-         SET leads_count = leads_count + 1,
+         SET leads_count = leads_count + $2,
              last_lead_at = now(),
              updated_at = now()
          WHERE id = $1`,
-        [site.id],
+        [site.id, isAbandonedUpgrade ? 0 : 1],
       );
 
-      // 10. Асинхронные оповещения и отправка конверсий
-      if (deal) {
-        void leadNotificationQueue.checkAndTriggerNotification(site.tenant_id, deal.id);
-        if (isNewDeal) {
-          void notificationQueue.dispatchLeadCreated({ tenantId: site.tenant_id, dealId: deal.id });
-          void conversionDispatcher.handleDealCreated({ tenantId: site.tenant_id, dealId: deal.id });
-        }
-      }
-
-      // 11. Автоматическое кросс-канальное обогащение контакта по номеру (Telegram, WhatsApp, MAX)
-      if (contactId && canonicalPhone && canonicalPhone.replace(/\D/g, "").length >= 10) {
-        const enrichment = new CrmEnrichmentService();
-        void enrichment
-          .enrichContact(site.tenant_id, contactId, {
-            phoneOverride: canonicalPhone,
-            channels: ["telegram", "max", "whatsapp"],
-            dealId: deal?.id,
-          })
-          .catch(() => {});
-      }
-
       return {
-        status: "ok",
-        deal_id: deal ? deal.id : undefined,
-        contact_id: contactId ?? undefined,
+        status: "ok" as const,
+        deal,
+        contactId,
+        isNewDeal,
+        isAbandonedUpgrade,
+        escalatedFromFirstContact,
+        inboundMessage,
+        canonicalPhone,
+        deduplicated: false,
       };
     });
+
+    if (txOutcome.deduplicated) {
+      return {
+        status: "ok",
+        deal_id: txOutcome.deal ? txOutcome.deal.id : undefined,
+        contact_id: txOutcome.contactId ?? undefined,
+        deduplicated: true,
+      };
+    }
+
+    const savedDeal = txOutcome.deal;
+
+    // 10. Пост-транзакционные события: SSE-шина, оповещения и конверсии (после COMMIT)
+    if (savedDeal && txOutcome.inboundMessage) {
+      chatEventBus.emitChatEvent({
+        type: "message_created",
+        tenantId: site.tenant_id,
+        dealId: savedDeal.id,
+        data: {
+          id: txOutcome.inboundMessage.id,
+          deal_id: savedDeal.id,
+          dealId: savedDeal.id,
+          channel_account_id: null,
+          source: "system",
+          direction: "inbound",
+          sender_name: site.name || "Сайт",
+          senderName: site.name || "Сайт",
+          content: txOutcome.inboundMessage.content,
+          channel: "site",
+          attachment: null,
+          attachmentType: null,
+          delivery_status: "delivered",
+          created_at: txOutcome.inboundMessage.createdAt,
+          createdAt: txOutcome.inboundMessage.createdAt,
+        },
+        timestamp: txOutcome.inboundMessage.createdAt,
+      });
+    }
+
+    if (savedDeal) {
+      if (txOutcome.escalatedFromFirstContact) {
+        notifyDealStageChanged({
+          tenantId: site.tenant_id,
+          dealId: savedDeal.id,
+          stageId: savedDeal.stage_id,
+        });
+      }
+      void leadNotificationQueue.checkAndTriggerNotification(site.tenant_id, savedDeal.id);
+      if (txOutcome.isNewDeal || txOutcome.isAbandonedUpgrade || txOutcome.escalatedFromFirstContact) {
+        void notificationQueue.dispatchLeadCreated({ tenantId: site.tenant_id, dealId: savedDeal.id });
+      }
+      if (txOutcome.isNewDeal) {
+        void conversionDispatcher.handleDealCreated({ tenantId: site.tenant_id, dealId: savedDeal.id });
+      }
+    }
+
+    // 11. Автоматическое кросс-канальное обогащение контакта по номеру (Telegram, WhatsApp, MAX)
+    const enrichmentPhone = txOutcome.canonicalPhone;
+    if (txOutcome.contactId && enrichmentPhone && enrichmentPhone.replace(/\D/g, "").length >= 10) {
+      const enrichment = new CrmEnrichmentService();
+      void enrichment
+        .enrichContact(site.tenant_id, txOutcome.contactId, {
+          phoneOverride: enrichmentPhone,
+          channels: ["telegram", "max", "whatsapp"],
+          dealId: savedDeal?.id,
+          skipIfAlreadyChecked: true,
+        })
+        .catch(() => {});
+    }
+
+    return {
+      status: "ok",
+      deal_id: savedDeal ? savedDeal.id : undefined,
+      contact_id: txOutcome.contactId ?? undefined,
+    };
   }
 }

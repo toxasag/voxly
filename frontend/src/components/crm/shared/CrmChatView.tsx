@@ -1996,7 +1996,10 @@ export function CrmChatView({
                           )
                         );
 
-                        const isDummyContent = isSystemPlaceholder || isFileNameDuplicate;
+                        const isDummyContent =
+                          (hasAttachment && isSystemPlaceholder) ||
+                          isFileNameDuplicate ||
+                          trimmedContent === ".";
                         const isVisualMedia = Boolean(info && (info.isImage || info.isVideo));
 
                         const textBlock = !isDummyContent && trimmedContent ? (
@@ -2122,6 +2125,7 @@ export function CrmChatView({
                                     <video
                                       src={info.url}
                                       controls
+                                      playsInline
                                       preload="metadata"
                                       className="max-h-72 w-auto max-w-full rounded-[6px]"
                                     />

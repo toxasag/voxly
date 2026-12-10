@@ -294,7 +294,90 @@ export class CrmPipelineService {
     const isMessengerWithProtocolPhone = CHANNELS_WITH_PROTOCOL_PHONE.has(baseInput.channel);
     const validatedSenderPhone = baseInput.senderPhone ? extractPhoneNumber(baseInput.senderPhone) : null;
     const validatedProfilePhone = baseInput.profile?.phone ? extractPhoneNumber(baseInput.profile.phone) : null;
-    const verifiedChannelPhone = validatedSenderPhone || validatedProfilePhone || null;
+    let verifiedChannelPhone = validatedSenderPhone || validatedProfilePhone || null;
+
+    // Дооткрытие профиля MAX до начала транзакции БД (чтобы внешний WS/HTTP-вызов не держал коннект пула
+    // и номер попал как в поиск по телефону, так и в createInTx нового контакта).
+    if (
+      baseInput.channel === "max" &&
+      baseInput.channelAccountId &&
+      !verifiedChannelPhone &&
+      (baseInput.peerUserId || baseInput.chatId || baseInput.chatThreadId)
+    ) {
+      try {
+        const accRow = await queryOne<{ credentials: Record<string, unknown> | null }>(
+          `SELECT credentials FROM channel_accounts
+           WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL`,
+          [baseInput.tenantId, baseInput.channelAccountId],
+        );
+        if (accRow) {
+          const provider = String(accRow.credentials?.provider ?? accRow.credentials?.adapter ?? "");
+          let resolvedPhone: string | undefined;
+          let resolvedFirstName: string | undefined;
+          let resolvedLastName: string | undefined;
+          let resolvedUsername: string | undefined;
+
+          if (provider === "native-ts" || provider === "ts") {
+            const { messagingRegistry } = await import("../messaging/messaging-registry.js");
+            const profileRes = await messagingRegistry
+              .getMaxTsAdapter()
+              .lookupProfileByUserId(
+                baseInput.tenantId,
+                baseInput.channelAccountId,
+                baseInput.peerUserId,
+                baseInput.chatId || baseInput.chatThreadId,
+              );
+            if (profileRes.exists) {
+              resolvedPhone = profileRes.phone;
+              resolvedFirstName = profileRes.firstName;
+              resolvedLastName = profileRes.lastName;
+              resolvedUsername = profileRes.username;
+            }
+          } else {
+            const bridge = new MaxBridgeService();
+            const dialogsResp = await bridge.getPrivateDialogs({
+              botId: baseInput.channelAccountId,
+              dialogLimit: 20,
+              messageLimit: 10,
+            });
+            if (dialogsResp.ok && Array.isArray(dialogsResp.dialogs)) {
+              const foundDialog = dialogsResp.dialogs.find(
+                (d) =>
+                  (baseInput.chatId && d.chatId === baseInput.chatId) ||
+                  (baseInput.peerUserId && d.userId === baseInput.peerUserId),
+              );
+              if (foundDialog) {
+                resolvedPhone = foundDialog.phone ?? undefined;
+                resolvedFirstName = foundDialog.firstName ?? undefined;
+                resolvedLastName = foundDialog.lastName ?? undefined;
+                resolvedUsername = foundDialog.username ?? undefined;
+              }
+            }
+          }
+
+          const extractedMaxPhone = resolvedPhone ? extractPhoneNumber(resolvedPhone) : null;
+          if (extractedMaxPhone) {
+            verifiedChannelPhone = extractedMaxPhone;
+          }
+          if (extractedMaxPhone || resolvedFirstName || resolvedLastName || resolvedUsername) {
+            baseInput = {
+              ...baseInput,
+              senderUsername: baseInput.senderUsername || resolvedUsername,
+              profile: {
+                ...baseInput.profile,
+                phone: extractedMaxPhone ?? baseInput.profile?.phone,
+                firstName: baseInput.profile?.firstName || resolvedFirstName,
+                lastName: baseInput.profile?.lastName || resolvedLastName,
+                username: baseInput.profile?.username || resolvedUsername,
+              },
+            };
+          }
+        }
+      } catch {
+        // Игнорируем временные сетевые ошибки адаптера/бриджа
+      }
+    }
+
     const selfFirstNameHint = baseInput.profile?.firstName || baseInput.senderName || null;
     // Для MAX и WhatsApp телефон берётся строго из данных самого мессенджера — случайный номер
     // монтажника/третьего лица в тексте чата не должен становиться телефоном карточки.
@@ -575,9 +658,13 @@ export class CrmPipelineService {
                  true
                ),
                '{visitor_ids}',
-               CASE 
+               CASE
                  WHEN jsonb_typeof(COALESCE(custom_fields->'visitor_ids', '[]'::jsonb)) = 'array'
-                 THEN (COALESCE(custom_fields->'visitor_ids', '[]'::jsonb) || to_jsonb($1::text))
+                 THEN CASE
+                   WHEN (custom_fields->'visitor_ids') @> to_jsonb($1::text)
+                   THEN (custom_fields->'visitor_ids')
+                   ELSE (COALESCE(custom_fields->'visitor_ids', '[]'::jsonb) || to_jsonb($1::text))
+                 END
                  ELSE jsonb_build_array($1::text)
                END,
                true
@@ -804,15 +891,15 @@ export class CrmPipelineService {
         if (input.pageHistory) customFields.page_history = input.pageHistory;
         if (input.geo) customFields.geo = input.geo;
 
-        const initialName = contactNameFrom(input);
+        const initialName = contactNameFrom(enrichedInput);
         const resolvedIdentity = resolveContactIdentity({
           messageText: input.text,
           channelMetadata: {
-            senderName: input.senderName,
-            email: input.senderEmail,
-            telegramUsername: input.profile?.username,
-            firstName: input.profile?.firstName,
-            lastName: input.profile?.lastName,
+            senderName: enrichedInput.senderName,
+            email: enrichedInput.senderEmail,
+            telegramUsername: enrichedInput.profile?.username,
+            firstName: enrichedInput.profile?.firstName,
+            lastName: enrichedInput.profile?.lastName,
           },
           currentContact: {
             firstName: initialName.first_name,
@@ -831,7 +918,7 @@ export class CrmPipelineService {
           displayName = `${finalFirstName} ${finalLastName || ""}`.trim();
         }
 
-        const socialsList = contactSocialsFrom(input);
+        const socialsList = contactSocialsFrom(enrichedInput);
         if (input.channel === "max") {
           const maxIdVal = input.chatId || input.chatThreadId;
           if (maxIdVal && !socialsList.some((s) => s.kind === "max")) {
@@ -844,11 +931,11 @@ export class CrmPipelineService {
         contactId = await this.contacts.createInTx(tx, input.tenantId, {
           first_name: finalFirstName,
           last_name: finalLastName,
-          phones: contactPhonesFrom(input),
-          email: input.senderEmail ? input.senderEmail.trim() : undefined,
+          phones: contactPhonesFrom(enrichedInput),
+          email: enrichedInput.senderEmail ? enrichedInput.senderEmail.trim() : undefined,
           socials: socialsList,
           telegram_chat_id: input.senderTelegramChatId ?? undefined,
-          telegram_username: (input.profile?.username || input.senderTelegramUsername)?.replace(/^@/, "").trim() || undefined,
+          telegram_username: (enrichedInput.profile?.username || input.senderTelegramUsername)?.replace(/^@/, "").trim() || undefined,
           channel: contactChannelFor(input.channel),
           messenger_id: input.channel === "max" ? (input.chatId || input.chatThreadId) : undefined,
           messenger_name: input.channel === "max" ? "Макс" : undefined,
@@ -859,7 +946,8 @@ export class CrmPipelineService {
       }
 
       const effectiveThreadId = input.chatThreadId || (input.channel === "max" ? input.chatId : undefined);
-      const activeDeal = await this.findActiveDeal(tx, input.tenantId, contactId, effectiveThreadId);
+      const effectiveSourceWidgetId = input.channel === "webchat" && input.channelAccountId ? input.channelAccountId : undefined;
+      const activeDeal = await this.findActiveDeal(tx, input.tenantId, contactId, effectiveThreadId, effectiveSourceWidgetId);
 
       let dealId: string;
       let isNewDeal = false;
@@ -1382,7 +1470,7 @@ export class CrmPipelineService {
       void getDealConversationSummary(input.tenantId, result.dealId).catch(() => {});
     }
 
-    // Автоматическое кросс-канальное обогащение контакта по номеру телефона (Never invent)
+    // Автоматическое кросс-канальное обогащение контакта по номеру телефона или MAX ID (Never invent)
     if (result.contactId) {
       const phoneCandidates = isMessengerWithProtocolPhone
         ? [verifiedChannelPhone]
@@ -1395,6 +1483,17 @@ export class CrmPipelineService {
             phoneOverride: validPhone,
             channels: ["telegram", "max", "whatsapp"],
             dealId: result.dealId,
+          })
+          .catch(() => {
+            // Ошибки провайдеров не влияют на создание сделки
+          });
+      } else if (input.channel === "max") {
+        const enrichService = new CrmEnrichmentService();
+        void enrichService
+          .enrichContact(input.tenantId, result.contactId, {
+            channels: ["max"],
+            dealId: result.dealId,
+            skipIfAlreadyChecked: true,
           })
           .catch(() => {
             // Ошибки провайдеров не влияют на создание сделки
@@ -1857,46 +1956,6 @@ export class CrmPipelineService {
         );
         if (byMax !== null) return byMax;
       }
-
-      // Если контакт еще не найден, но канал MAX — пробуем определить телефон через нативный MaxTsAdapter или MaxBridgeService
-      if (input.channel === "max" && input.channelAccountId) {
-        try {
-          const accRow = await tx.queryOne<{ credentials: Record<string, unknown> | null }>(
-            `SELECT credentials FROM channel_accounts
-             WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL`,
-            [tenantId, input.channelAccountId],
-          );
-          const provider = String(accRow?.credentials?.provider ?? accRow?.credentials?.adapter ?? "");
-          if (provider === "native-ts" || provider === "ts") {
-            const { messagingRegistry } = await import("../messaging/messaging-registry.js");
-            const profileRes = await messagingRegistry
-              .getMaxTsAdapter()
-              .lookupProfileByUserId(tenantId, input.channelAccountId, input.peerUserId, input.chatId || input.chatThreadId);
-            if (profileRes.exists && profileRes.phone) {
-              const byMaxPhone = await this.findContactByPhone(tx, tenantId, profileRes.phone);
-              if (byMaxPhone !== null) return byMaxPhone;
-            }
-          } else {
-            const bridge = new MaxBridgeService();
-            const dialogsResp = await bridge.getPrivateDialogs({
-              botId: input.channelAccountId,
-              dialogLimit: 20,
-              messageLimit: 10,
-            });
-            if (dialogsResp.ok && Array.isArray(dialogsResp.dialogs)) {
-              const foundDialog = dialogsResp.dialogs.find(
-                (d) => (input.chatId && d.chatId === input.chatId) || (input.peerUserId && d.userId === input.peerUserId),
-              );
-              if (foundDialog && foundDialog.phone) {
-                const byDialogPhone = await this.findContactByPhone(tx, tenantId, foundDialog.phone);
-                if (byDialogPhone !== null) return byDialogPhone;
-              }
-            }
-          }
-        } catch {
-          // Игнорируем временные сетевые ошибки адаптера/бриджа
-        }
-      }
     }
 
     if (input.senderTelegramChatId !== undefined && input.senderTelegramChatId.length > 0) {
@@ -2173,8 +2232,13 @@ export class CrmPipelineService {
     tenantId: string,
     contactId: string,
     chatThreadId?: string,
+    sourceWidgetId?: string,
   ): Promise<{ id: string } | null> {
     const threadId = chatThreadId?.trim() || null;
+    const rawWidgetId = sourceWidgetId?.trim() || "";
+    const widgetId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawWidgetId)
+      ? rawWidgetId
+      : null;
     const row = await tx.queryOne<{
       id: string;
       stage_name: string;
@@ -2188,14 +2252,22 @@ export class CrmPipelineService {
        WHERE d.tenant_id = $1
          AND (
            ($3::text IS NOT NULL AND d.chat_thread_id = $3)
-           OR (d.contact_id = $2 AND (d.status IS NULL OR d.status != 'duplicate'))
+           OR (
+             d.contact_id = $2
+             AND (d.status IS NULL OR d.status != 'duplicate')
+             AND ($4::uuid IS NULL OR d.source_widget_id IS NULL OR d.source_widget_id = $4::uuid)
+           )
          )
          AND d.deleted_at IS NULL
+         AND d.closed_at IS NULL
          AND s.is_won = false
          AND s.is_lost = false
-       ORDER BY (CASE WHEN $3::text IS NOT NULL AND d.chat_thread_id = $3 THEN 0 ELSE 1 END), d.created_at DESC
+       ORDER BY
+         (CASE WHEN $3::text IS NOT NULL AND d.chat_thread_id = $3 THEN 0 ELSE 1 END),
+         (CASE WHEN $4::uuid IS NOT NULL AND d.source_widget_id = $4::uuid THEN 0 ELSE 1 END),
+         d.created_at DESC
        LIMIT 1`,
-      [tenantId, contactId, threadId],
+      [tenantId, contactId, threadId, widgetId],
     );
 
     if (row && row.is_stale_first_contact) {

@@ -125,6 +125,7 @@ export interface WebchatMessageInput {
   visitCount?: number;
   pageHistory?: Array<{ step: number; time: string; url: string }>;
   isDraft?: boolean;
+  signal?: AbortSignal;
 }
 
 export interface WebchatMessageResult {
@@ -620,6 +621,10 @@ export class WebchatService {
    * Обработка входящего сообщения от посетителя сайта с гарантией очередности (Session Lock).
    */
   async processIncomingMessage(input: WebchatMessageInput): Promise<WebchatMessageResult> {
+    if (input.signal?.aborted) {
+      return { dealId: "", contactId: "", replies: [], status: "queued" };
+    }
+
     const sessionKey = `${input.channelAccountId}:${input.visitorId}`;
     const previousLock = WebchatService.sessionLocks.get(sessionKey) || Promise.resolve();
 
@@ -629,19 +634,40 @@ export class WebchatService {
     });
     WebchatService.sessionLocks.set(sessionKey, currentLock);
 
-    // Ожидаем завершения предыдущего обращения по этой же сессии (с защитой от зависания и ошибок)
+    // Ожидаем завершения предыдущего обращения по этой же сессии (не дольше 15 с и прерываемся при обрыве клиента)
     let lockTimer: ReturnType<typeof setTimeout> | undefined;
+    let onAbortLock: (() => void) | undefined;
     try {
-      await Promise.race([
+      const racers: Array<Promise<void>> = [
         previousLock.catch(() => {}),
         new Promise<void>((resolve) => {
-          lockTimer = setTimeout(resolve, 20000);
+          lockTimer = setTimeout(resolve, 15_000);
         }),
-      ]);
+      ];
+      if (input.signal) {
+        racers.push(
+          new Promise<void>((resolve) => {
+            onAbortLock = () => resolve();
+            input.signal?.addEventListener("abort", onAbortLock, { once: true });
+          }),
+        );
+      }
+      await Promise.race(racers);
     } finally {
       if (lockTimer !== undefined) {
         clearTimeout(lockTimer);
       }
+      if (onAbortLock && input.signal) {
+        input.signal.removeEventListener("abort", onAbortLock);
+      }
+    }
+
+    if (input.signal?.aborted) {
+      releaseLock();
+      if (WebchatService.sessionLocks.get(sessionKey) === currentLock) {
+        WebchatService.sessionLocks.delete(sessionKey);
+      }
+      return { dealId: "", contactId: "", replies: [], status: "queued" };
     }
 
     try {
@@ -655,6 +681,7 @@ export class WebchatService {
   }
 
   private async executeProcessIncomingMessage(input: WebchatMessageInput): Promise<WebchatMessageResult> {
+    const requestStartedAt = new Date();
     const account = await this.resolveAccount(input.channelAccountId);
 
     const text = input.text ? input.text.trim() : "";
@@ -915,6 +942,8 @@ export class WebchatService {
     }
 
     // Передаем агенту чистый вопрос и структурированный контекст текущей страницы (URL, title, pathname)
+    const aiBudgetMs = 32_000;
+    const aiStartedAt = Date.now();
     let outcome = await runWithTenantContext(account.tenantId, () =>
       this.agentPipeline.prepareReply({
         tenantId: account.tenantId,
@@ -929,29 +958,36 @@ export class WebchatService {
           pathname: input.pathname,
           referrer: input.referrer,
         },
+        signal: input.signal,
+        totalTimeoutMs: aiBudgetMs,
       }),
     );
 
-    // При кратковременном отказе LLM (спайк 429 или секундная перегрузка) делаем одну повторную попытку
-    // через 2 секунды перед отправкой операторской заглушки, спасая лид от потери
-    if (outcome.kind === "llm_failed") {
-      await new Promise((resolve) => setTimeout(resolve, 2000));
-      outcome = await runWithTenantContext(account.tenantId, () =>
-        this.agentPipeline.prepareReply({
-          tenantId: account.tenantId,
-          channelAccountId: account.id,
-          chatId: input.visitorId,
-          text,
-          channelType: "онлайн-чат на сайте",
-          dealId: crmResult.dealId,
-          pageContext: {
-            pageUrl: input.pageUrl,
-            pageTitle: input.pageTitle,
-            pathname: input.pathname,
-            referrer: input.referrer,
-          },
-        }),
-      );
+    // Повторную попытку делаем только при быстром сбое (успело уложиться < 16 с) и если клиент ещё ждёт ответа
+    const firstAttemptElapsedMs = Date.now() - aiStartedAt;
+    if (outcome.kind === "llm_failed" && !input.signal?.aborted && firstAttemptElapsedMs < 16_000) {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      if (!input.signal?.aborted) {
+        const remainingBudgetMs = Math.max(10_000, aiBudgetMs - (Date.now() - aiStartedAt));
+        outcome = await runWithTenantContext(account.tenantId, () =>
+          this.agentPipeline.prepareReply({
+            tenantId: account.tenantId,
+            channelAccountId: account.id,
+            chatId: input.visitorId,
+            text,
+            channelType: "онлайн-чат на сайте",
+            dealId: crmResult.dealId,
+            pageContext: {
+              pageUrl: input.pageUrl,
+              pageTitle: input.pageTitle,
+              pathname: input.pathname,
+              referrer: input.referrer,
+            },
+            signal: input.signal,
+            totalTimeoutMs: remainingBudgetMs,
+          }),
+        );
+      }
     }
 
     const botSenderName = account.consultantName || account.botName || "Онлайн-консультант";
@@ -1007,8 +1043,63 @@ export class WebchatService {
     }
 
     // 5. Если AI-агент не ответил (нет агента, агент на паузе, ошибка модели, недостаточный баланс) —
-    // отправляем автоответ виджета и ОБЯЗАТЕЛЬНО фиксируем его в CRM в deal_messages.
+    // отправляем автоответ виджета и ОБЯЗАТЕЛЬНО фиксируем его в CRM в deal_messages,
+    // НО никогда не перезаписываем чат заглушкой, если клиент уже оборвал запрос
+    // или параллельный запрос/ретрай уже отправил живой ответ.
     if (crmResult.dealId) {
+      if (input.signal?.aborted) {
+        this.log.info(
+          {
+            outcomeKind: outcome.kind,
+            tenantId: account.tenantId,
+            dealId: crmResult.dealId,
+            channelAccountId: account.id,
+            visitorId: input.visitorId,
+          },
+          `[WebchatService] Client aborted before reply (outcome: ${outcome.kind}), skipping fallback auto-reply`,
+        );
+        return {
+          dealId: crmResult.dealId,
+          contactId: crmResult.contactId,
+          replies: [],
+          status: "operator_needed",
+        };
+      }
+
+      const hasFreshRealReply = await runWithTenantContext(account.tenantId, async () => {
+        const row = await queryOne<{ id: string }>(
+          `SELECT id FROM deal_messages
+           WHERE tenant_id = $1 AND deal_id = $2
+             AND direction = 'outbound'
+             AND (
+               created_at >= $3
+               OR (source IN ('ai', 'manager') AND created_at > now() - interval '30 seconds')
+             )
+           LIMIT 1`,
+          [account.tenantId, crmResult.dealId, requestStartedAt],
+        );
+        return row !== null;
+      }).catch(() => false);
+
+      if (hasFreshRealReply) {
+        this.log.info(
+          {
+            outcomeKind: outcome.kind,
+            tenantId: account.tenantId,
+            dealId: crmResult.dealId,
+            channelAccountId: account.id,
+            visitorId: input.visitorId,
+          },
+          "[WebchatService] Outbound reply already delivered by a parallel request, skipping fallback auto-reply",
+        );
+        return {
+          dealId: crmResult.dealId,
+          contactId: crmResult.contactId,
+          replies: [],
+          status: "replied",
+        };
+      }
+
       this.log.warn(
         {
           outcomeKind: outcome.kind,

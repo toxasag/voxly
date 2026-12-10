@@ -1,5 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
-import type { FastifyBaseLogger, FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import QRCode from "qrcode";
 
@@ -243,6 +243,11 @@ async function downloadMaxMediaBuffer(opts: {
       });
 }
 
+export interface MaxSyncLogger {
+  warn: (obj: unknown, msg: string) => void;
+  info?: (obj: unknown, msg: string) => void;
+}
+
 async function resolveAndStoreMaxAttachment(opts: {
   tenantId: string;
   botId: string;
@@ -250,7 +255,7 @@ async function resolveAndStoreMaxAttachment(opts: {
   fileName?: string;
   mimeType?: string;
   isNativeTs?: boolean;
-  log?: FastifyBaseLogger;
+  log?: MaxSyncLogger;
 }): Promise<{ url: string; mimeType: string } | null> {
   const stored = await storeMaxMessageAttachments({
     tenantId: opts.tenantId,
@@ -282,7 +287,7 @@ export async function syncMaxDialogHistory(opts: {
   peerUserId?: string | null;
   senderName?: string;
   preloadedDialogs?: MaxPrivateDialogsResponse;
-  log?: FastifyBaseLogger;
+  log?: MaxSyncLogger;
 }): Promise<number> {
   const acc = await runWithTenantContext(opts.tenantId, () =>
     queryOne<{ credentials: Record<string, unknown> | null }>(
@@ -550,7 +555,7 @@ export async function syncMaxDialogHistory(opts: {
     }
   });
 
-  opts.log?.info({ dealId: opts.dealId, insertedCount }, "MAX dialog history synced to deal");
+  opts.log?.info?.({ dealId: opts.dealId, insertedCount }, "MAX dialog history synced to deal");
   return insertedCount;
 }
 
