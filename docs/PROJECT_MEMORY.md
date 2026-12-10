@@ -2485,3 +2485,20 @@
   - `backend/src/tests/crm-enrichment.test.ts`: добавлены 3 unit-теста на платформенный fallback MAX/WhatsApp и хелперы.
 - **Где ещё используется:** `CrmEnrichmentService.enrichContact` и `CrmEnrichmentService.lookupClientByPhone` (все вызовы `checkMax`/`checkWhatsApp` автоматически получают fallback без изменения контракта потребителей).
 - **Верификация:** `tsc --noEmit` в `backend/` (`exit 0`) и `frontend/` (`exit 0`), компиляция `backend` во временный каталог `/tmp/vtm-enrich-test` и 10/10 runtime-ассертов по `prioritizeMaxLookupAccounts`, `extractWhatsAppLookupInstances`, `formatMessengerAuditLabel` и `CrmEnrichmentService` (`ENRICH_RUNTIME_ASSERTIONS_PASSED=10`), `git diff --check` чисто, security-grep на `: any` / `as any` / `@ts-ignore` / `@ts-expect-error` / `console.log` чисто. Деплой на прод не выполнялся.
+
+### 2026-12-10 — Диагностика и исправление задержек, 404-фоллбэков и ложных ошибок AI-агента в виджете веб-чата
+- **Root Cause (по живым логам `getvoxly-backend-1` 13:11:34Z–13:13:26Z и БД прода):**
+  1. `DEFAULT_ATTEMPT_TIMEOUT_MS = 4_000` в `smart-model-router.ts` обрывал живые модели (`qwen-plus` на NoirLight отвечает за `7 742–9 470 мс`, `gemini-3.5-flash-lite` — за `6 478 мс`) и запускал 24-попыточный каскад без общего дедлайна (`req-3jr` суммарно шёл ~80 с).
+  2. `key-pool-manager.ts` из-за `|| Boolean(baseUrl)` подмешивал `env.LLM_API_KEY` (`sk-e9b1...`) во все провайдеры (`custom`, `gemini`, `openai`, `deepseek`), провоцируя лишние 401 и ложные попытки на отключённых провайдерах.
+  3. `model-tier-router.ts` содержал 14+ мёртвых 404-моделей (`qwen3.8-27b`, `step-3.5-flash`, `deepseek-v4-flash`, `gemini-2.5-flash` и др.), из-за чего каскад проваливался в `LlmGatewayExhaustedError`.
+  4. `webchat.routes.ts` не пробрасывал `AbortSignal` при обрыве клиента, `webchat.service.ts` держал `sessionLocks` 20 с и делал слепой второй `prepareReply` после 40 с провала; в итоге после таймаута виджета на 45-й секунде (`req-3jr`) ретрай `req-3jx` ответил клиенту (`13:13:22Z`), а брошенный зомби-запрос `req-3jr` через 3.7 с (`13:13:25Z`) дописал заглушку «чат временно недоступен» в `deal_messages`.
+  5. Thinking-модели (`gemini-3.5-flash` при `finish_reason: "length"`) возвращали пустой `content`, и роутер крутил ключи вместо немедленного переключения модели.
+- **Что изменено:**
+  - `backend/src/modules/ai/gateway/gateway.types.ts`, `smart-model-router.ts`: `DEFAULT_ATTEMPT_TIMEOUT_MS = 15_000`, `DEFAULT_TOTAL_TIMEOUT_MS = 32_000`, `maxAttempts <= 10`, `clearTimeout` после чтения тела ответа, очистка `signal`-слушателей, немедленный fallback модели при пустом `content`.
+  - `backend/src/modules/ai/gateway/key-pool-manager.ts`: изоляция `env.LLM_API_KEY` от пулов БД и посторонних провайдеров.
+  - `backend/src/modules/ai/gateway/model-tier-router.ts`: удалены 404-модели, добавлены живые модели NoirLight (`qwen3.6-27b`, `glm-5.3-flash-cc`, `deepseek-v3.2-guiji-cc`), маппинг старых алиасов, длина цепочки ограничена.
+  - `backend/src/services/chat.service.ts`, `backend/src/modules/ai/agent-pipeline.service.ts`, `backend/src/modules/channels/webchat.routes.ts`, `webchat.service.ts`: сквозной `AbortSignal` + `totalTimeoutMs`, `sessionLocks` 15 с с прерыванием по `signal`, отмена второго `prepareReply` при долгом сбое (≥16 с) и запрет записи fallback-заглушки при отмене клиента или уже отправленном ответе за время запроса.
+  - `frontend/public/widget.js`, `backend/src/modules/channels/widget-script.ts`: таймаут клиента `55000` мс и корректное сохранение `isBotResponding` при запланированном retry.
+  - `backend/src/tests/llm-webchat-resilience.test.ts`: добавлены unit-тесты на все 5 сценариев инцидента.
+- **Где ещё используется:** `GatewayChatProvider`, `AgentPipelineService`, `WebchatService`, `deal-messaging.service.ts`, `lead-summary.service.ts`, `message-translation.service.ts`, `ai.service.ts` (обратная совместимость сохранена).
+- **Верификация:** `tsc --noEmit` (backend + frontend), Vitest + `node:test` без ошибок; деплой не запускался.

@@ -122,6 +122,7 @@ export interface GatewayExecutionOptions {
   maxTokens?: number;
   jsonMode?: boolean;
   timeoutMs?: number;
+  totalTimeoutMs?: number;
   signal?: AbortSignal;
 }
 
