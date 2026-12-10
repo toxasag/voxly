@@ -54,6 +54,8 @@ const RPC_TIMEOUT_MS = 20_000;
 const UPLOAD_WAIT_TIMEOUT_MS = 60_000;
 const VIDEO_DOWNLOAD_TIMEOUT_MS = 60_000;
 const MEDIA_DOWNLOAD_TIMEOUT_MS = 30_000;
+const CONTACT_CACHE_TTL_MS = 10 * 60_000;
+const CONTACT_MISSING_PHONE_CACHE_TTL_MS = 3_000;
 
 // okcdn.ru signs CDN URLs with srcAg=CHROME and rejects Node's default UA or an Origin header with HTTP 400.
 export const MAX_CDN_DOWNLOAD_HEADERS: Record<string, string> = {
@@ -284,6 +286,7 @@ export class MaxTsAdapter implements IMessagingAdapter {
     }
   >();
   private readonly dedupInbound = new Map<string, number>();
+  private readonly lastMarkContactRefresh = new Map<string, number>();
 
   private sessionKey(tenantId: string, channelAccountId: string): string {
     return `${tenantId}:${channelAccountId}`;
@@ -991,6 +994,61 @@ export class MaxTsAdapter implements IMessagingAdapter {
               timestamp: Date.now(),
             });
           }
+          return;
+        }
+
+        // Обновление профиля/телефона контакта (131)
+        if (frame.opcode === MaxOpcode.NOTIF_CONTACT) {
+          const single = frame.payload?.contact as RawMaxContact | undefined;
+          const many = Array.isArray(frame.payload?.contacts)
+            ? (frame.payload.contacts as RawMaxContact[])
+            : [];
+          const list = single ? [single, ...many] : many;
+          for (const c of list) {
+            if (c?.id !== undefined) {
+              void this.handleContactPhoneRefresh(session, asStrId(c.id), undefined, c);
+            }
+          }
+          return;
+        }
+
+        // Обновление метаданных чата / участников (135)
+        if (frame.opcode === MaxOpcode.NOTIF_CHAT) {
+          const chat = frame.payload?.chat as RawMaxChat | undefined;
+          if (chat?.id !== undefined) {
+            const chatId = asStrId(chat.id);
+            session.chats.set(chatId, chat);
+            const chatType = String(chat.type ?? "").toUpperCase();
+            if (!chatId.startsWith("-") && (!chatType || chatType === "DIALOG")) {
+              const peerUserId = this.resolvePeerUserIdForChat(session, chatId, chat);
+              if (peerUserId) {
+                const cached = this.contactCache.get(`${session.channelAccountId}:${peerUserId}`);
+                if (!cached?.phone) {
+                  void this.handleContactPhoneRefresh(session, peerUserId, chatId);
+                }
+              }
+            }
+          }
+          return;
+        }
+
+        // Отметка о прочтении диалога (130) — дозапрос телефона, если до прочтения номер был скрыт
+        if (frame.opcode === MaxOpcode.NOTIF_MARK) {
+          const chatId = asStrId(frame.payload?.chatId);
+          if (chatId && !chatId.startsWith("-")) {
+            const peerUserId = this.resolvePeerUserIdForChat(session, chatId);
+            if (peerUserId) {
+              const cacheKey = `${session.channelAccountId}:${peerUserId}`;
+              const cached = this.contactCache.get(cacheKey);
+              const now = Date.now();
+              const lastRefresh = this.lastMarkContactRefresh.get(cacheKey) ?? 0;
+              if (!cached?.phone && now - lastRefresh >= CONTACT_MISSING_PHONE_CACHE_TTL_MS) {
+                this.lastMarkContactRefresh.set(cacheKey, now);
+                void this.handleContactPhoneRefresh(session, peerUserId, chatId);
+              }
+            }
+          }
+          return;
         }
       }
     } catch {
@@ -1361,10 +1419,71 @@ export class MaxTsAdapter implements IMessagingAdapter {
       username: rawContact.username,
       link: rawContact.link,
       isBot,
-      expiresAt: Date.now() + 10 * 60_000,
+      expiresAt:
+        Date.now() +
+        (identity.phone ? CONTACT_CACHE_TTL_MS : CONTACT_MISSING_PHONE_CACHE_TTL_MS),
     };
     this.contactCache.set(cacheKey, result);
     return result;
+  }
+
+  private resolvePeerUserIdForChat(
+    session: ActiveSession,
+    chatId: string,
+    chat?: RawMaxChat,
+  ): string {
+    const chatObj = chat ?? session.chats.get(chatId);
+    if (chatObj?.participants) {
+      const other = Object.keys(chatObj.participants).find(
+        (k) => k !== session.selfUserId && k !== "0",
+      );
+      if (other) return other;
+    }
+    if (session.selfUserId && /^\d+$/.test(chatId) && /^\d+$/.test(session.selfUserId)) {
+      return computeDialogChatId(session.selfUserId, chatId).toString();
+    }
+    return "";
+  }
+
+  private async handleContactPhoneRefresh(
+    session: ActiveSession,
+    userId: string,
+    chatId?: string,
+    inlineContact?: RawMaxContact,
+  ): Promise<void> {
+    if (!userId || !/^\d+$/.test(userId)) return;
+    if (session.selfUserId && userId === session.selfUserId) return;
+
+    const cacheKey = `${session.channelAccountId}:${userId}`;
+    if (inlineContact) {
+      const prev = session.contacts.get(userId);
+      session.contacts.set(userId, prev ? { ...prev, ...inlineContact } : inlineContact);
+      this.contactCache.delete(cacheKey);
+    }
+
+    const profile = await this.lookupContactInfo(session, userId, !inlineContact);
+    if (!profile || profile.isBot || !profile.phone) return;
+
+    const resolvedChatId =
+      chatId || (session.selfUserId ? computeDialogChatId(session.selfUserId, userId).toString() : "");
+
+    this.emitEvent({
+      tenantId: session.tenantId,
+      channelAccountId: session.channelAccountId,
+      channel: "max",
+      eventType: "contact_updated",
+      chatId: resolvedChatId || userId,
+      contactUpdate: {
+        userId,
+        chatId: resolvedChatId || undefined,
+        firstName: profile.firstName,
+        lastName: profile.lastName,
+        username: profile.username,
+        phone: profile.phone,
+        selfPhone: session.selfPhone,
+      },
+      timestamp: Date.now(),
+    });
   }
 
   private async resolveTargetChatId(session: ActiveSession, recipient: string): Promise<number | bigint> {

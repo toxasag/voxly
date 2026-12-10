@@ -11,6 +11,21 @@
 - Внешний домен: https://getvoxly.com / https://vibecode.team-big.ru/.
 - Интеграции: Telegram bot / user api, CRM deals & contacts pipeline.
 
+## 2026-12-10: Доопределение телефона MAX-клиентов (`contactCache`, `NOTIF_CONTACT`/`CHAT`/`MARK`, `CrmPipelineService`)
+- **Root Cause (подтверждено на сделке `9af2e6ec-dc51-4355-a2b4-d765f6b63789` / контакте `1daf9687-b312-4ca3-a0c0-50c8c74798be`, `max_user_id = 165171366` тенанта `remtoua`):**
+  1. На момент первого сообщения в чате `490960096` (`2026-12-10 06:53:46Z`, `participantSettings: 1`) `CONTACT_INFO` (opcode 32) вернул имя `"Евгений"` без `phone`, и `MaxTsAdapter.lookupContactInfo()` закэшировал этот негативный результат на **10 минут** (`contactCache`), из-за чего на последующих сообщениях (`06:53:52`, `06:53:53`) телефон повторно не запрашивался, хотя позже `CONTACT_INFO` на аккаунте `98074187` (`79918829870`) уже отдавал `"phone": 79850996780`.
+  2. `MaxTsAdapter.handleRawFrame` игнорировал события `NOTIF_CONTACT` (`131`), `NOTIF_CHAT` (`135`) и `NOTIF_MARK` (`130`), поэтому последующее раскрытие телефона (например, после прочтения диалога в приложении MAX) не обновляло ни `session.contacts`, ни карточку контакта в CRM.
+  3. `CrmPipelineService.findContact` вызывал `lookupProfileByUserId` внутри транзакции PostgreSQL и отбрасывал полученный `profileRes.phone`, если контакт ещё не существовал (`byMaxPhone === null`), а `createInTx` получал `contactPhonesFrom(input)` вместо `contactPhonesFrom(enrichedInput)`.
+  4. `CrmPipelineService.processIncoming` не запускал `CrmEnrichmentService.enrichContact(..., { channels: ["max"] })` при пустом `validPhone`.
+- **Что изменено:**
+  - `backend/src/modules/messaging/adapters/max/max-protocol.ts`, `backend/src/modules/messaging/adapters/IMessagingAdapter.ts`: добавлен `MaxOpcode.NOTIF_CONTACT = 131` и событие `contact_updated` с `contactUpdate`.
+  - `backend/src/modules/messaging/adapters/max/MaxTsAdapter.ts`: для записей `contactCache` без телефона TTL сокращён до `3_000` мс (`CONTACT_MISSING_PHONE_CACHE_TTL_MS`); добавлена обработка `NOTIF_CONTACT (131)`, `NOTIF_CHAT (135)` и `NOTIF_MARK (130)` (с 3с антифлудом) с эмитом `contact_updated`.
+  - `backend/src/modules/messaging/messaging-registry.ts`: обработка `contact_updated` через `syncMaxContactIdentityFromDialog` (дозаполняет только пустой `phone` / `last_name` в `contacts`).
+  - `backend/src/modules/crm/crm-pipeline.service.ts`: внешний дозапрос профиля MAX (`lookupProfileByUserId` / `MaxBridgeService`) вынесен из транзакции `findContact` в этап до `transaction(...)`, `createInTx` переведён на `enrichedInput`, добавлен post-tx вызов `CrmEnrichmentService.enrichContact` для `max` при пустом телефоне.
+  - `backend/src/tests/max-adapter-fixes.test.ts`, `backend/src/tests/crm-pipeline-null-safety.test.ts`: добавлены unit-тесты на короткий TTL при пустом телефоне, события `NOTIF_CONTACT`/`NOTIF_CHAT`/`NOTIF_MARK` и pre-tx lookup/сохранение телефона в `CrmPipelineService`.
+- **Где ещё используется (Blast Radius):** все входящие сообщения MAX (`native-ts` / `max-bridge`), синхронизация контактов и инбокса CRM (`MaxTsAdapter`, `MessagingRegistry`, `CrmPipelineService`, `CrmEnrichmentService`).
+- **Верификация:** `backend` `tsc --noEmit` (0 ошибок), `vitest` по 7 наборам (`max-adapter-fixes`, `max-identity`, `max-forwarded-multi-media`, `max-protocol`, `channel-history-sync`, `crm-enrichment`, `crm-pipeline-null-safety`) — 48/48 passed. Деплой на прод и правка БД прода не выполнялись.
+
 ## 2026-12-08: Исправление скачивания и отображения видео MAX (`okcdn.ru` User-Agent, восстановление, `CrmChatView`)
 - **Root Cause (подтверждено на сделке `6d82d599-27e5-4599-bc7b-1a225cbeffef` тенанта `remtoua`):**
   1. `MaxTsAdapter.downloadMedia()` скачивал видео с CDN `okcdn.ru` (`srcAg=CHROME`) голым `fetch(mediaUrl)` без браузерного `User-Agent`, из-за чего CDN возвращал `HTTP 400`, а в БД сохранялись сообщения `[видео]` с `attachment = NULL`.
