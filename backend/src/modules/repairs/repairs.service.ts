@@ -25,7 +25,11 @@ import type {
   CreateRepairServiceCatalogPayload,
   CreateWorkPayload,
   DealActDTO,
+  DiagnosticsData,
   EquipmentHistoryItemDTO,
+  EquipmentHistoryNoteDTO,
+  EquipmentHistoryPartDTO,
+  EquipmentHistoryWorkDTO,
   EquipmentSearchSerialResultDTO,
   RepairMasterDTO,
   RepairNoteRow,
@@ -1895,7 +1899,7 @@ export class RepairsService {
     }
     if (updated?.dealId) {
       void this.syncDealBudgetFromRepairs(tenantId, updated.dealId);
-      if (updated.status !== "rejected") {
+      if (updated.status !== "rejected" && updated.status !== "issued") {
         void dealsService.syncDealProgressFromRepairs(tenantId, updated.dealId);
       }
       void dealsService.syncDealCompletionFromRepairs(tenantId, updated.dealId);
@@ -1918,7 +1922,7 @@ export class RepairsService {
     author: { id: string; name: string },
     payload: ChangeStatusPayload,
   ): Promise<RepairOrderDTO | null> {
-    return withTenant(tenantId, async (tx) => {
+    const result = await withTenant(tenantId, async (tx) => {
       const current = await tx.queryOne<RepairOrderRow>(
         `SELECT ${ORDER_COLUMNS}
          FROM repair_orders
@@ -1933,7 +1937,7 @@ export class RepairsService {
       const to = payload.status;
 
       if (from === to) {
-        return toRepairOrderDTO(current);
+        return { dto: toRepairOrderDTO(current), changed: false, to };
       }
 
       if (!canTransition(from, to)) {
@@ -1991,16 +1995,20 @@ export class RepairsService {
         [tenantId, id, author.id, author.name, comment, from, to],
       );
 
-      const dto = toRepairOrderDTO(row);
-      if (dto.dealId) {
-        void this.syncDealBudgetFromRepairs(tenantId, dto.dealId);
-        if (to !== "rejected") {
-          void dealsService.syncDealProgressFromRepairs(tenantId, dto.dealId, author.id);
-        }
-        void dealsService.syncDealCompletionFromRepairs(tenantId, dto.dealId, author.id);
-      }
-      return dto;
+      return { dto: toRepairOrderDTO(row), changed: true, to };
     });
+
+    if (!result) return null;
+
+    if (result.changed && result.dto.dealId) {
+      void this.syncDealBudgetFromRepairs(tenantId, result.dto.dealId);
+      if (result.to !== "rejected" && result.to !== "issued") {
+        void dealsService.syncDealProgressFromRepairs(tenantId, result.dto.dealId, author.id);
+      }
+      void dealsService.syncDealCompletionFromRepairs(tenantId, result.dto.dealId, author.id);
+    }
+
+    return result.dto;
   }
 
   /** Totals computed inside an open transaction (used when issuing). */
@@ -3157,8 +3165,27 @@ export class RepairsService {
            LEFT JOIN users u ON u.id = d.owner_id
            WHERE d.tenant_id = $1
              AND d.deleted_at IS NULL
+             AND d.closed_at IS NULL
+             AND COALESCE(d.status, 'active') NOT IN ('won', 'lost', 'closed')
              AND s.is_won = false
              AND s.is_lost = false
+             AND NOT (
+               EXISTS (
+                 SELECT 1
+                 FROM repair_orders ro_any
+                 WHERE ro_any.tenant_id = d.tenant_id
+                   AND ro_any.deal_id = d.id
+                   AND ro_any.deleted_at IS NULL
+               )
+               AND NOT EXISTS (
+                 SELECT 1
+                 FROM repair_orders ro_open
+                 WHERE ro_open.tenant_id = d.tenant_id
+                   AND ro_open.deal_id = d.id
+                   AND ro_open.deleted_at IS NULL
+                   AND ro_open.status NOT IN ('issued', 'delivered', 'cancelled', 'rejected')
+               )
+             )
              AND (
                d.contact_id = $2
                ${contact.company_id ? "OR d.company_id = $3" : ""}
@@ -4011,6 +4038,14 @@ export class RepairsService {
         customer_id: string;
         customer_name: string;
         customer_phone: string;
+        customer_email: string | null;
+        company_id: string | null;
+        company_name: string | null;
+        company_inn: string | null;
+        company_ogrn: string | null;
+        company_bik: string | null;
+        company_account_number: string | null;
+        company_legal_address: string | null;
         equipment_type: string;
         equipment_brand: string;
         equipment_model: string;
@@ -4020,28 +4055,103 @@ export class RepairsService {
         defect_description: string;
         malfunctions: string[] | null;
         status: string;
+        payment_status: string | null;
         master_name: string;
         estimated_cost: number | string;
         final_cost: number | string | null;
+        notes: string | null;
+        diagnostics: DiagnosticsData | string | null;
         received_at: Date | string;
         completed_at: Date | string | null;
         delivered_at: Date | string | null;
-        works: { id: string; description: string; cost: number; masterName: string }[] | null;
+        works: Array<{
+          id: string;
+          description: string;
+          quantity?: number | string;
+          unitPrice?: number | string;
+          cost: number | string;
+          masterName: string;
+        }> | null;
+        parts: Array<{
+          id: string;
+          name: string;
+          article: string | null;
+          quantity: number | string;
+          retailPrice: number | string;
+          total: number | string;
+          status: string | null;
+        }> | null;
+        notes_log: Array<{
+          id: string;
+          authorName: string;
+          kind: string;
+          content: string;
+          fromStatus: string | null;
+          toStatus: string | null;
+          createdAt: Date | string;
+        }> | null;
       }>(
         `SELECT
            ro.id, ro.ticket_number, ro.deal_id, d.title AS deal_title,
-           ro.customer_id, ${liveContactFullNameSql("ct", "ro.customer_name")} AS customer_name, ro.customer_phone,
+           ro.customer_id, ${liveContactFullNameSql("ct", "ro.customer_name")} AS customer_name,
+           COALESCE(NULLIF(btrim(ct.phone), ''), ro.customer_phone) AS customer_phone,
+           ct.email AS customer_email,
+           c.id AS company_id,
+           c.name AS company_name,
+           c.inn AS company_inn,
+           c.ogrn AS company_ogrn,
+           c.bik AS company_bik,
+           c.account_number AS company_account_number,
+           c.legal_address AS company_legal_address,
            ro.equipment_type, ro.equipment_brand, ro.equipment_model, ro.equipment_serial,
            ro.package_contents, ro.package_contents_items, ro.defect_description, ro.malfunctions,
-           ro.status, ro.master_name, ro.estimated_cost, ro.final_cost,
+           ro.status, ro.payment_status, ro.master_name, ro.estimated_cost, ro.final_cost,
+           ro.notes, ro.diagnostics,
            ro.received_at, ro.completed_at, ro.delivered_at,
            COALESCE(
-             (SELECT json_agg(json_build_object('id', rw.id, 'description', rw.description, 'cost', rw.cost, 'masterName', rw.master_name))
-              FROM repair_works rw WHERE rw.repair_order_id = ro.id),
+             (SELECT json_agg(json_build_object(
+                'id', rw.id,
+                'description', rw.description,
+                'quantity', rw.quantity,
+                'unitPrice', rw.unit_price,
+                'cost', rw.cost,
+                'masterName', rw.master_name
+              ) ORDER BY rw.created_at ASC)
+              FROM repair_works rw
+              WHERE rw.tenant_id = ro.tenant_id AND rw.repair_order_id = ro.id),
              '[]'::json
-           ) AS works
+           ) AS works,
+           COALESCE(
+             (SELECT json_agg(json_build_object(
+                'id', rp.id,
+                'name', rp.name,
+                'article', rp.article,
+                'quantity', rp.quantity,
+                'retailPrice', rp.retail_price,
+                'total', (rp.quantity * rp.retail_price),
+                'status', rp.status
+              ) ORDER BY rp.created_at ASC)
+              FROM repair_parts rp
+              WHERE rp.tenant_id = ro.tenant_id AND rp.repair_order_id = ro.id),
+             '[]'::json
+           ) AS parts,
+           COALESCE(
+             (SELECT json_agg(json_build_object(
+                'id', rn.id,
+                'authorName', rn.author_name,
+                'kind', rn.kind,
+                'content', rn.content,
+                'fromStatus', rn.from_status,
+                'toStatus', rn.to_status,
+                'createdAt', rn.created_at
+              ) ORDER BY rn.created_at ASC)
+              FROM repair_notes rn
+              WHERE rn.tenant_id = ro.tenant_id AND rn.repair_order_id = ro.id),
+             '[]'::json
+           ) AS notes_log
          FROM repair_orders ro
          LEFT JOIN contacts ct ON ct.id = ro.customer_id AND ct.tenant_id = ro.tenant_id AND ct.deleted_at IS NULL
+         LEFT JOIN companies c ON c.id = ct.company_id AND c.tenant_id = ro.tenant_id AND c.deleted_at IS NULL
          LEFT JOIN deals d ON d.id = ro.deal_id AND d.tenant_id = ro.tenant_id
          WHERE ro.tenant_id = $1
            AND lower(btrim(ro.equipment_serial)) = lower($2)
@@ -4056,24 +4166,92 @@ export class RepairsService {
         return { found: false, equipment: null, customer: null, historyCount: 0, history: [] };
       }
 
-      const history: EquipmentHistoryItemDTO[] = rows.map((r) => ({
-        id: r.id,
-        ticketNumber: r.ticket_number,
-        dealId: r.deal_id ?? null,
-        dealTitle: r.deal_title ?? null,
-        customerName: r.customer_name,
-        customerPhone: r.customer_phone,
-        receivedAt: r.received_at instanceof Date ? r.received_at.toISOString() : String(r.received_at),
-        completedAt: r.completed_at ? (r.completed_at instanceof Date ? r.completed_at.toISOString() : String(r.completed_at)) : null,
-        deliveredAt: r.delivered_at ? (r.delivered_at instanceof Date ? r.delivered_at.toISOString() : String(r.delivered_at)) : null,
-        status: r.status,
-        defectDescription: r.defect_description,
-        malfunctions: Array.isArray(r.malfunctions) ? r.malfunctions : [],
-        estimatedCost: typeof r.estimated_cost === "number" ? r.estimated_cost : (parseFloat(String(r.estimated_cost || 0)) || 0),
-        finalCost: r.final_cost !== null ? (typeof r.final_cost === "number" ? r.final_cost : parseFloat(String(r.final_cost))) : null,
-        masterName: r.master_name,
-        works: Array.isArray(r.works) ? r.works : [],
-      }));
+      const history: EquipmentHistoryItemDTO[] = rows.map((r) => {
+        let parsedDiagnostics: DiagnosticsData | null = null;
+        if (r.diagnostics && typeof r.diagnostics === "object") {
+          parsedDiagnostics = r.diagnostics;
+        } else if (typeof r.diagnostics === "string" && r.diagnostics.trim()) {
+          try {
+            parsedDiagnostics = JSON.parse(r.diagnostics) as DiagnosticsData;
+          } catch {
+            parsedDiagnostics = null;
+          }
+        }
+
+        const works: EquipmentHistoryWorkDTO[] = Array.isArray(r.works)
+          ? r.works.map((w) => ({
+              id: w.id,
+              description: w.description,
+              quantity: w.quantity !== undefined ? Number(w.quantity) : undefined,
+              unitPrice: w.unitPrice !== undefined ? Number(w.unitPrice) : undefined,
+              cost: Number(w.cost || 0),
+              masterName: w.masterName ?? "",
+            }))
+          : [];
+
+        const parts: EquipmentHistoryPartDTO[] = Array.isArray(r.parts)
+          ? r.parts.map((p) => ({
+              id: p.id,
+              name: p.name,
+              article: p.article ?? "",
+              quantity: Number(p.quantity || 0),
+              retailPrice: Number(p.retailPrice || 0),
+              total: Number(p.total || 0),
+              status: p.status ?? "used",
+            }))
+          : [];
+
+        const notes: EquipmentHistoryNoteDTO[] = Array.isArray(r.notes_log)
+          ? r.notes_log.map((n) => ({
+              id: n.id,
+              authorName: n.authorName ?? "",
+              kind: n.kind ?? "note",
+              content: n.content ?? "",
+              fromStatus: n.fromStatus ?? null,
+              toStatus: n.toStatus ?? null,
+              createdAt: n.createdAt instanceof Date ? n.createdAt.toISOString() : String(n.createdAt ?? ""),
+            }))
+          : [];
+
+        return {
+          id: r.id,
+          ticketNumber: r.ticket_number,
+          dealId: r.deal_id ?? null,
+          dealTitle: r.deal_title ?? null,
+          customerId: r.customer_id ?? null,
+          customerName: r.customer_name,
+          customerPhone: r.customer_phone,
+          customerCompanyName: r.company_name ?? null,
+          receivedAt: r.received_at instanceof Date ? r.received_at.toISOString() : String(r.received_at),
+          completedAt: r.completed_at ? (r.completed_at instanceof Date ? r.completed_at.toISOString() : String(r.completed_at)) : null,
+          deliveredAt: r.delivered_at ? (r.delivered_at instanceof Date ? r.delivered_at.toISOString() : String(r.delivered_at)) : null,
+          status: r.status,
+          paymentStatus: (r.payment_status as RepairPaymentStatus) || (r.status === "issued" ? "paid" : "unpaid"),
+          defectDescription: r.defect_description,
+          malfunctions: Array.isArray(r.malfunctions) ? r.malfunctions : [],
+          estimatedCost: typeof r.estimated_cost === "number" ? r.estimated_cost : (parseFloat(String(r.estimated_cost || 0)) || 0),
+          finalCost: r.final_cost !== null ? (typeof r.final_cost === "number" ? r.final_cost : parseFloat(String(r.final_cost))) : null,
+          masterName: r.master_name,
+          orderNotes: r.notes ?? "",
+          diagnostics: parsedDiagnostics,
+          works,
+          parts,
+          notes,
+        };
+      });
+
+      const latestCompany =
+        latest.company_id && latest.company_name
+          ? {
+              id: latest.company_id,
+              name: latest.company_name,
+              inn: latest.company_inn ?? "",
+              ogrn: latest.company_ogrn ?? "",
+              bik: latest.company_bik ?? "",
+              accountNumber: latest.company_account_number ?? "",
+              legalAddress: latest.company_legal_address ?? "",
+            }
+          : null;
 
       return {
         found: true,
@@ -4090,6 +4268,8 @@ export class RepairsService {
           id: latest.customer_id,
           name: latest.customer_name,
           phone: latest.customer_phone,
+          email: latest.customer_email ?? null,
+          company: latestCompany,
         },
         historyCount: history.length,
         history,

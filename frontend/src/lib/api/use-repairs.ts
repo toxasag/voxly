@@ -191,6 +191,35 @@ export interface ServiceDictionariesDTO {
   categories?: DictionaryItemDTO[];
 }
 
+export interface EquipmentHistoryWorkDTO {
+  id: string;
+  description: string;
+  quantity?: number;
+  unitPrice?: number;
+  cost: number;
+  masterName: string;
+}
+
+export interface EquipmentHistoryPartDTO {
+  id: string;
+  name: string;
+  article: string;
+  quantity: number;
+  retailPrice: number;
+  total: number;
+  status: string;
+}
+
+export interface EquipmentHistoryNoteDTO {
+  id: string;
+  authorName: string;
+  kind: string;
+  content: string;
+  fromStatus: string | null;
+  toStatus: string | null;
+  createdAt: string;
+}
+
 export interface EquipmentHistoryItemDTO {
   id: string;
   ticketNumber: string;
@@ -198,6 +227,7 @@ export interface EquipmentHistoryItemDTO {
   completedAt: string | null;
   deliveredAt: string | null;
   status: string;
+  paymentStatus?: RepairPaymentStatus | string;
   defectDescription: string;
   malfunctions: string[];
   estimatedCost: number;
@@ -205,9 +235,15 @@ export interface EquipmentHistoryItemDTO {
   masterName: string;
   dealId?: string | null;
   dealTitle?: string | null;
+  customerId?: string | null;
   customerName?: string;
   customerPhone?: string;
-  works?: { id: string; description: string; cost: number; masterName: string }[];
+  customerCompanyName?: string | null;
+  orderNotes?: string;
+  diagnostics?: DiagnosticsDTO | null;
+  works?: EquipmentHistoryWorkDTO[];
+  parts?: EquipmentHistoryPartDTO[];
+  notes?: EquipmentHistoryNoteDTO[];
 }
 
 export interface EquipmentSearchSerialResultDTO {
@@ -223,6 +259,16 @@ export interface EquipmentSearchSerialResultDTO {
     id: string;
     name: string;
     phone: string;
+    email?: string | null;
+    company?: {
+      id: string;
+      name: string;
+      inn: string;
+      ogrn: string;
+      bik: string;
+      accountNumber: string;
+      legalAddress: string;
+    } | null;
   } | null;
   historyCount: number;
   history: EquipmentHistoryItemDTO[];
@@ -504,6 +550,7 @@ export const repairKeys = {
   clientLookup: (params: { phone?: string; query?: string }) => ["repairs", "client-lookup", params] as const,
   dictionaries: ["repairs", "dictionaries"] as const,
   servicesCatalog: ["repairs", "services-catalog"] as const,
+  equipmentHistoryAll: ["repairs", "equipment", "history"] as const,
   equipmentHistory: (serial: string) => ["repairs", "equipment", "history", serial] as const,
 };
 
@@ -1040,6 +1087,7 @@ export function useCreateWork(): UseMutationResult<RepairWorkDTO, ApiClientError
       void queryClient.invalidateQueries({ queryKey: repairKeys.works(variables.orderId) });
       void queryClient.invalidateQueries({ queryKey: repairKeys.detail(variables.orderId) });
       void queryClient.invalidateQueries({ queryKey: repairKeys.totals(variables.orderId) });
+      void queryClient.invalidateQueries({ queryKey: repairKeys.equipmentHistoryAll });
       void queryClient.invalidateQueries({ queryKey: ["deals"] });
     },
   });
@@ -1073,6 +1121,7 @@ export function useCreateWorksBatch(): UseMutationResult<
       void queryClient.invalidateQueries({ queryKey: repairKeys.detail(variables.orderId) });
       void queryClient.invalidateQueries({ queryKey: repairKeys.totals(variables.orderId) });
       void queryClient.invalidateQueries({ queryKey: repairKeys.lists() });
+      void queryClient.invalidateQueries({ queryKey: repairKeys.equipmentHistoryAll });
       void queryClient.invalidateQueries({ queryKey: ["deals"] });
     },
   });
@@ -1090,6 +1139,7 @@ export function useUpdateWork(): UseMutationResult<RepairWorkDTO, ApiClientError
       void queryClient.invalidateQueries({ queryKey: repairKeys.works(variables.orderId) });
       void queryClient.invalidateQueries({ queryKey: repairKeys.detail(variables.orderId) });
       void queryClient.invalidateQueries({ queryKey: repairKeys.totals(variables.orderId) });
+      void queryClient.invalidateQueries({ queryKey: repairKeys.equipmentHistoryAll });
       void queryClient.invalidateQueries({ queryKey: ["deals"] });
     },
   });
@@ -1108,6 +1158,7 @@ export function useDeleteWork(): UseMutationResult<{ id: string; deleted: boolea
       void queryClient.invalidateQueries({ queryKey: repairKeys.detail(variables.orderId) });
       void queryClient.invalidateQueries({ queryKey: repairKeys.totals(variables.orderId) });
       void queryClient.invalidateQueries({ queryKey: repairKeys.lists() });
+      void queryClient.invalidateQueries({ queryKey: repairKeys.equipmentHistoryAll });
       void queryClient.invalidateQueries({ queryKey: ["deals"] });
     },
   });
@@ -1126,6 +1177,7 @@ export function useCreatePart(): UseMutationResult<RepairPartDTO, ApiClientError
       void queryClient.invalidateQueries({ queryKey: repairKeys.detail(variables.orderId) });
       void queryClient.invalidateQueries({ queryKey: repairKeys.totals(variables.orderId) });
       void queryClient.invalidateQueries({ queryKey: repairKeys.lists() });
+      void queryClient.invalidateQueries({ queryKey: repairKeys.equipmentHistoryAll });
       void queryClient.invalidateQueries({ queryKey: ["warehouse"] });
       void queryClient.invalidateQueries({ queryKey: ["deals"] });
     },
@@ -1145,6 +1197,7 @@ export function useUpdatePart(): UseMutationResult<RepairPartDTO, ApiClientError
       void queryClient.invalidateQueries({ queryKey: repairKeys.detail(variables.orderId) });
       void queryClient.invalidateQueries({ queryKey: repairKeys.totals(variables.orderId) });
       void queryClient.invalidateQueries({ queryKey: repairKeys.lists() });
+      void queryClient.invalidateQueries({ queryKey: repairKeys.equipmentHistoryAll });
       void queryClient.invalidateQueries({ queryKey: ["warehouse"] });
       void queryClient.invalidateQueries({ queryKey: ["deals"] });
     },
@@ -1164,6 +1217,7 @@ export function useDeletePart(): UseMutationResult<{ id: string; deleted: boolea
       void queryClient.invalidateQueries({ queryKey: repairKeys.detail(variables.orderId) });
       void queryClient.invalidateQueries({ queryKey: repairKeys.totals(variables.orderId) });
       void queryClient.invalidateQueries({ queryKey: repairKeys.lists() });
+      void queryClient.invalidateQueries({ queryKey: repairKeys.equipmentHistoryAll });
       void queryClient.invalidateQueries({ queryKey: ["warehouse"] });
       void queryClient.invalidateQueries({ queryKey: ["deals"] });
     },
@@ -1181,6 +1235,7 @@ export function useCreateNote(): UseMutationResult<RepairNoteDTO, ApiClientError
     onSuccess: (data, variables) => {
       void queryClient.invalidateQueries({ queryKey: repairKeys.notes(variables.orderId) });
       void queryClient.invalidateQueries({ queryKey: repairKeys.detail(variables.orderId) });
+      void queryClient.invalidateQueries({ queryKey: repairKeys.equipmentHistoryAll });
       if (data?.dealId) {
         void queryClient.invalidateQueries({ queryKey: ["notes", "list", "deal", data.dealId] });
       }
@@ -1212,6 +1267,7 @@ export function useDeleteRepairNote(): UseMutationResult<
     onSuccess: (_, variables) => {
       void queryClient.invalidateQueries({ queryKey: repairKeys.notes(variables.orderId) });
       void queryClient.invalidateQueries({ queryKey: repairKeys.detail(variables.orderId) });
+      void queryClient.invalidateQueries({ queryKey: repairKeys.equipmentHistoryAll });
       void queryClient.invalidateQueries({ queryKey: ["notes"] });
     },
   });
