@@ -106,8 +106,15 @@ export class KeyPoolManager {
       }
     }
 
-    // Дедупликация и фильтрация невалидных ключей
-    const uniqueRaw = Array.from(new Set(rawKeys.map((k) => k.trim()).filter((k) => k.length > 0)));
+    // Дедупликация и фильтрация мусорных/невалидных ключей (email, пароли, кириллица, пробелы)
+    const isPlausibleApiKey = (k: string): boolean => {
+      if (k.length < 12 || /[\s@]/.test(k) || !/^[\x21-\x7E]+$/.test(k)) return false;
+      if (provider === "gemini") {
+        return k.startsWith("AIza") || k.startsWith("AQ.") || k.startsWith("sk-");
+      }
+      return true;
+    };
+    const uniqueRaw = Array.from(new Set(rawKeys.map((k) => k.trim()).filter(isPlausibleApiKey)));
     const validKeys = uniqueRaw.filter((k) => !platformConfigService.isKeyInvalid(k));
 
     // Карта провайдеров для привязки правильного baseUrl к слоту

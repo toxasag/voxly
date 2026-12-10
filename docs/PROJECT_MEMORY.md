@@ -2377,6 +2377,15 @@
   - `backend/src/modules/ai/dialogue-guards.ts`: убраны слова-триггеры из директивы `[GRAMMAR GENDER]`.
   - `backend/src/modules/crm/identity-resolution.ts` и `backend/src/tests/identity-resolution.test.ts`: добавлены `нет`, `да`, `через`, `дрлг`, `еже` в `STOP_WORDS_SET` и тесты.
 
+### 2026-12-08 — Фикс фильтрации мусорных ключей Gemini, мёртвых fallback-моделей и текста fallback-заглушки webchat
+- **Первопричина:** Аудит пула провайдеров в `/admin/integrations` и чатов `bankrotstvo` (`8e8640bf`, `fdeeccec`) показал: (1) в 55 ключах `Google Gemini` лежали мусорные строки (`genadic....com`, `t161459...омню`) и невалидный ключ `AQ.Ab8R••••Ua-A`, которые после каждого рестарта снова попадали в `KeyPoolManager` и сжигали попытки из `maxAttempts = 10`; (2) при 503 от `gemini-flash-lite-latest` и `gemini-3.8-flash` роутер уходил в оставшиеся в `MODEL_CAPABILITIES.fallbackModelId` мёртвые модели `agnes-3.0-flash`, `glm-4.5` и `qwen3.8-27b` (404), из-за чего бот падал в заглушку `webchat.service.ts`; (3) у `prov-custom-noirlight` в БД стояла мёртвая `chatModel: "agnes-3.0-flash"`.
+- **Что изменено:**
+  - `backend/src/modules/ai/gateway/key-pool-manager.ts`: добавлена фильтрация `isPlausibleApiKey` (отсекает email, пароли, пробелы, кириллицу и некорректные форматы ключей до резервирования слота).
+  - `backend/src/modules/ai/gateway/model-tier-router.ts`: убраны `agnes-3.0-flash`, `glm-4.5`, `qwen-omni-plus` из `MODEL_CAPABILITIES.fallbackModelId`, а рабочие `qwen-plus` / `qwen-plus-latest` подняты выше нестабильной `gemini-3.8-flash` в `MODEL_FALLBACK_CHAINS`.
+  - `backend/src/modules/ai/gateway/smart-model-router.ts`: увеличен `maxAttempts` (`Math.min(Math.max(candidateModels.length * 3, 15), 24)`).
+  - `backend/src/modules/channels/webchat.service.ts`: fallback-заглушка «Мы зафиксировали заявку в CRM...» заменена на честное сообщение о временной недоступности чата с запросом номера телефона и обещанием перезвонить.
+- **Верификация:** `rg` подтвердил отсутствие старой заглушки, `git diff --check` и проверка на `any`/`@ts-ignore` пройдены; `tsc`/`vitest` не запускались в worktree (нет `node_modules`). Деплой на прод не выполнялся.
+
 ### 2026-12-04 — Аудит и фикс пула API-ключей на `/admin/integrations` (маскирование, парсинг пачки, точечное удаление нерабочих)
 - **Root Cause:**
   1. В `backend/src/modules/admin/platform-config.service.ts` (`getIntegrationsConfig`) вызов `p.apiKeys.map(maskApiKey)` передавал индекс массива во второй параметр `prefixLen` (`maskApiKey(key, prefixLen)`), из-за чего ключи с индексом ≥35 раскрывались целиком в UI, а маски с индексом ≠4 не совпадали при сохранении/удалении/проверке.
