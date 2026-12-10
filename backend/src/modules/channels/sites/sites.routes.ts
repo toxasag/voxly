@@ -72,6 +72,56 @@ export const siteManagementRoutes: FastifyPluginAsync = async (app: FastifyInsta
   });
 };
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Устойчивый разбор тела входящего вебхука (JSON-строка с BOM/пробелами, Buffer,
+ * form-urlencoded, plain object и query-параметры).
+ */
+export function parseSiteWebhookPayload(body: unknown, queryObj?: unknown): Record<string, unknown> {
+  let payload: Record<string, unknown> = {};
+
+  if (Buffer.isBuffer(body)) {
+    return parseSiteWebhookPayload(body.toString("utf8"), queryObj);
+  }
+
+  if (isPlainRecord(body)) {
+    payload = { ...body };
+  } else if (typeof body === "string") {
+    const cleaned = body.replace(/^\uFEFF/, "").trim();
+    if (cleaned.length > 0) {
+      let parsedAsJson = false;
+      if (cleaned.startsWith("{") || cleaned.startsWith("[")) {
+        try {
+          const parsed: unknown = JSON.parse(cleaned);
+          if (isPlainRecord(parsed)) {
+            payload = parsed;
+            parsedAsJson = true;
+          }
+        } catch {
+          parsedAsJson = false;
+        }
+      }
+      if (!parsedAsJson) {
+        payload = Object.fromEntries(new URLSearchParams(cleaned));
+      }
+    }
+  }
+
+  // Если в query параметрах передали данные (некоторые webhook-инструменты шлют в GET/POST query)
+  if (isPlainRecord(queryObj)) {
+    for (const [k, v] of Object.entries(queryObj)) {
+      if (payload[k] === undefined) {
+        payload[k] = v;
+      }
+    }
+  }
+
+  return payload;
+}
+
 /**
  * Публичные Webhook-маршруты приёма лидов с внешних сайтов (Tilda, WordPress, Webflow, HTML).
  * Доступны без сессии CRM по уникальному токену.
@@ -109,24 +159,9 @@ export const siteWebhookRoutes: FastifyPluginAsync = async (app: FastifyInstance
             payload[part.fieldname] = part.value;
           }
         }
-      } else if (typeof request.body === "object" && request.body !== null) {
-        payload = request.body as Record<string, unknown>;
-      } else if (typeof request.body === "string") {
-        try {
-          payload = JSON.parse(request.body) as Record<string, unknown>;
-        } catch {
-          payload = Object.fromEntries(new URLSearchParams(request.body));
-        }
-      }
-
-      // Если в query параметрах передали данные (некоторые webhook-инструменты шлют в GET/POST query)
-      if (request.query && typeof request.query === "object") {
-        const queryObj = request.query as Record<string, unknown>;
-        for (const [k, v] of Object.entries(queryObj)) {
-          if (payload[k] === undefined) {
-            payload[k] = v;
-          }
-        }
+        payload = parseSiteWebhookPayload(payload, request.query);
+      } else {
+        payload = parseSiteWebhookPayload(request.body, request.query);
       }
 
       const result = await sitesService.processWebhook(token, payload);
