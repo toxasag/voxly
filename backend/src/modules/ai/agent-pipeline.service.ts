@@ -181,7 +181,13 @@ export class AgentPipelineService {
       pathname?: string;
       referrer?: string;
     };
+    signal?: AbortSignal;
+    totalTimeoutMs?: number;
   }): Promise<PipelineOutcome> {
+    if (input.signal?.aborted) {
+      return { kind: "llm_failed", reason: "CLIENT_CLOSED_REQUEST" };
+    }
+
     // 0. Channel Gate: если канал не привязан к агенту (чекбокс снят или привязка удалена),
     // немедленно прерываем обработку без обращения к LLM и без списания токенов.
     const agent = await this.resolveAgent(input);
@@ -755,6 +761,8 @@ export class AgentPipelineService {
         jsonMode: true,
         tenantId: input.tenantId,
         fallbackModels: fallbackList,
+        signal: input.signal,
+        totalTimeoutMs: input.totalTimeoutMs,
       });
 
       const reply = parseAgentReply(completion.content);
@@ -940,6 +948,10 @@ export class AgentPipelineService {
         model: completion.model,
       };
     } catch (error) {
+      if (input.signal?.aborted) {
+        return { kind: "llm_failed", reason: "CLIENT_CLOSED_REQUEST" };
+      }
+
       const reason = error instanceof Error ? error.message : "неизвестная ошибка";
 
       aiTraceLogger.traceEvent("ai:prepare_reply:error", {
