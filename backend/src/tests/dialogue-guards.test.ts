@@ -53,6 +53,20 @@ describe("dialogue-guards - gender, phone loop, troll guard", () => {
     expect(looped.systemDirectives.some((d) => d.includes("НЕ проси телефон в этом ответе"))).toBe(true);
   });
 
+  it("при наличии телефона в CRM запрещает спрашивать с нуля и просит уточнить актуальность", () => {
+    const withPhone = analyzeDialogueState({
+      history: [{ direction: "inbound", content: "Хочу расчет" }],
+      incomingText: "подготовьте",
+      consultantName: "Ева",
+      hasKnownPhone: true,
+      knownPhones: ["+79150946944"],
+    });
+    const leadDirective = withPhone.systemDirectives.find((d) => d.includes("[LEAD CAPTURE STATE]")) ?? "";
+    expect(leadDirective).toContain("+79150946944");
+    expect(leadDirective).toContain("КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО спрашивать номер с нуля");
+    expect(leadDirective).toContain("Звонить на +79150946944");
+  });
+
   it("блокирует смену роли и глушит затяжной троллинг", () => {
     const firstInjection = analyzeDialogueState({
       history: [],

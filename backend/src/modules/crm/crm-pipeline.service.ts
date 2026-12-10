@@ -107,6 +107,7 @@ interface ExistingContact {
   last_name: string | null;
   middle_name?: string | null;
   phone?: string | null;
+  additional_phones?: Array<{ number: string; countryCode?: string; callingCode?: string }> | null;
   email?: string | null;
   telegram_chat_id?: string | number | null;
   telegram_username?: string | null;
@@ -128,7 +129,7 @@ export interface CrmPipelineResult {
   inboundMessageId?: string | null;
 }
 
-const EXISTING_CONTACT_COLUMNS = "id, first_name, last_name, middle_name, phone, email, telegram_chat_id, telegram_username, socials, is_personal, custom_fields, messenger_id, messenger_name";
+const EXISTING_CONTACT_COLUMNS = "id, first_name, last_name, middle_name, phone, additional_phones, email, telegram_chat_id, telegram_username, socials, is_personal, custom_fields, messenger_id, messenger_name";
 
 const DEFAULT_STAGES: ReadonlyArray<{
   name: string;
@@ -575,18 +576,41 @@ export class CrmPipelineService {
           contact.telegram_username = freshTgUsername;
         }
 
-        // 1.1. Привязываем телефон, если он появился
-        if (effectiveSenderPhone && (!contact.phone || contact.phone.trim().length === 0)) {
-          await tx.query(
-            `UPDATE contacts
-             SET phone = $1,
-                 phone_calling_code = COALESCE(NULLIF(phone_calling_code, ''), '+7'),
-                 phone_country_code = COALESCE(NULLIF(phone_country_code, ''), 'RU'),
-                 updated_at = now()
-             WHERE id = $2 AND tenant_id = $3 AND (phone IS NULL OR phone = '')`,
-            [effectiveSenderPhone, contact.id, input.tenantId],
-          );
-          contact.phone = effectiveSenderPhone;
+        // 1.1. Привязываем телефон, если он появился (или дополняем additional_phones, если назван другой номер)
+        if (effectiveSenderPhone) {
+          if (!contact.phone || contact.phone.trim().length === 0) {
+            await tx.query(
+              `UPDATE contacts
+               SET phone = $1,
+                   phone_calling_code = COALESCE(NULLIF(phone_calling_code, ''), '+7'),
+                   phone_country_code = COALESCE(NULLIF(phone_country_code, ''), 'RU'),
+                   updated_at = now()
+               WHERE id = $2 AND tenant_id = $3 AND (phone IS NULL OR phone = '')`,
+              [effectiveSenderPhone, contact.id, input.tenantId],
+            );
+            contact.phone = effectiveSenderPhone;
+          } else {
+            const newDigits = effectiveSenderPhone.replace(/\D/g, "");
+            const primaryDigits = contact.phone.replace(/\D/g, "");
+            const existingAdditional = Array.isArray(contact.additional_phones) ? contact.additional_phones : [];
+            const alreadyInAdditional = existingAdditional.some(
+              (item) => typeof item?.number === "string" && item.number.replace(/\D/g, "") === newDigits,
+            );
+            if (newDigits.length >= 10 && newDigits !== primaryDigits && !alreadyInAdditional) {
+              const updatedAdditional = [
+                ...existingAdditional,
+                { number: effectiveSenderPhone, countryCode: "RU", callingCode: "+7" },
+              ];
+              await tx.query(
+                `UPDATE contacts
+                 SET additional_phones = $1::jsonb,
+                     updated_at = now()
+                 WHERE id = $2 AND tenant_id = $3`,
+                [JSON.stringify(updatedAdditional), contact.id, input.tenantId],
+              );
+              contact.additional_phones = updatedAdditional;
+            }
+          }
         }
 
         // 1.2. Привязываем email, если он появился
