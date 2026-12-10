@@ -170,7 +170,7 @@ export class SmartModelRouter {
       ...defaultChain,
     ]));
 
-    const maxAttempts = options.maxAttempts ?? Math.min(candidateModels.length * 3, 10);
+    const maxAttempts = options.maxAttempts ?? Math.min(Math.max(candidateModels.length * 3, 15), 24);
     const globallyExcludedKeyIds = new Set<string>();
     const excludedKeyModelPairs = new Set<string>();
     const excludedModels = new Set<string>();

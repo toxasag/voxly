@@ -11,6 +11,56 @@
 - Внешний домен: https://getvoxly.com / https://vibecode.team-big.ru/.
 - Интеграции: Telegram bot / user api, CRM deals & contacts pipeline.
 
+## 2026-12-10: Доопределение телефона MAX-клиентов (`contactCache`, `NOTIF_CONTACT`/`CHAT`/`MARK`, `CrmPipelineService`)
+- **Root Cause (подтверждено на сделке `9af2e6ec-dc51-4355-a2b4-d765f6b63789` / контакте `1daf9687-b312-4ca3-a0c0-50c8c74798be`, `max_user_id = 165171366` тенанта `remtoua`):**
+  1. На момент первого сообщения в чате `490960096` (`2026-12-10 06:53:46Z`, `participantSettings: 1`) `CONTACT_INFO` (opcode 32) вернул имя `"Евгений"` без `phone`, и `MaxTsAdapter.lookupContactInfo()` закэшировал этот негативный результат на **10 минут** (`contactCache`), из-за чего на последующих сообщениях (`06:53:52`, `06:53:53`) телефон повторно не запрашивался, хотя позже `CONTACT_INFO` на аккаунте `98074187` (`79918829870`) уже отдавал `"phone": 79850996780`.
+  2. `MaxTsAdapter.handleRawFrame` игнорировал события `NOTIF_CONTACT` (`131`), `NOTIF_CHAT` (`135`) и `NOTIF_MARK` (`130`), поэтому последующее раскрытие телефона (например, после прочтения диалога в приложении MAX) не обновляло ни `session.contacts`, ни карточку контакта в CRM.
+  3. `CrmPipelineService.findContact` вызывал `lookupProfileByUserId` внутри транзакции PostgreSQL и отбрасывал полученный `profileRes.phone`, если контакт ещё не существовал (`byMaxPhone === null`), а `createInTx` получал `contactPhonesFrom(input)` вместо `contactPhonesFrom(enrichedInput)`.
+  4. `CrmPipelineService.processIncoming` не запускал `CrmEnrichmentService.enrichContact(..., { channels: ["max"] })` при пустом `validPhone`.
+- **Что изменено:**
+  - `backend/src/modules/messaging/adapters/max/max-protocol.ts`, `backend/src/modules/messaging/adapters/IMessagingAdapter.ts`: добавлен `MaxOpcode.NOTIF_CONTACT = 131` и событие `contact_updated` с `contactUpdate`.
+  - `backend/src/modules/messaging/adapters/max/MaxTsAdapter.ts`: для записей `contactCache` без телефона TTL сокращён до `3_000` мс (`CONTACT_MISSING_PHONE_CACHE_TTL_MS`); добавлена обработка `NOTIF_CONTACT (131)`, `NOTIF_CHAT (135)` и `NOTIF_MARK (130)` (с 3с антифлудом) с эмитом `contact_updated`.
+  - `backend/src/modules/messaging/messaging-registry.ts`: обработка `contact_updated` через `syncMaxContactIdentityFromDialog` (дозаполняет только пустой `phone` / `last_name` в `contacts`).
+  - `backend/src/modules/crm/crm-pipeline.service.ts`: внешний дозапрос профиля MAX (`lookupProfileByUserId` / `MaxBridgeService`) вынесен из транзакции `findContact` в этап до `transaction(...)`, `createInTx` переведён на `enrichedInput`, добавлен post-tx вызов `CrmEnrichmentService.enrichContact` для `max` при пустом телефоне.
+  - `backend/src/tests/max-adapter-fixes.test.ts`, `backend/src/tests/crm-pipeline-null-safety.test.ts`: добавлены unit-тесты на короткий TTL при пустом телефоне, события `NOTIF_CONTACT`/`NOTIF_CHAT`/`NOTIF_MARK` и pre-tx lookup/сохранение телефона в `CrmPipelineService`.
+- **Где ещё используется (Blast Radius):** все входящие сообщения MAX (`native-ts` / `max-bridge`), синхронизация контактов и инбокса CRM (`MaxTsAdapter`, `MessagingRegistry`, `CrmPipelineService`, `CrmEnrichmentService`).
+- **Верификация:** `backend` `tsc --noEmit` (0 ошибок), `vitest` по 7 наборам (`max-adapter-fixes`, `max-identity`, `max-forwarded-multi-media`, `max-protocol`, `channel-history-sync`, `crm-enrichment`, `crm-pipeline-null-safety`) — 48/48 passed. Деплой на прод и правка БД прода не выполнялись.
+
+## 2026-12-08: Исправление скачивания и отображения видео MAX (`okcdn.ru` User-Agent, восстановление, `CrmChatView`)
+- **Root Cause (подтверждено на сделке `6d82d599-27e5-4599-bc7b-1a225cbeffef` тенанта `remtoua`):**
+  1. `MaxTsAdapter.downloadMedia()` скачивал видео с CDN `okcdn.ru` (`srcAg=CHROME`) голым `fetch(mediaUrl)` без браузерного `User-Agent`, из-за чего CDN возвращал `HTTP 400`, а в БД сохранялись сообщения `[видео]` с `attachment = NULL`.
+  2. Выбор качества видео через `.find(([k]) => k.startsWith("MP4"))` брал первый попавшийся ключ вместо максимального `MP4_<quality>`, без fallback на `dynamicUrl`/`url` и с таймаутом `30s`.
+  3. Ошибки скачивания в `storeMaxMessageAttachments` молча терялись, если вызывающий код не передавал `log`, а `messaging-registry.ts` при неудаче не сохранял `external_attachment_id` в `metadata`.
+  4. `GET /api/v1/crm/messages/:id/attachment` в `app.ts` при восстановлении MAX-вложения перебирал диалоги по совпадению текста вместо прямого использования `metadata.external_attachment_id` / `external_message_id`.
+  5. `CrmChatView.tsx` скрывал текст `[видео]` даже при `hasAttachment === false` (пустой пузырь), а `<video>` не имел `playsInline`.
+- **Что изменено:**
+  - `backend/src/modules/messaging/adapters/max/MaxTsAdapter.ts`: добавлены `MAX_CDN_DOWNLOAD_HEADERS` (`User-Agent: MAX_DEFAULT_HEADER_UA`, `Accept: */*`, без `Origin`), `selectMaxVideoPlayUrl` (выбор максимального `MP4_<quality>` + fallback `dynamicUrl`/`url`) и таймаут `60s` для видео.
+  - `backend/src/modules/channels/max-attachments.ts`, `backend/src/modules/messaging/messaging-registry.ts`, `backend/src/modules/channels/max-integration.routes.ts`, `backend/src/modules/crm/deals/deal-messaging.service.ts`: добавлен `console.warn` при отсутствии `opts.log`, сохранение `external_attachment_id` в fallback `metadata`, передача `log` из `DealMessagingService` в `syncMaxDialogHistory`.
+  - `backend/src/app.ts`: прямое восстановление вложения по `metadata.external_attachment_id` и приоритетный матч по `external_message_id`.
+  - `frontend/src/components/crm/shared/CrmChatView.tsx`: системный плейсхолдер скрывается только при `hasAttachment`, добавлен `playsInline` на `<video>`.
+  - `backend/src/tests/max-adapter-fixes.test.ts`: добавлены тесты на `selectMaxVideoPlayUrl` и CDN-заголовки `downloadMedia`, исправлены два предсуществующих теста (`NOTIF_ATTACH` timing и `MaxBridgeService` env stubs).
+- **Где ещё используется:** все входящие и синхронизируемые медиафайлы MAX (`native-ts`), чат сделки и инбокс (`CrmChatView`), эндпоинт `/api/v1/crm/messages/:id/attachment`.
+- **Верификация:** `backend` `tsc --noEmit` без ошибок, `vitest` (`max-adapter-fixes.test.ts`, `max-forwarded-multi-media.test.ts`, `max-protocol.test.ts`) — 25/25 passed.
+
+## 2026-12-08: Определение MAX у контактов с несколькими телефонами и активной перепиской (+ P0-фикс `MaxTsAdapter.emitEvent`)
+- **Root Cause (подтверждено на карточке `5ffeb718-8549-4573-a584-c633a32c3df2` тенанта `remtoua` и в логах `getvoxly-backend-1`):**
+  1. У контакта `5ffeb718` уже были `messenger_id = '7125608'`, `messenger_name = 'Макс'`, `custom_fields.max_chat_id = '7125608'`, `custom_fields.max_user_id = '256269133'` и реальная переписка MAX в сделке `6d82d599` (аккаунт `021eb35f`), но `socials` оставался `[]`, а `custom_fields.enrichment` хранил устаревший кэш `2026-12-03` (`channels.max.exists = false` без `checked_phones`).
+  2. `MaxTsAdapter.emitEvent` (`backend/src/modules/messaging/adapters/max/MaxTsAdapter.ts`) содержал бесконечную рекурсию (`this.emitEvent(event)` вместо рассылки в `this.eventSubscribers`), что роняло `getvoxly-backend-1` с `RangeError: Maximum call stack size exceeded` при каждом входящем MAX-событии.
+  3. `MaxTsAdapter.lookupProfileByPhone` при privacy-ответе `not.found` не искал контакт в `session.contacts` / `session.chats` (`contactCache`).
+  4. `CrmEnrichmentService.defaultMaxProvider` выходил на первом же подключённом MAX-аккаунте при `{ exists: false }`, не опрашивая остальные аккаунты тенанта; `skipIfAlreadyChecked` пропускал проверку даже при появлении новых номеров (отсутствующих в `checked_phones`) или наличии `max_user_id`/`max_chat_id` при `enrichment.channels.max.exists !== true`.
+  5. `syncMaxContactIdentityFromDialog` и `CrmPipelineService` (`processIncoming` / `processNativeOutbound`) привязывали `max_chat_id`/`max_user_id`, не примиряя `enrichment.channels.max` и (в ветке outbound fallback) не добавляя `socials` с `kind = 'max'`.
+  6. `channel-history-sync.service.ts`, `syncMaxDialogHistory` и `DealMessagingService.getContactSendFromOptions` не учитывали `additional_phones` и `max_user_id`/`max_chat_id` контакта.
+  7. `ContactCard.tsx` в блоке «Мессенджеры и профиль» не учитывал `max_user_id` и выводил `"Макс: Макс"`.
+- **Что изменено:**
+  - `backend/src/modules/messaging/adapters/max/MaxTsAdapter.ts`: исправлен `emitEvent` (итерация по `this.eventSubscribers` с `try/catch`); добавлен fallback `findSessionContactByPhoneTail` в `lookupProfileByPhone` с фильтрацией `selfUserId` и ботов (`isRawContactBot`).
+  - `backend/src/modules/crm/enrichment.service.ts`: `defaultMaxProvider` перебирает все активные MAX-аккаунты до первого `exists: true`; `skipIfAlreadyChecked` перепроверяет при непроверенных телефонах или неподтверждённом `max` с `max_user_id`/`max_chat_id`; при обновлении `custom_fields` сохраняется `max_user_id` и защищается подтверждённый `max` при транзиентной ошибке.
+  - `backend/src/modules/channels/max-identity.ts` и `backend/src/modules/crm/crm-pipeline.service.ts`: выделен общий helper `bindMaxContactIdentityInTx` (обновляет `messenger_id`, `messenger_name`, `socials` с `kind = 'max'`, `max_chat_id`, `max_user_id` и примиряет существующий `enrichment.channels.max`).
+  - `backend/src/modules/channels/channel-history-sync.service.ts`, `backend/src/modules/channels/max-integration.routes.ts`, `backend/src/modules/crm/deals/deal-messaging.service.ts`: добавлен учёт `additional_phones`, `max_user_id` и `max_chat_id` при матчинге диалогов и проверке `send-from-options`.
+  - `frontend/src/components/crm/contacts/ContactCard.tsx`: добавлен учёт `customFields?.max_user_id` и нормализована подпись бейджа `Макс:`.
+  - `backend/src/tests/max-adapter-fixes.test.ts`, `backend/src/tests/crm-enrichment.test.ts`, `backend/src/tests/channel-history-sync.test.ts`: добавлены unit-тесты на все исправленные ветки.
+- **Где ещё используется:** `CrmEnrichmentService`, `CrmPipelineService`, `MaxTsAdapter`, `DealMessagingService`, `channel-history-sync.service.ts`, `ContactCard`.
+- **Статус:** исправления и тесты закоммичены и влиты в ветку `vtm/v-servise-https-remtoua`; записи 2026-12-08 про MAX и про синхронизацию имени клиента с нарядами сведены в этом файле без потерь. Деплой на прод не выполнен: нет подтверждения `GETVOXLY_RESTORE_VERIFIED` (restore rehearsal на отдельном стенде).
+
 ## 2026-12-08: Синхронизация имени клиента между карточкой контакта CRM и нарядами (`repair_orders`)
 - **Root Cause (подтверждено в БД прода на наряде `a5e4699b-ce88-4aab-9048-7b48e9ee32b6` / `№0061` и контакте `25a84f39-1dd8-4267-a496-2605c3405609`):**
   1. `repair_orders` хранит денормализованную колонку `customer_name`, а `ContactsService.update()`, `CrmEnrichmentService.enrichContact()`, `ContactDedupeService.mergeContacts()` (ранее вообще не перепривязывавший `repair_orders.customer_id`), `CrmPipelineService` и `leads.routes.ts` обновляли только `contacts` без синхронизации `repair_orders.customer_name`.
@@ -2341,6 +2391,15 @@
   - `backend/src/modules/ai/gateway/smart-model-router.ts`: добавлен `mergeSystemMessages()` на уровне шлюза для защиты любых вызовов от множественных `role: "system"`.
   - `backend/src/modules/ai/dialogue-guards.ts`: убраны слова-триггеры из директивы `[GRAMMAR GENDER]`.
   - `backend/src/modules/crm/identity-resolution.ts` и `backend/src/tests/identity-resolution.test.ts`: добавлены `нет`, `да`, `через`, `дрлг`, `еже` в `STOP_WORDS_SET` и тесты.
+
+### 2026-12-08 — Фикс фильтрации мусорных ключей Gemini, мёртвых fallback-моделей и текста fallback-заглушки webchat
+- **Первопричина:** Аудит пула провайдеров в `/admin/integrations` и чатов `bankrotstvo` (`8e8640bf`, `fdeeccec`) показал: (1) в 55 ключах `Google Gemini` лежали мусорные строки (`genadic....com`, `t161459...омню`) и невалидный ключ `AQ.Ab8R••••Ua-A`, которые после каждого рестарта снова попадали в `KeyPoolManager` и сжигали попытки из `maxAttempts = 10`; (2) при 503 от `gemini-flash-lite-latest` и `gemini-3.8-flash` роутер уходил в оставшиеся в `MODEL_CAPABILITIES.fallbackModelId` мёртвые модели `agnes-3.0-flash`, `glm-4.5` и `qwen3.8-27b` (404), из-за чего бот падал в заглушку `webchat.service.ts`; (3) у `prov-custom-noirlight` в БД стояла мёртвая `chatModel: "agnes-3.0-flash"`.
+- **Что изменено:**
+  - `backend/src/modules/ai/gateway/key-pool-manager.ts`: добавлена фильтрация `isPlausibleApiKey` (отсекает email, пароли, пробелы, кириллицу и некорректные форматы ключей до резервирования слота).
+  - `backend/src/modules/ai/gateway/model-tier-router.ts`: убраны `agnes-3.0-flash`, `glm-4.5`, `qwen-omni-plus` из `MODEL_CAPABILITIES.fallbackModelId`, а рабочие `qwen-plus` / `qwen-plus-latest` подняты выше нестабильной `gemini-3.8-flash` в `MODEL_FALLBACK_CHAINS`.
+  - `backend/src/modules/ai/gateway/smart-model-router.ts`: увеличен `maxAttempts` (`Math.min(Math.max(candidateModels.length * 3, 15), 24)`).
+  - `backend/src/modules/channels/webchat.service.ts`: fallback-заглушка «Мы зафиксировали заявку в CRM...» заменена на честное сообщение о временной недоступности чата с запросом номера телефона и обещанием перезвонить.
+- **Верификация:** `rg` подтвердил отсутствие старой заглушки, `git diff --check` и проверка на `any`/`@ts-ignore` пройдены; `tsc`/`vitest` не запускались в worktree (нет `node_modules`). Деплой на прод не выполнялся.
 
 ### 2026-12-04 — Аудит и фикс пула API-ключей на `/admin/integrations` (маскирование, парсинг пачки, точечное удаление нерабочих)
 - **Root Cause:**

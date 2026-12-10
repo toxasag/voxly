@@ -91,7 +91,8 @@ export interface IncomingEvent {
     | "presence"
     | "message_deleted"
     | "transcription"
-    | "reaction";
+    | "reaction"
+    | "contact_updated";
   chatId: string;
   message?: NormalizedMessage;
   status?: "sent" | "delivered" | "read" | "failed";
@@ -99,6 +100,15 @@ export interface IncomingEvent {
   deletedRange?: { startTime: number; endTime: number };
   transcription?: { messageId: string; mediaId: string; text: string; status: number };
   reaction?: { messageId: string; reactions?: Record<string, unknown> };
+  contactUpdate?: {
+    userId: string;
+    chatId?: string;
+    firstName?: string;
+    lastName?: string;
+    username?: string;
+    phone?: string;
+    selfPhone?: string | null;
+  };
   timestamp: number;
 }
 

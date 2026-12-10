@@ -6,6 +6,7 @@ import type { MaxBridgeDialog, MaxBridgeDialogMessage, MaxPrivateDialogsResponse
 import {
   buildMaxUserAgent,
   isFatalMaxAuthError,
+  MAX_DEFAULT_HEADER_UA,
   MAX_SEQ_LIMIT,
   MAX_WS_ENDPOINT,
   MaxCommand,
@@ -51,6 +52,49 @@ const HEARTBEAT_INTERVAL_MS = 10_000;
 const PING_IDLE_THRESHOLD_MS = 15_000;
 const RPC_TIMEOUT_MS = 20_000;
 const UPLOAD_WAIT_TIMEOUT_MS = 60_000;
+const VIDEO_DOWNLOAD_TIMEOUT_MS = 60_000;
+const MEDIA_DOWNLOAD_TIMEOUT_MS = 30_000;
+const CONTACT_CACHE_TTL_MS = 10 * 60_000;
+const CONTACT_MISSING_PHONE_CACHE_TTL_MS = 3_000;
+
+// okcdn.ru signs CDN URLs with srcAg=CHROME and rejects Node's default UA or an Origin header with HTTP 400.
+export const MAX_CDN_DOWNLOAD_HEADERS: Record<string, string> = {
+  "User-Agent": MAX_DEFAULT_HEADER_UA,
+  Accept: "*/*",
+};
+
+/**
+ * Выбирает URL видео с максимальным доступным качеством MP4_<quality> из ответа VIDEO_PLAY.
+ */
+export function selectMaxVideoPlayUrl(res: Record<string, unknown>): string | undefined {
+  const numbered: Array<{ quality: number; url: string }> = [];
+  for (const [key, val] of Object.entries(res)) {
+    if (typeof val !== "string" || !val.trim()) continue;
+    const match = key.match(/^MP4_(\d+)$/i);
+    if (match?.[1]) {
+      numbered.push({ quality: Number(match[1]), url: val.trim() });
+    }
+  }
+  if (numbered.length > 0) {
+    numbered.sort((a, b) => b.quality - a.quality);
+    return numbered[0]?.url;
+  }
+
+  for (const [key, val] of Object.entries(res)) {
+    if (typeof val === "string" && val.trim() && key.toUpperCase().startsWith("MP4")) {
+      return val.trim();
+    }
+  }
+
+  for (const fallbackKey of ["dynamicUrl", "dynamic_url", "url"] as const) {
+    const candidate = res[fallbackKey];
+    if (typeof candidate === "string" && candidate.trim()) {
+      return candidate.trim();
+    }
+  }
+
+  return undefined;
+}
 
 export interface MaxSessionRecord {
   id: number | string;
@@ -242,6 +286,7 @@ export class MaxTsAdapter implements IMessagingAdapter {
     }
   >();
   private readonly dedupInbound = new Map<string, number>();
+  private readonly lastMarkContactRefresh = new Map<string, number>();
 
   private sessionKey(tenantId: string, channelAccountId: string): string {
     return `${tenantId}:${channelAccountId}`;
@@ -949,6 +994,61 @@ export class MaxTsAdapter implements IMessagingAdapter {
               timestamp: Date.now(),
             });
           }
+          return;
+        }
+
+        // Обновление профиля/телефона контакта (131)
+        if (frame.opcode === MaxOpcode.NOTIF_CONTACT) {
+          const single = frame.payload?.contact as RawMaxContact | undefined;
+          const many = Array.isArray(frame.payload?.contacts)
+            ? (frame.payload.contacts as RawMaxContact[])
+            : [];
+          const list = single ? [single, ...many] : many;
+          for (const c of list) {
+            if (c?.id !== undefined) {
+              void this.handleContactPhoneRefresh(session, asStrId(c.id), undefined, c);
+            }
+          }
+          return;
+        }
+
+        // Обновление метаданных чата / участников (135)
+        if (frame.opcode === MaxOpcode.NOTIF_CHAT) {
+          const chat = frame.payload?.chat as RawMaxChat | undefined;
+          if (chat?.id !== undefined) {
+            const chatId = asStrId(chat.id);
+            session.chats.set(chatId, chat);
+            const chatType = String(chat.type ?? "").toUpperCase();
+            if (!chatId.startsWith("-") && (!chatType || chatType === "DIALOG")) {
+              const peerUserId = this.resolvePeerUserIdForChat(session, chatId, chat);
+              if (peerUserId) {
+                const cached = this.contactCache.get(`${session.channelAccountId}:${peerUserId}`);
+                if (!cached?.phone) {
+                  void this.handleContactPhoneRefresh(session, peerUserId, chatId);
+                }
+              }
+            }
+          }
+          return;
+        }
+
+        // Отметка о прочтении диалога (130) — дозапрос телефона, если до прочтения номер был скрыт
+        if (frame.opcode === MaxOpcode.NOTIF_MARK) {
+          const chatId = asStrId(frame.payload?.chatId);
+          if (chatId && !chatId.startsWith("-")) {
+            const peerUserId = this.resolvePeerUserIdForChat(session, chatId);
+            if (peerUserId) {
+              const cacheKey = `${session.channelAccountId}:${peerUserId}`;
+              const cached = this.contactCache.get(cacheKey);
+              const now = Date.now();
+              const lastRefresh = this.lastMarkContactRefresh.get(cacheKey) ?? 0;
+              if (!cached?.phone && now - lastRefresh >= CONTACT_MISSING_PHONE_CACHE_TTL_MS) {
+                this.lastMarkContactRefresh.set(cacheKey, now);
+                void this.handleContactPhoneRefresh(session, peerUserId, chatId);
+              }
+            }
+          }
+          return;
         }
       }
     } catch {
@@ -1162,6 +1262,104 @@ export class MaxTsAdapter implements IMessagingAdapter {
     this.emitEvent(event);
   }
 
+  private isRawContactBot(raw: RawMaxContact): boolean {
+    return (
+      raw.isBot === true ||
+      Boolean(
+        raw.options?.some((o) => {
+          const v = typeof o === "string" ? o : (o?.value ?? "");
+          return v.toUpperCase().includes("BOT") && !v.toUpperCase().includes("ONEME");
+        }),
+      )
+    );
+  }
+
+  private findSessionContactByPhoneTail(
+    session: ActiveSession,
+    tail10: string,
+    phoneE164: string,
+  ): {
+    exists: true;
+    userId: string;
+    username?: string;
+    firstName?: string;
+    lastName?: string;
+    phone: string;
+    link?: string;
+  } | null {
+    for (const raw of session.contacts.values()) {
+      if (raw.id === undefined) continue;
+      const uid = asStrId(raw.id);
+      if (!uid || (session.selfUserId && uid === session.selfUserId)) continue;
+      if (this.isRawContactBot(raw)) continue;
+
+      const phoneCandidates: Array<string | number | undefined> = [
+        raw.phone,
+        ...(Array.isArray(raw.phones) ? raw.phones.map((p) => p?.number) : []),
+      ];
+      const matchedNormalized = phoneCandidates
+        .map((c) => normalizeMaxPhone(c, session.selfPhone))
+        .find((norm) => norm !== undefined && norm.replace(/\D/g, "").slice(-10) === tail10);
+
+      if (!matchedNormalized) continue;
+
+      const identity = extractMaxIdentity({
+        names: raw.names,
+        username: raw.username,
+        phone: matchedNormalized,
+        selfPhone: session.selfPhone,
+      });
+      return {
+        exists: true,
+        userId: uid,
+        username: raw.username,
+        firstName: identity.firstName,
+        lastName: identity.lastName,
+        phone: identity.phone ?? matchedNormalized ?? phoneE164,
+        link: raw.link,
+      };
+    }
+
+    for (const chat of session.chats.values()) {
+      const idNum = Number(chat.id);
+      if (!Number.isNaN(idNum) && idNum <= 0) continue;
+      const chatType = String(chat.type ?? "").toUpperCase();
+      if (chatType && chatType !== "DIALOG") continue;
+
+      const chatId = asStrId(chat.id);
+      let peerUserId = "";
+      if (chat.participants) {
+        peerUserId =
+          Object.keys(chat.participants).find((k) => k !== session.selfUserId && k !== "0") ?? "";
+      }
+      if (
+        !peerUserId &&
+        session.selfUserId &&
+        /^\d+$/.test(chatId) &&
+        /^\d+$/.test(session.selfUserId)
+      ) {
+        peerUserId = (BigInt(chatId) ^ BigInt(session.selfUserId)).toString();
+      }
+      if (!peerUserId || (session.selfUserId && peerUserId === session.selfUserId)) continue;
+
+      const cached = this.contactCache.get(`${session.channelAccountId}:${peerUserId}`);
+      if (!cached || cached.isBot || !cached.phone) continue;
+      if (cached.phone.replace(/\D/g, "").slice(-10) !== tail10) continue;
+
+      return {
+        exists: true,
+        userId: peerUserId,
+        username: cached.username,
+        firstName: cached.firstName,
+        lastName: cached.lastName,
+        phone: cached.phone,
+        link: cached.link,
+      };
+    }
+
+    return null;
+  }
+
   private async lookupContactInfo(
     session: ActiveSession,
     userId: string,
@@ -1211,14 +1409,7 @@ export class MaxTsAdapter implements IMessagingAdapter {
       phone: rawPhone !== undefined ? String(rawPhone) : undefined,
       selfPhone: session.selfPhone,
     });
-    const isBot =
-      rawContact.isBot === true ||
-      Boolean(
-        rawContact.options?.some((o) => {
-          const v = typeof o === "string" ? o : (o?.value ?? "");
-          return v.toUpperCase().includes("BOT") && !v.toUpperCase().includes("ONEME");
-        }),
-      );
+    const isBot = this.isRawContactBot(rawContact);
 
     const result = {
       firstName: identity.firstName,
@@ -1228,10 +1419,71 @@ export class MaxTsAdapter implements IMessagingAdapter {
       username: rawContact.username,
       link: rawContact.link,
       isBot,
-      expiresAt: Date.now() + 10 * 60_000,
+      expiresAt:
+        Date.now() +
+        (identity.phone ? CONTACT_CACHE_TTL_MS : CONTACT_MISSING_PHONE_CACHE_TTL_MS),
     };
     this.contactCache.set(cacheKey, result);
     return result;
+  }
+
+  private resolvePeerUserIdForChat(
+    session: ActiveSession,
+    chatId: string,
+    chat?: RawMaxChat,
+  ): string {
+    const chatObj = chat ?? session.chats.get(chatId);
+    if (chatObj?.participants) {
+      const other = Object.keys(chatObj.participants).find(
+        (k) => k !== session.selfUserId && k !== "0",
+      );
+      if (other) return other;
+    }
+    if (session.selfUserId && /^\d+$/.test(chatId) && /^\d+$/.test(session.selfUserId)) {
+      return computeDialogChatId(session.selfUserId, chatId).toString();
+    }
+    return "";
+  }
+
+  private async handleContactPhoneRefresh(
+    session: ActiveSession,
+    userId: string,
+    chatId?: string,
+    inlineContact?: RawMaxContact,
+  ): Promise<void> {
+    if (!userId || !/^\d+$/.test(userId)) return;
+    if (session.selfUserId && userId === session.selfUserId) return;
+
+    const cacheKey = `${session.channelAccountId}:${userId}`;
+    if (inlineContact) {
+      const prev = session.contacts.get(userId);
+      session.contacts.set(userId, prev ? { ...prev, ...inlineContact } : inlineContact);
+      this.contactCache.delete(cacheKey);
+    }
+
+    const profile = await this.lookupContactInfo(session, userId, !inlineContact);
+    if (!profile || profile.isBot || !profile.phone) return;
+
+    const resolvedChatId =
+      chatId || (session.selfUserId ? computeDialogChatId(session.selfUserId, userId).toString() : "");
+
+    this.emitEvent({
+      tenantId: session.tenantId,
+      channelAccountId: session.channelAccountId,
+      channel: "max",
+      eventType: "contact_updated",
+      chatId: resolvedChatId || userId,
+      contactUpdate: {
+        userId,
+        chatId: resolvedChatId || undefined,
+        firstName: profile.firstName,
+        lastName: profile.lastName,
+        username: profile.username,
+        phone: profile.phone,
+        selfPhone: session.selfPhone,
+      },
+      timestamp: Date.now(),
+    });
   }
 
   private async resolveTargetChatId(session: ActiveSession, recipient: string): Promise<number | bigint> {
@@ -1802,8 +2054,8 @@ export class MaxTsAdapter implements IMessagingAdapter {
           messageId: toMaxIdValue(msgId),
           videoId: toMaxIdValue(nativeId),
         });
-        const videoUrl = Object.entries(res).find(([k, v]) => k.startsWith("MP4") && typeof v === "string")?.[1];
-        if (typeof videoUrl === "string") mediaUrl = videoUrl;
+        const videoUrl = selectMaxVideoPlayUrl(res);
+        if (videoUrl) mediaUrl = videoUrl;
       } else if (!mediaUrl && kind === "audio") {
         const res = await this.sendRpc(session, MaxOpcode.AUDIO_PLAY, {
           audioId: toMaxIdValue(nativeId),
@@ -1842,12 +2094,19 @@ export class MaxTsAdapter implements IMessagingAdapter {
         return { ok: false, error: "URL вложения MAX не найден" };
       }
 
-      let resp = await fetch(mediaUrl, { signal: AbortSignal.timeout(30_000) });
+      const fetchTimeoutMs = kind === "video" ? VIDEO_DOWNLOAD_TIMEOUT_MS : MEDIA_DOWNLOAD_TIMEOUT_MS;
+      let resp = await fetch(mediaUrl, {
+        headers: MAX_CDN_DOWNLOAD_HEADERS,
+        signal: AbortSignal.timeout(fetchTimeoutMs),
+      });
       if (!resp.ok && kind === "photo" && (resp.status === 403 || resp.status === 404 || resp.status === 410)) {
         const refreshedUrl = await this.refreshPhotoUrl(session, chatId, msgId, nativeId);
         if (refreshedUrl && refreshedUrl !== mediaUrl) {
           mediaUrl = refreshedUrl;
-          resp = await fetch(mediaUrl, { signal: AbortSignal.timeout(30_000) });
+          resp = await fetch(mediaUrl, {
+            headers: MAX_CDN_DOWNLOAD_HEADERS,
+            signal: AbortSignal.timeout(fetchTimeoutMs),
+          });
         }
       }
       if (!resp.ok) {
@@ -1875,21 +2134,26 @@ export class MaxTsAdapter implements IMessagingAdapter {
     username?: string;
     firstName?: string;
     lastName?: string;
+    phone?: string;
     link?: string;
     error?: string;
   }> {
+    let session: ActiveSession | null = null;
+    let digits = "";
+    let phoneE164 = "";
     try {
-      const session = await this.getOrCreateSession(tenantId, channelAccountId);
-      const digits = phone.replace(/\D/g, "");
+      session = await this.getOrCreateSession(tenantId, channelAccountId);
+      digits = phone.replace(/\D/g, "");
       if (digits.length < 10) {
         return { exists: false, error: "Invalid phone number" };
       }
-      const phoneE164 =
+      phoneE164 =
         digits.length === 11 && digits.startsWith("8") ? `+7${digits.slice(1)}` : `+${digits}`;
       const res = await this.sendRpc(session, MaxOpcode.CONTACT_INFO_BY_PHONE, { phone: phoneE164 });
       const contact = res.contact as RawMaxContact | undefined;
       if (!contact?.id) {
-        return { exists: false };
+        const fallback = this.findSessionContactByPhoneTail(session, digits.slice(-10), phoneE164);
+        return fallback ?? { exists: false };
       }
       const identity = extractMaxIdentity({
         names: contact.names,
@@ -1903,9 +2167,14 @@ export class MaxTsAdapter implements IMessagingAdapter {
         username: contact.username,
         firstName: identity.firstName,
         lastName: identity.lastName,
+        phone: identity.phone ?? phoneE164,
         link: contact.link,
       };
     } catch (err) {
+      if (session && digits.length >= 10) {
+        const fallback = this.findSessionContactByPhoneTail(session, digits.slice(-10), phoneE164);
+        if (fallback) return fallback;
+      }
       if (err instanceof MaxProtocolError && err.code.includes("not.found")) {
         return { exists: false };
       }
@@ -2142,7 +2411,13 @@ export class MaxTsAdapter implements IMessagingAdapter {
   }
 
   private emitEvent(event: IncomingEvent): void {
-    this.emitEvent(event);
+    for (const handler of this.eventSubscribers) {
+      try {
+        handler(event);
+      } catch (err) {
+        console.error("[MaxTsAdapter] Error in event subscriber:", err);
+      }
+    }
   }
 
   /** Запрос нативной транскрибации аудио/видеосообщения средствами MAX (opcode 202). */

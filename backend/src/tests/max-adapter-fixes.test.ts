@@ -1,7 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { IncomingEvent, OutboundAttachment, SendMessageParams } from "../modules/messaging/adapters/IMessagingAdapter.js";
-import { MaxTsAdapter } from "../modules/messaging/adapters/max/MaxTsAdapter.js";
 import {
+  MaxProtocolError,
+  MaxTsAdapter,
+  selectMaxVideoPlayUrl,
+} from "../modules/messaging/adapters/max/MaxTsAdapter.js";
+import {
+  MAX_DEFAULT_HEADER_UA,
   MaxCommand,
   MaxOpcode,
   packMaxFrame,
@@ -37,7 +42,17 @@ interface FakeSession {
   selfUserId: string | null;
   selfPhone: string | null;
   chats: Map<string, { id: number | string | bigint; type?: string; participants?: Record<string, unknown> }>;
-  contacts: Map<string, { id?: number | string | bigint; phone?: string }>;
+  contacts: Map<
+    string,
+    {
+      id?: number | string | bigint;
+      phone?: string;
+      names?: Array<{ firstName?: string; lastName?: string; type?: string }>;
+      username?: string;
+      isBot?: boolean;
+      options?: Array<string | { value?: string }>;
+    }
+  >;
   pendingRequests: Map<number, unknown>;
   retryQueue: unknown[];
   attachWaiters: Map<string, { resolve: () => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>;
@@ -99,6 +114,19 @@ type TestableMaxAdapter = {
   getOrCreateSession: (tenantId: string, channelAccountId: string) => Promise<FakeSession>;
   resolveTargetChatId: (session: FakeSession, recipient: string) => Promise<number | bigint>;
   handleRawFrame: (session: FakeSession, rawData: Buffer) => void;
+  lookupContactInfo: (
+    session: FakeSession,
+    userId: string,
+    forceRefresh?: boolean,
+  ) => Promise<{
+    firstName?: string;
+    lastName?: string;
+    senderName: string;
+    phone?: string;
+    username?: string;
+    link?: string;
+    isBot?: boolean;
+  } | null>;
   uploadAttachment: (
     session: FakeSession,
     att: OutboundAttachment,
@@ -138,6 +166,7 @@ type TestableDealMessaging = {
 describe("MAX adapter & routing fixes", () => {
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
   });
 
   it("resolveTargetChatId computes XOR chatId for user:<id> and uses CONTACT_UPDATE (34)", async () => {
@@ -241,17 +270,6 @@ describe("MAX adapter & routing fixes", () => {
     internal.sendRpc = async (_sess, opcode, payload) => {
       rpcPayloads.push({ opcode, payload });
       if (opcode === MaxOpcode.FILE_UPLOAD) {
-        queueMicrotask(() => {
-          internal.handleRawFrame(
-            session,
-            packMaxFrame({
-              cmd: MaxCommand.REQUEST,
-              seq: 10,
-              opcode: MaxOpcode.NOTIF_ATTACH,
-              payload: { fileId: 777111 },
-            }),
-          );
-        });
         return { info: [{ fileId: 777111, url: "https://upload.example.test/file" }] };
       }
       return { url: "https://upload.example.test/photo" };
@@ -267,6 +285,15 @@ describe("MAX adapter & routing fixes", () => {
       if (url.includes("photo")) {
         return new Response(JSON.stringify({ photos: { p1: { token: "photo-tok" } } }), { status: 200 });
       }
+      internal.handleRawFrame(
+        session,
+        packMaxFrame({
+          cmd: MaxCommand.REQUEST,
+          seq: 10,
+          opcode: MaxOpcode.NOTIF_ATTACH,
+          payload: { fileId: 777111 },
+        }),
+      );
       return new Response("", { status: 200 });
     });
 
@@ -332,6 +359,8 @@ describe("MAX adapter & routing fixes", () => {
   });
 
   it("MaxBridgeService.sendMessage strips user: prefix into peerUserId", async () => {
+    vi.stubEnv("DATABASE_URL", "postgres://postgres:postgres@127.0.0.1:5432/getvoxly_test");
+    vi.stubEnv("JWT_SECRET", "test-jwt-secret-at-least-32-chars-long-for-vitest");
     const bridge = new MaxBridgeService();
     const capturedBodies: Array<Record<string, unknown>> = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
@@ -597,6 +626,305 @@ describe("MAX adapter & routing fixes", () => {
     expect(rpcCalls[2]?.payload).toEqual({
       chatId: 207081125,
       messageId: 117727828719703320n,
+    });
+  });
+
+  it("lookupProfileByPhone falls back to session.contacts on not.found and excludes self/bots", async () => {
+    const adapter = new MaxTsAdapter();
+    const internal = adapter as unknown as TestableMaxAdapter;
+    const { session } = createFakeSession("254468389");
+    session.selfPhone = "+79776282049";
+
+    session.contacts.set("254468389", {
+      id: 254468389,
+      phone: "+79776282049",
+      names: [{ firstName: "Дэн", type: "ONEME" }],
+    });
+    session.contacts.set("999000111", {
+      id: 999000111,
+      phone: "+79164735257",
+      names: [{ firstName: "Bot", type: "ONEME" }],
+      isBot: true,
+    });
+    session.contacts.set("256269133", {
+      id: 256269133,
+      phone: "+79164735257",
+      names: [{ firstName: "Станислав", lastName: "Дьяков", type: "ONEME" }],
+    });
+
+    internal.getOrCreateSession = async () => session;
+    internal.sendRpc = async (_sess, opcode) => {
+      if (opcode === MaxOpcode.CONTACT_INFO_BY_PHONE) {
+        throw new MaxProtocolError("contact.not.found", "not.found", opcode);
+      }
+      return {};
+    };
+
+    const res = await adapter.lookupProfileByPhone(
+      session.tenantId,
+      session.channelAccountId,
+      "+79164735257",
+    );
+
+    expect(res.exists).toBe(true);
+    expect(res.userId).toBe("256269133");
+    expect(res.firstName).toBe("Станислав");
+    expect(res.lastName).toBe("Дьяков");
+    expect(res.phone).toBe("+79164735257");
+  });
+
+  it("selectMaxVideoPlayUrl picks highest MP4_<quality> and falls back to dynamicUrl/url", () => {
+    expect(
+      selectMaxVideoPlayUrl({
+        MP4_360: "https://cdn.example/360.mp4",
+        MP4_720: "https://cdn.example/720.mp4",
+        MP4_480: "https://cdn.example/480.mp4",
+        HLS: "https://cdn.example/playlist.m3u8",
+        EXTERNAL: "https://m.ok.ru/video/123",
+      }),
+    ).toBe("https://cdn.example/720.mp4");
+
+    expect(
+      selectMaxVideoPlayUrl({
+        dynamicUrl: "https://cdn.example/dynamic.mp4",
+      }),
+    ).toBe("https://cdn.example/dynamic.mp4");
+
+    expect(
+      selectMaxVideoPlayUrl({
+        url: "https://cdn.example/direct.mp4",
+      }),
+    ).toBe("https://cdn.example/direct.mp4");
+  });
+
+  it("downloadMedia sends Chrome User-Agent without Origin when fetching MAX video from okcdn.ru", async () => {
+    const adapter = new MaxTsAdapter();
+    const internal = adapter as unknown as TestableMaxAdapter;
+    const { session } = createFakeSession("254468389");
+    internal.getOrCreateSession = async () => session;
+
+    const rpcCalls: Array<{ opcode: number; payload: unknown }> = [];
+    internal.sendRpc = async (_sess, opcode, payload) => {
+      rpcCalls.push({ opcode, payload });
+      if (opcode === MaxOpcode.VIDEO_PLAY) {
+        return {
+          MP4_360: "https://maxvd370.okcdn.ru/?id=360",
+          MP4_720: "https://maxvd370.okcdn.ru/?id=720&srcAg=CHROME",
+          HLS: "https://maxvd370.okcdn.ru/hls",
+        };
+      }
+      return {};
+    };
+
+    const mp4Bytes = Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32]);
+    let fetchedUrl = "";
+    let fetchedHeaders: Record<string, string> = {};
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      fetchedUrl = typeof input === "string" ? input : input.toString();
+      const rawHeaders = (init?.headers ?? {}) as Record<string, string>;
+      fetchedHeaders = { ...rawHeaders };
+      return new Response(new Uint8Array(mp4Bytes), {
+        status: 200,
+        headers: { "content-type": "video/mp4" },
+      });
+    });
+
+    const result = await adapter.downloadMedia(
+      session.tenantId,
+      session.channelAccountId,
+      "max:7125608:117750827600998198:video:17001392660372",
+    );
+
+    expect(rpcCalls[0]?.opcode).toBe(MaxOpcode.VIDEO_PLAY);
+    expect(rpcCalls[0]?.payload).toEqual({
+      chatId: 7125608,
+      messageId: 117750827600998198n,
+      videoId: 17001392660372,
+    });
+    expect(fetchedUrl).toBe("https://maxvd370.okcdn.ru/?id=720&srcAg=CHROME");
+    expect(fetchedHeaders["User-Agent"]).toBe(MAX_DEFAULT_HEADER_UA);
+    expect(fetchedHeaders["Accept"]).toBe("*/*");
+    expect(fetchedHeaders["Origin"]).toBeUndefined();
+    expect(fetchedHeaders["origin"]).toBeUndefined();
+    expect(result.ok).toBe(true);
+    expect(result.mimeType).toBe("video/mp4");
+    expect(result.buffer).toEqual(mp4Bytes);
+  });
+
+  it("lookupContactInfo uses short TTL when phone is missing and picks up numeric phone 79850996780 on retry", async () => {
+    const adapter = new MaxTsAdapter();
+    const internal = adapter as unknown as TestableMaxAdapter;
+    const { session } = createFakeSession("345711686");
+    session.selfPhone = "+79918829870";
+
+    let nowMs = 1_700_000_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+
+    let rpcCount = 0;
+    internal.sendRpc = async (_sess, opcode) => {
+      if (opcode === MaxOpcode.CONTACT_INFO) {
+        rpcCount++;
+        if (rpcCount === 1) {
+          return {
+            contacts: [
+              {
+                id: 165171366,
+                names: [{ firstName: "Евгений", lastName: "", type: "ONEME" }],
+              },
+            ],
+          };
+        }
+        return {
+          contacts: [
+            {
+              id: 165171366,
+              phone: 79850996780,
+              names: [{ firstName: "Евгений", lastName: "", type: "ONEME" }],
+            },
+          ],
+        };
+      }
+      return {};
+    };
+
+    const first = await internal.lookupContactInfo(session, "165171366");
+    expect(first?.firstName).toBe("Евгений");
+    expect(first?.phone).toBeUndefined();
+    expect(rpcCount).toBe(1);
+
+    // Через 4 секунды кэш без телефона должен протухнуть и перезапросить CONTACT_INFO (32)
+    nowMs += 4_000;
+    const second = await internal.lookupContactInfo(session, "165171366");
+    expect(second?.phone).toBe("+79850996780");
+    expect(rpcCount).toBe(2);
+  });
+
+  it("handleRawFrame emits contact_updated on NOTIF_CONTACT (131), NOTIF_CHAT (135) and NOTIF_MARK (130)", async () => {
+    const adapter = new MaxTsAdapter();
+    const internal = adapter as unknown as TestableMaxAdapter;
+    const { session } = createFakeSession("345711686");
+    session.selfPhone = "+79918829870";
+
+    const events: IncomingEvent[] = [];
+    adapter.subscribeToEvents((ev) => events.push(ev));
+
+    // 1. NOTIF_CONTACT (131) с inline-телефоном
+    internal.handleRawFrame(
+      session,
+      packMaxFrame({
+        cmd: MaxCommand.REQUEST,
+        seq: 1,
+        opcode: MaxOpcode.NOTIF_CONTACT,
+        payload: {
+          contact: {
+            id: 165171366,
+            phone: 79850996780,
+            names: [{ firstName: "Евгений", lastName: "", type: "ONEME" }],
+          },
+        },
+      }),
+    );
+
+    await vi.waitFor(() => {
+      expect(events).toHaveLength(1);
+    });
+    expect(events[0]?.eventType).toBe("contact_updated");
+    expect(events[0]?.contactUpdate).toMatchObject({
+      userId: "165171366",
+      chatId: "490960096",
+      firstName: "Евгений",
+      phone: "+79850996780",
+    });
+
+    // 2. NOTIF_CHAT (135) для контакта без закэшированного телефона -> дозапрос CONTACT_INFO (32)
+    session.contacts.delete("165171366");
+    // Сбрасываем contactCache через NOTIF_CONTACT без телефона, затем проверяем NOTIF_CHAT
+    const events2: IncomingEvent[] = [];
+    const adapter2 = new MaxTsAdapter();
+    const internal2 = adapter2 as unknown as TestableMaxAdapter;
+    const { session: session2 } = createFakeSession("345711686");
+    session2.selfPhone = "+79918829870";
+    adapter2.subscribeToEvents((ev) => events2.push(ev));
+
+    internal2.sendRpc = async (_sess, opcode) => {
+      if (opcode === MaxOpcode.CONTACT_INFO) {
+        return {
+          contacts: [
+            {
+              id: 165171366,
+              phone: 79850996780,
+              names: [{ firstName: "Евгений", lastName: "", type: "ONEME" }],
+            },
+          ],
+        };
+      }
+      return {};
+    };
+
+    internal2.handleRawFrame(
+      session2,
+      packMaxFrame({
+        cmd: MaxCommand.REQUEST,
+        seq: 2,
+        opcode: MaxOpcode.NOTIF_CHAT,
+        payload: {
+          chat: {
+            id: 490960096,
+            type: "DIALOG",
+            participants: { "165171366": 1796885626525, "345711686": 1796894137728 },
+          },
+        },
+      }),
+    );
+
+    await vi.waitFor(() => {
+      expect(events2).toHaveLength(1);
+    });
+    expect(session2.chats.has("490960096")).toBe(true);
+    expect(events2[0]?.eventType).toBe("contact_updated");
+    expect(events2[0]?.contactUpdate?.phone).toBe("+79850996780");
+
+    // 3. NOTIF_MARK (130) для третьего адаптера без кэша телефона -> дозапрос CONTACT_INFO (32)
+    const events3: IncomingEvent[] = [];
+    const adapter3 = new MaxTsAdapter();
+    const internal3 = adapter3 as unknown as TestableMaxAdapter;
+    const { session: session3 } = createFakeSession("345711686");
+    session3.selfPhone = "+79918829870";
+    adapter3.subscribeToEvents((ev) => events3.push(ev));
+
+    internal3.sendRpc = async (_sess, opcode) => {
+      if (opcode === MaxOpcode.CONTACT_INFO) {
+        return {
+          contacts: [
+            {
+              id: 165171366,
+              phone: 79850996780,
+              names: [{ firstName: "Евгений", lastName: "", type: "ONEME" }],
+            },
+          ],
+        };
+      }
+      return {};
+    };
+
+    internal3.handleRawFrame(
+      session3,
+      packMaxFrame({
+        cmd: MaxCommand.REQUEST,
+        seq: 3,
+        opcode: MaxOpcode.NOTIF_MARK,
+        payload: { chatId: 490960096 },
+      }),
+    );
+
+    await vi.waitFor(() => {
+      expect(events3).toHaveLength(1);
+    });
+    expect(events3[0]?.eventType).toBe("contact_updated");
+    expect(events3[0]?.contactUpdate).toMatchObject({
+      userId: "165171366",
+      chatId: "490960096",
+      phone: "+79850996780",
     });
   });
 });
