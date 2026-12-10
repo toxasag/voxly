@@ -707,7 +707,13 @@ export class LeadNotificationQueueService {
         if (!lead) return false;
 
         if (!shouldNotifyLead(lead)) {
-          console.log(`[LeadNotification] Lead ${leadId} skipped: stage is First Contact or missing contacts`);
+          const skipReason =
+            lead.lead_notified_at !== null && lead.lead_notified_at !== undefined
+              ? "already notified"
+              : isFirstContactStage(lead.stage_name)
+                ? `stage is First Contact (${lead.stage_name || "unknown"})`
+                : "missing contacts";
+          console.log(`[LeadNotification] Lead ${leadId} skipped: ${skipReason}`);
           return false;
         }
 

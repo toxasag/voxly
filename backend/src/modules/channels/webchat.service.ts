@@ -1007,8 +1007,40 @@ export class WebchatService {
     }
 
     // 5. Если AI-агент не ответил (нет агента, агент на паузе, ошибка модели, недостаточный баланс) —
-    // отправляем автоответ виджета и ОБЯЗАТЕЛЬНО фиксируем его в CRM в deal_messages.
+    // отправляем автоответ виджета, но только если параллельный запрос только что не отправил живой ответ.
     if (crmResult.dealId) {
+      const hasFreshRealReply = await runWithTenantContext(account.tenantId, async () => {
+        const row = await queryOne<{ id: string }>(
+          `SELECT id FROM deal_messages
+           WHERE tenant_id = $1 AND deal_id = $2
+             AND direction = 'outbound'
+             AND source IN ('ai', 'manager')
+             AND created_at > now() - interval '30 seconds'
+           LIMIT 1`,
+          [account.tenantId, crmResult.dealId],
+        );
+        return row !== null;
+      }).catch(() => false);
+
+      if (hasFreshRealReply) {
+        this.log.info(
+          {
+            outcomeKind: outcome.kind,
+            tenantId: account.tenantId,
+            dealId: crmResult.dealId,
+            channelAccountId: account.id,
+            visitorId: input.visitorId,
+          },
+          `[WebchatService] Suppressing fallback auto-reply because a real reply was already sent in the last 30s`,
+        );
+        return {
+          dealId: crmResult.dealId,
+          contactId: crmResult.contactId,
+          replies: [],
+          status: "replied",
+        };
+      }
+
       this.log.warn(
         {
           outcomeKind: outcome.kind,

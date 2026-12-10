@@ -104,7 +104,7 @@ export interface Tenant {
 // CRM Domain Types
 // ---------------------------------------------------------------------------
 
-export type ContactChannel = "telegram" | "whatsapp" | "max" | "rumax" | "phone" | "email";
+export type ContactChannel = "telegram" | "whatsapp" | "max" | "rumax" | "phone" | "email" | "web_form";
 
 export interface ContactCustomFields {
   [key: string]: string | number;
