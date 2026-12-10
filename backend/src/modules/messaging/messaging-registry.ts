@@ -13,7 +13,7 @@ import { MaxGreenApiAdapter } from "./adapters/max/MaxGreenApiAdapter.js";
 import type { ChannelProfile, CrmPipelineService } from "../crm/crm-pipeline.service.js";
 import type { OutboundSender, OutboundMessage, OutboundSendResult } from "../channels/outbound-registry.js";
 import { resolveOutboundMedia, isMeaningfulCaption } from "../channels/media-resolver.js";
-import { normalizeMaxPhone } from "../channels/max-identity.js";
+import { normalizeMaxPhone, syncMaxContactIdentityFromDialog } from "../channels/max-identity.js";
 import { AgentPipelineService } from "../ai/agent-pipeline.service.js";
 import { mediaEnrichmentService } from "../crm/media/media-enrichment.service.js";
 import {
@@ -262,6 +262,53 @@ export class MessagingRegistry {
             [event.tenantId, msgId, reactionsJson],
           ),
         ).catch(() => {});
+      }
+      return;
+    }
+
+    if (event.eventType === "contact_updated" && event.channel === "max" && event.contactUpdate) {
+      const upd = event.contactUpdate;
+      const cleanUserId = upd.userId?.trim() || "";
+      const cleanChatId = (upd.chatId || event.chatId || "").trim();
+      if ((upd.phone || upd.lastName) && (cleanUserId || cleanChatId)) {
+        await runWithTenantContext(event.tenantId, async () => {
+          const contact = await queryOne<{
+            id: string;
+            first_name: string | null;
+            last_name: string | null;
+            phone: string | null;
+          }>(
+            `SELECT id, first_name, last_name, phone
+             FROM contacts
+             WHERE tenant_id = $1
+               AND deleted_at IS NULL
+               AND (
+                 ($2::text <> '' AND custom_fields->>'max_user_id' = $2)
+                 OR ($3::text <> '' AND (custom_fields->>'max_chat_id' = $3 OR messenger_id = $3))
+               )
+             LIMIT 1`,
+            [event.tenantId, cleanUserId, cleanChatId],
+          );
+          if (!contact) return;
+          const missingPhone = !contact.phone || contact.phone.trim() === "";
+          const missingLastName = (!contact.last_name || contact.last_name.trim() === "") && Boolean(upd.lastName);
+          if (!missingPhone && !missingLastName) return;
+
+          await syncMaxContactIdentityFromDialog({
+            tenantId: event.tenantId,
+            contactId: contact.id,
+            existingContact: contact,
+            dialog: {
+              chatId: cleanChatId || cleanUserId,
+              userId: cleanUserId || null,
+              username: upd.username ?? null,
+              firstName: upd.firstName ?? null,
+              lastName: upd.lastName ?? null,
+              phone: upd.phone ?? null,
+            },
+            selfPhone: upd.selfPhone ?? null,
+          });
+        }).catch(() => {});
       }
       return;
     }

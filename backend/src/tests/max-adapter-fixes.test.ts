@@ -114,6 +114,19 @@ type TestableMaxAdapter = {
   getOrCreateSession: (tenantId: string, channelAccountId: string) => Promise<FakeSession>;
   resolveTargetChatId: (session: FakeSession, recipient: string) => Promise<number | bigint>;
   handleRawFrame: (session: FakeSession, rawData: Buffer) => void;
+  lookupContactInfo: (
+    session: FakeSession,
+    userId: string,
+    forceRefresh?: boolean,
+  ) => Promise<{
+    firstName?: string;
+    lastName?: string;
+    senderName: string;
+    phone?: string;
+    username?: string;
+    link?: string;
+    isBot?: boolean;
+  } | null>;
   uploadAttachment: (
     session: FakeSession,
     att: OutboundAttachment,
@@ -736,5 +749,182 @@ describe("MAX adapter & routing fixes", () => {
     expect(result.ok).toBe(true);
     expect(result.mimeType).toBe("video/mp4");
     expect(result.buffer).toEqual(mp4Bytes);
+  });
+
+  it("lookupContactInfo uses short TTL when phone is missing and picks up numeric phone 79850996780 on retry", async () => {
+    const adapter = new MaxTsAdapter();
+    const internal = adapter as unknown as TestableMaxAdapter;
+    const { session } = createFakeSession("345711686");
+    session.selfPhone = "+79918829870";
+
+    let nowMs = 1_700_000_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+
+    let rpcCount = 0;
+    internal.sendRpc = async (_sess, opcode) => {
+      if (opcode === MaxOpcode.CONTACT_INFO) {
+        rpcCount++;
+        if (rpcCount === 1) {
+          return {
+            contacts: [
+              {
+                id: 165171366,
+                names: [{ firstName: "Евгений", lastName: "", type: "ONEME" }],
+              },
+            ],
+          };
+        }
+        return {
+          contacts: [
+            {
+              id: 165171366,
+              phone: 79850996780,
+              names: [{ firstName: "Евгений", lastName: "", type: "ONEME" }],
+            },
+          ],
+        };
+      }
+      return {};
+    };
+
+    const first = await internal.lookupContactInfo(session, "165171366");
+    expect(first?.firstName).toBe("Евгений");
+    expect(first?.phone).toBeUndefined();
+    expect(rpcCount).toBe(1);
+
+    // Через 4 секунды кэш без телефона должен протухнуть и перезапросить CONTACT_INFO (32)
+    nowMs += 4_000;
+    const second = await internal.lookupContactInfo(session, "165171366");
+    expect(second?.phone).toBe("+79850996780");
+    expect(rpcCount).toBe(2);
+  });
+
+  it("handleRawFrame emits contact_updated on NOTIF_CONTACT (131), NOTIF_CHAT (135) and NOTIF_MARK (130)", async () => {
+    const adapter = new MaxTsAdapter();
+    const internal = adapter as unknown as TestableMaxAdapter;
+    const { session } = createFakeSession("345711686");
+    session.selfPhone = "+79918829870";
+
+    const events: IncomingEvent[] = [];
+    adapter.subscribeToEvents((ev) => events.push(ev));
+
+    // 1. NOTIF_CONTACT (131) с inline-телефоном
+    internal.handleRawFrame(
+      session,
+      packMaxFrame({
+        cmd: MaxCommand.REQUEST,
+        seq: 1,
+        opcode: MaxOpcode.NOTIF_CONTACT,
+        payload: {
+          contact: {
+            id: 165171366,
+            phone: 79850996780,
+            names: [{ firstName: "Евгений", lastName: "", type: "ONEME" }],
+          },
+        },
+      }),
+    );
+
+    await vi.waitFor(() => {
+      expect(events).toHaveLength(1);
+    });
+    expect(events[0]?.eventType).toBe("contact_updated");
+    expect(events[0]?.contactUpdate).toMatchObject({
+      userId: "165171366",
+      chatId: "490960096",
+      firstName: "Евгений",
+      phone: "+79850996780",
+    });
+
+    // 2. NOTIF_CHAT (135) для контакта без закэшированного телефона -> дозапрос CONTACT_INFO (32)
+    session.contacts.delete("165171366");
+    // Сбрасываем contactCache через NOTIF_CONTACT без телефона, затем проверяем NOTIF_CHAT
+    const events2: IncomingEvent[] = [];
+    const adapter2 = new MaxTsAdapter();
+    const internal2 = adapter2 as unknown as TestableMaxAdapter;
+    const { session: session2 } = createFakeSession("345711686");
+    session2.selfPhone = "+79918829870";
+    adapter2.subscribeToEvents((ev) => events2.push(ev));
+
+    internal2.sendRpc = async (_sess, opcode) => {
+      if (opcode === MaxOpcode.CONTACT_INFO) {
+        return {
+          contacts: [
+            {
+              id: 165171366,
+              phone: 79850996780,
+              names: [{ firstName: "Евгений", lastName: "", type: "ONEME" }],
+            },
+          ],
+        };
+      }
+      return {};
+    };
+
+    internal2.handleRawFrame(
+      session2,
+      packMaxFrame({
+        cmd: MaxCommand.REQUEST,
+        seq: 2,
+        opcode: MaxOpcode.NOTIF_CHAT,
+        payload: {
+          chat: {
+            id: 490960096,
+            type: "DIALOG",
+            participants: { "165171366": 1796885626525, "345711686": 1796894137728 },
+          },
+        },
+      }),
+    );
+
+    await vi.waitFor(() => {
+      expect(events2).toHaveLength(1);
+    });
+    expect(session2.chats.has("490960096")).toBe(true);
+    expect(events2[0]?.eventType).toBe("contact_updated");
+    expect(events2[0]?.contactUpdate?.phone).toBe("+79850996780");
+
+    // 3. NOTIF_MARK (130) для третьего адаптера без кэша телефона -> дозапрос CONTACT_INFO (32)
+    const events3: IncomingEvent[] = [];
+    const adapter3 = new MaxTsAdapter();
+    const internal3 = adapter3 as unknown as TestableMaxAdapter;
+    const { session: session3 } = createFakeSession("345711686");
+    session3.selfPhone = "+79918829870";
+    adapter3.subscribeToEvents((ev) => events3.push(ev));
+
+    internal3.sendRpc = async (_sess, opcode) => {
+      if (opcode === MaxOpcode.CONTACT_INFO) {
+        return {
+          contacts: [
+            {
+              id: 165171366,
+              phone: 79850996780,
+              names: [{ firstName: "Евгений", lastName: "", type: "ONEME" }],
+            },
+          ],
+        };
+      }
+      return {};
+    };
+
+    internal3.handleRawFrame(
+      session3,
+      packMaxFrame({
+        cmd: MaxCommand.REQUEST,
+        seq: 3,
+        opcode: MaxOpcode.NOTIF_MARK,
+        payload: { chatId: 490960096 },
+      }),
+    );
+
+    await vi.waitFor(() => {
+      expect(events3).toHaveLength(1);
+    });
+    expect(events3[0]?.eventType).toBe("contact_updated");
+    expect(events3[0]?.contactUpdate).toMatchObject({
+      userId: "165171366",
+      chatId: "490960096",
+      phone: "+79850996780",
+    });
   });
 });
