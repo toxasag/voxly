@@ -960,6 +960,8 @@ export class FinanceService {
   async pnl(tenantId: string, from: string, to: string, tz = "Europe/Moscow"): Promise<PnlDTO> {
     const safeTz = /^[A-Za-z0-9_/+.-]+$/.test(tz) ? tz : "Europe/Moscow";
     return withTenant(tenantId, async (tx) => {
+      // Исключаем технические движения между счетами и начальные остатки, чтобы не искажать ДДС/P&L.
+      const operatingTxFilter = `(t.category_id IS NOT NULL OR COALESCE(t.category_name, '') NOT IN ('Internal transfer', 'Начальный остаток'))`;
       const rows = await tx.query<{
         direction: "income" | "expense";
         category_name: string;
@@ -973,6 +975,7 @@ export class FinanceService {
          FROM transactions t
          LEFT JOIN finance_categories fc ON fc.id = t.category_id AND fc.tenant_id = t.tenant_id
          WHERE t.tenant_id = $1 AND t.deleted_at IS NULL AND t.occurred_at >= $2 AND t.occurred_at <= $3
+           AND ${operatingTxFilter}
          GROUP BY t.direction, COALESCE(NULLIF(BTRIM(t.category_name), ''), fc.name, 'Без категории'), COALESCE(t.is_capitalized_cost, false)`,
         [tenantId, from, to],
       );
@@ -1123,6 +1126,7 @@ export class FinanceService {
            AND t.deleted_at IS NULL
            AND t.occurred_at >= $2
            AND t.occurred_at <= $3
+           AND ${operatingTxFilter}
          GROUP BY 1
          ORDER BY 1 ASC`,
         [tenantId, from, to, safeTz],

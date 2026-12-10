@@ -2431,6 +2431,12 @@
   - `backend/src/tests/warehouse-deal-realization.test.ts`: добавлен unit-тест сценария `СД-2026-9ECE85` (`allow_negative_stock = true` и `false`).
 - **Осталось:** Задеплоить актуальный `master` на VPS (`150.241.98.135`), чтобы фикс `consumeDealItemsInTx` попал в `getvoxly-backend-1`.
 
+### 2026-12-10 — Исключение `Internal transfer` и `Начальный остаток` из P&L и отчёта по месяцам
+- **Первопричина:** В `FinanceService.pnl()` (`backend/src/modules/finance/finance.service.ts`) оба SQL-запроса (разбивка по категориям и помесячная агрегация `monthly`) включали технические транзакции `Internal transfer` (создаются парами `expense`/`income` в `transfer()`) и `Начальный остаток` (`category_id IS NULL`), что завышало обороты доходов/расходов и занижало рентабельность.
+- **Что изменено:**
+  - `backend/src/modules/finance/finance.service.ts`: в `pnl()` добавлен фильтр `(t.category_id IS NOT NULL OR COALESCE(t.category_name, '') NOT IN ('Internal transfer', 'Начальный остаток'))` для категорий и `monthly`.
+  - `backend/src/tests/finance-pnl-transfers.test.ts`: добавлен unit-тест проверки фильтрации.
+
 ### 2026-12-03 — Глобальный фикс имён клиентов, рода, языка, цикла телефона и защиты от троллей в AI-агентах
 - **Первопричина:** Аудит 252 AI-диалогов на всех порталах выявил: (1) эвристика `я|это <слово>` в `identity-resolution.ts` сохраняла слова из фраз (`Около`, `Больше`, `Живу`, `Сама`, `Ем`, `Вроде`) в `contacts.first_name`, а `agent-pipeline.service.ts` заставлял бота к ним обращаться; (2) в шаблоне `<director_system_prompt>` захардкожен мужской род («открыл прайс»); (3) у модели не было счётчика попыток/отказа по телефону; (4) `language-detector.ts` путал латинскую раскладку (`ghbdtn`) с `en`, перебивал явный запрос смены языка (`speak in Russian`) и не ловил казахский без спецбукв / индонезийский; (5) не было серверного отсечения затяжного троллинга и смены роли (`POZOVI MATILDY`).
 - **Что изменено:**
