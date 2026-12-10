@@ -459,6 +459,7 @@ export const ContactCard = memo(function ContactCard({
             contact.messengerName === "Макс" ||
             contact.messengerId ||
             contact.customFields?.max_chat_id ||
+            contact.customFields?.max_user_id ||
             contact.socials.some((s) => s.kind === "max") ||
             enrichmentData?.channels?.max?.exists,
         );
@@ -533,9 +534,13 @@ export const ContactCard = memo(function ContactCard({
               >
                 <span className="font-semibold">Макс:</span>
                 <span>
-                  {contact.messengerName ||
-                    contact.socials.find((s) => s.kind === "max")?.value ||
-                    (contact.customFields?.max_chat_id ? `ID: ${contact.customFields.max_chat_id}` : null) ||
+                  {contact.socials.find((s) => s.kind === "max")?.value ||
+                    (enrichmentData?.channels?.max?.username
+                      ? `@${enrichmentData.channels.max.username.replace(/^@/, "")}`
+                      : null) ||
+                    (contact.messengerName && contact.messengerName !== "Макс"
+                      ? contact.messengerName
+                      : null) ||
                     (hasMax ? "Активен" : "Не найден")}
                 </span>
               </div>
@@ -605,7 +610,11 @@ export const ContactCard = memo(function ContactCard({
           label="Мессенджер"
           value={contact.messengerName || contact.channel || "Не указан"}
           display={
-            contact.channel === "max" || contact.messengerName === "Макс" || contact.messengerId || contact.customFields?.max_chat_id ? (
+            contact.channel === "max" ||
+            contact.messengerName === "Макс" ||
+            contact.messengerId ||
+            contact.customFields?.max_chat_id ||
+            contact.customFields?.max_user_id ? (
               <TagPill color="violet" className="gap-1">
                 <MessageCircle className="h-3 w-3" />
                 Макс

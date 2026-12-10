@@ -73,7 +73,13 @@ export function resolveLeadSource(data: {
   if (metaChannel === "max" || metaChannel === "rumax") {
     return "max";
   }
-  if (metaChannel === "webchat" || metaChannel === "site_widget" || metaChannel === "widget") {
+  if (
+    metaChannel === "webchat" ||
+    metaChannel === "site_widget" ||
+    metaChannel === "widget" ||
+    metaChannel === "site" ||
+    metaChannel === "web_form"
+  ) {
     return "site_widget";
   }
 
@@ -86,7 +92,7 @@ export function resolveLeadSource(data: {
   const ch = String(data.contactChannel || "").toLowerCase();
   if (ch === "whatsapp") return "whatsapp";
   if (ch === "rumax" || ch === "max") return "max";
-  if (ch === "webchat") return "site_widget";
+  if (ch === "webchat" || ch === "web_form" || ch === "site") return "site_widget";
   if (ch === "telegram") {
     return isBot ? "telegram_bot" : "telegram_personal";
   }

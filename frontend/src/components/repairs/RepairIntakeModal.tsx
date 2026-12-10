@@ -30,12 +30,14 @@ import {
   useSearchEquipmentBySerial,
   type CreateBatchRepairPayload,
   type EquipmentIntakeItem,
+  type EquipmentSearchSerialResultDTO,
   type ServiceDictionariesDTO,
 } from "@/lib/api/use-repairs";
 import { Sheet, SheetHeader, SheetContent } from "@/components/ui/sheet";
 import { ConfirmDialog } from "@/components/shared/ConfirmDialog";
 import { toast } from "sonner";
 import type { RepairTicket } from "@/lib/repairs/repairs.types";
+import { formatPhone } from "@/lib/utils/phone";
 import { RepairClientSection } from "./RepairClientSection";
 import { DictionarySelectField } from "./DictionarySelectField";
 import { EquipmentRepairHistorySheet } from "./EquipmentRepairHistorySheet";
@@ -121,6 +123,7 @@ interface EquipmentCardProps {
   onChange: (updated: EquipmentCardItem) => void;
   dictionaries: ServiceDictionariesDTO;
   onOpenHistory: (serial: string) => void;
+  onCustomerFound?: (customer: NonNullable<EquipmentSearchSerialResultDTO["customer"]>, serial: string) => void;
   errors?: Record<string, string>;
 }
 
@@ -133,10 +136,12 @@ function EquipmentCard({
   onChange,
   dictionaries,
   onOpenHistory,
+  onCustomerFound,
   errors = {},
 }: EquipmentCardProps) {
   // Интеллектуальный поиск оборудования по серийному номеру с дебаунсом 300мс
   const [debouncedSerial, setDebouncedSerial] = useState(item.equipment_serial);
+  const lastAppliedCustomerSerialRef = useRef<string>("");
 
   useEffect(() => {
     const handler = setTimeout(() => {
@@ -168,13 +173,31 @@ function EquipmentCard({
     }
   }, [searchResult, item, onChange]);
 
+  // Автоподстановка последнего клиента при нахождении устройства по серийному номеру
+  useEffect(() => {
+    if (debouncedSerial.length < 3) {
+      lastAppliedCustomerSerialRef.current = "";
+      return;
+    }
+    if (
+      searchResult?.found &&
+      searchResult.customer &&
+      lastAppliedCustomerSerialRef.current !== debouncedSerial
+    ) {
+      lastAppliedCustomerSerialRef.current = debouncedSerial;
+      onCustomerFound?.(searchResult.customer, debouncedSerial);
+    }
+  }, [debouncedSerial, searchResult, onCustomerFound]);
+
   // Находим id выбранного бренда для каскадной фильтрации моделей
   const selectedBrandId = useMemo(() => {
     if (!item.equipment_brand) return undefined;
-    const found = dictionaries.brands.find(
-      (b) => b.name.toLowerCase() === item.equipment_brand.trim().toLowerCase(),
-    );
-    return found?.id;
+    const target = item.equipment_brand.trim().toLowerCase();
+    const found = dictionaries.brands.find((b) => {
+      const label = typeof b === "string" ? b : b?.name ?? "";
+      return label.trim().toLowerCase() === target;
+    });
+    return typeof found === "object" && found !== null ? found.id : undefined;
   }, [dictionaries.brands, item.equipment_brand]);
 
   return (
@@ -760,6 +783,53 @@ export function RepairIntakeModal({
 
   const serialHistorySearch = useSearchEquipmentBySerial(historySerial);
 
+  const handleSerialCustomerFound = useCallback(
+    (customer: NonNullable<EquipmentSearchSerialResultDTO["customer"]>) => {
+      const currentId = form.getValues("customer_id")?.trim() ?? "";
+      const currentName = form.getValues("customer_name")?.trim() ?? "";
+      const currentPhoneDigits = (form.getValues("customer_phone") ?? "").replace(/\D/g, "");
+
+      // Не перезаписываем клиента, если он уже выбран или введён вручную
+      if (currentId || currentName || currentPhoneDigits.length >= 6) {
+        return;
+      }
+
+      if (customer.id) {
+        form.setValue("customer_id", customer.id, { shouldDirty: true });
+      }
+      if (customer.name?.trim()) {
+        form.setValue("customer_name", customer.name.trim(), { shouldValidate: true, shouldDirty: true });
+      }
+      if (customer.phone?.trim()) {
+        form.setValue("customer_phone", formatPhone(customer.phone), { shouldValidate: true, shouldDirty: true });
+      }
+      if (customer.email?.trim() && !form.getValues("customer_email")?.trim()) {
+        form.setValue("customer_email", customer.email.trim(), { shouldDirty: true });
+      }
+      if (customer.company && !form.getValues("company_name")?.trim()) {
+        form.setValue("is_company", true, { shouldValidate: true, shouldDirty: true });
+        form.setValue("company_id", customer.company.id, { shouldDirty: true });
+        form.setValue("company_name", customer.company.name, { shouldValidate: true, shouldDirty: true });
+        if (customer.company.inn) {
+          form.setValue("company_inn", customer.company.inn, { shouldDirty: true });
+        }
+        if (customer.company.ogrn) {
+          form.setValue("company_ogrn", customer.company.ogrn, { shouldDirty: true });
+        }
+        if (customer.company.bik) {
+          form.setValue("company_bik", customer.company.bik, { shouldDirty: true });
+        }
+        if (customer.company.accountNumber) {
+          form.setValue("company_account_number", customer.company.accountNumber, { shouldDirty: true });
+        }
+        if (customer.company.legalAddress) {
+          form.setValue("company_legal_address", customer.company.legalAddress, { shouldDirty: true });
+        }
+      }
+    },
+    [form],
+  );
+
   const handleSubmit = useCallback(
     async (e?: React.FormEvent) => {
       if (e) {
@@ -981,6 +1051,7 @@ export function RepairIntakeModal({
                       setHistorySerial(serial);
                       setIsHistorySheetOpen(true);
                     }}
+                    onCustomerFound={handleSerialCustomerFound}
                     errors={equipmentErrors[eq.id]}
                   />
                 ))}
@@ -1133,6 +1204,7 @@ export function RepairIntakeModal({
         }}
         equipment={serialHistorySearch.data?.equipment ?? null}
         history={serialHistorySearch.data?.history ?? []}
+        isLoading={serialHistorySearch.isLoading || serialHistorySearch.isFetching}
       />
 
       {/* Подтверждение выхода при несохранённых данных */}

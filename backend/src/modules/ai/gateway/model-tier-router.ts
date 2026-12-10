@@ -75,18 +75,8 @@ export const MODEL_PROFILES_CATALOG: Record<string, ModelProfile> = {
     costInPer1k: 10,
     costOutPer1k: 40,
   },
-  "gemini-2.5-flash": {
-    id: "gemini-2.5-flash",
-    provider: "gemini",
-    tier: "FAST_CHEAP",
-    limits: { rpm: 30, tpm: 250_000, rpd: 5000, maxContext: 1_000_000 },
-    fallbackModelId: "gemini-flash-lite-latest",
-    priority: 35,
-    costInPer1k: 10,
-    costOutPer1k: 40,
-  },
 
-  // --- TIER: FAST_CHEAP (NoirLight / Chinese Providers) ---
+  // --- TIER: FAST_CHEAP (NoirLight / Custom Providers — проверенные живые модели) ---
   "qwen-plus-latest": {
     id: "qwen-plus-latest",
     provider: "custom",
@@ -102,7 +92,7 @@ export const MODEL_PROFILES_CATALOG: Record<string, ModelProfile> = {
     provider: "custom",
     tier: "FAST_CHEAP",
     limits: { rpm: 60, tpm: 200_000, maxContext: 128_000 },
-    fallbackModelId: "step-3.5-flash",
+    fallbackModelId: "qwen-plus-latest",
     priority: 9,
     costInPer1k: 5,
     costOutPer1k: 20,
@@ -127,155 +117,35 @@ export const MODEL_PROFILES_CATALOG: Record<string, ModelProfile> = {
     costInPer1k: 5,
     costOutPer1k: 20,
   },
-  "step-3.5-flash": {
-    id: "step-3.5-flash",
+  "qwen3.6-27b": {
+    id: "qwen3.6-27b",
     provider: "custom",
     tier: "FAST_CHEAP",
     limits: { rpm: 60, tpm: 200_000, maxContext: 128_000 },
-    fallbackModelId: "qwen-plus-latest",
-    priority: 9,
+    fallbackModelId: "qwen-plus",
+    priority: 12,
     costInPer1k: 5,
     costOutPer1k: 20,
   },
-  "step-3.7-flash": {
-    id: "step-3.7-flash",
+  "glm-5.3-flash-cc": {
+    id: "glm-5.3-flash-cc",
     provider: "custom",
     tier: "FAST_CHEAP",
     limits: { rpm: 60, tpm: 200_000, maxContext: 128_000 },
-    fallbackModelId: "step-3.5-flash",
-    priority: 10,
+    fallbackModelId: "qwen-plus",
+    priority: 13,
     costInPer1k: 5,
     costOutPer1k: 20,
   },
-  "deepseek-v4-flash": {
-    id: "deepseek-v4-flash",
+  "deepseek-v3.2-guiji-cc": {
+    id: "deepseek-v3.2-guiji-cc",
     provider: "custom",
     tier: "FAST_CHEAP",
     limits: { rpm: 60, tpm: 200_000, maxContext: 128_000 },
-    fallbackModelId: "qwen-plus-latest",
-    priority: 9,
-    costInPer1k: 5,
-    costOutPer1k: 20,
-  },
-  "deepseek-v4.1-flash": {
-    id: "deepseek-v4.1-flash",
-    provider: "custom",
-    tier: "FAST_CHEAP",
-    limits: { rpm: 60, tpm: 200_000, maxContext: 128_000 },
-    fallbackModelId: "deepseek-v4-flash",
-    priority: 10,
-    costInPer1k: 5,
-    costOutPer1k: 20,
-  },
-  "deepseek-v4-284b": {
-    id: "deepseek-v4-284b",
-    provider: "custom",
-    tier: "REASONING_HEAVY",
-    limits: { rpm: 30, tpm: 100_000, maxContext: 128_000 },
-    fallbackModelId: "deepseek-v4.1-flash",
-    priority: 11,
-    costInPer1k: 15,
-    costOutPer1k: 45,
-  },
-  "glm-5.3-flash": {
-    id: "glm-5.3-flash",
-    provider: "custom",
-    tier: "FAST_CHEAP",
-    limits: { rpm: 60, tpm: 200_000, maxContext: 128_000 },
-    fallbackModelId: "qwen-plus-latest",
-    priority: 11,
-    costInPer1k: 5,
-    costOutPer1k: 20,
-  },
-  "agnes-3.0-flash": {
-    id: "agnes-3.0-flash",
-    provider: "custom",
-    tier: "FAST_CHEAP",
-    limits: { rpm: 60, tpm: 200_000, maxContext: 128_000 },
-    fallbackModelId: "qwen-plus-latest",
-    priority: 11,
-    costInPer1k: 5,
-    costOutPer1k: 20,
-  },
-  "glm-4-flash": {
-    id: "glm-4-flash",
-    provider: "custom",
-    tier: "FAST_CHEAP",
-    limits: { rpm: 60, tpm: 200_000, maxContext: 128_000 },
-    fallbackModelId: "qwen-omni-plus",
+    fallbackModelId: "qwen-plus",
     priority: 14,
     costInPer1k: 5,
     costOutPer1k: 20,
-  },
-  "qwen-omni-plus": {
-    id: "qwen-omni-plus",
-    provider: "custom",
-    tier: "FAST_CHEAP",
-    limits: { rpm: 60, tpm: 200_000, maxContext: 128_000 },
-    fallbackModelId: "gemini-3.5-flash-lite",
-    priority: 16,
-    costInPer1k: 10,
-    costOutPer1k: 30,
-  },
-  "qwen-omni-flash": {
-    id: "qwen-omni-flash",
-    provider: "custom",
-    tier: "FAST_CHEAP",
-    limits: { rpm: 60, tpm: 200_000, maxContext: 128_000 },
-    fallbackModelId: "agnes-3.0-flash",
-    priority: 17,
-    costInPer1k: 5,
-    costOutPer1k: 20,
-  },
-  "laguna": {
-    id: "laguna",
-    provider: "custom",
-    tier: "FAST_CHEAP",
-    limits: { rpm: 60, tpm: 200_000, maxContext: 128_000 },
-    fallbackModelId: "agnes-3.0-flash",
-    priority: 18,
-    costInPer1k: 5,
-    costOutPer1k: 20,
-  },
-  "glm-4.5": {
-    id: "glm-4.5",
-    provider: "custom",
-    tier: "FAST_CHEAP",
-    limits: { rpm: 60, tpm: 200_000, maxContext: 128_000 },
-    fallbackModelId: "qwen3.8-27b",
-    priority: 8,
-    costInPer1k: 5,
-    costOutPer1k: 20,
-  },
-  "qwen3.8-27b": {
-    id: "qwen3.8-27b",
-    provider: "custom",
-    tier: "FAST_CHEAP",
-    limits: { rpm: 60, tpm: 200_000, maxContext: 128_000 },
-    fallbackModelId: "glm-4.5",
-    priority: 8,
-    costInPer1k: 5,
-    costOutPer1k: 20,
-  },
-  "nemotron-super": {
-    id: "nemotron-super",
-    provider: "custom",
-    tier: "REASONING_HEAVY",
-    limits: { rpm: 30, tpm: 100_000, maxContext: 128_000 },
-    fallbackModelId: "glm-4.5",
-    priority: 12,
-    costInPer1k: 10,
-    costOutPer1k: 30,
-  },
-  "glm-5.3": {
-    id: "glm-5.3",
-    provider: "custom",
-    tier: "REASONING_HEAVY",
-    limits: { rpm: 30, tpm: 100_000, maxContext: 128_000 },
-    fallbackModelId: "glm-4.5",
-    priority: 12,
-    costInPer1k: 10,
-    costOutPer1k: 30,
   },
 
   // --- TIER: REASONING_HEAVY ---
@@ -343,47 +213,31 @@ export const HIERARCHICAL_FALLBACK_MATRIX: Record<string, string[]> = {
   "claude-opus-4": ["gpt-4o", "claude-sonnet-4", "gpt-4o-mini"],
 
   // Fast & Cheap -> Resilient Cross-Provider Fallbacks
-  "gemini-3.8-flash": ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-flash-lite-latest", "gemini-3.1-flash-lite", "agnes-3.0-flash", "glm-4-flash", "gpt-4o-mini"],
-  "gemini-3.5-flash": ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-flash-lite-latest", "gemini-3.1-flash-lite", "agnes-3.0-flash", "glm-4-flash", "gpt-4o-mini"],
-  "gemini-3.5-flash-lite": ["gemini-3.5-flash", "gemini-3.8-flash", "gemini-flash-lite-latest", "gemini-3.1-flash-lite", "agnes-3.0-flash", "glm-4-flash", "gpt-4o-mini"],
-  "gemini-2.5-flash": ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.5-flash", "agnes-3.0-flash", "glm-4-flash"],
-  "gemini-2.5-flash-lite": ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.8-flash", "agnes-3.0-flash", "glm-4-flash"],
-  "free/gemini-3.8-flash": ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.5-flash", "agnes-3.0-flash"],
-  "free/gemini-3.1-pro": ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-2.5-pro", "agnes-3.0-flash"],
-  "gemini-flash-lite-latest": ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.8-flash", "agnes-3.0-flash", "glm-4-flash"],
-  "gemini-3.1-flash-lite": ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.8-flash", "agnes-3.0-flash", "glm-4-flash"],
-  "gpt-4o-mini": ["gemini-3.5-flash-lite", "gemini-3.8-flash", "agnes-3.0-flash", "glm-4-flash", "deepseek-v3"],
-  "deepseek-v3": ["gpt-4o-mini", "gemini-3.5-flash-lite", "agnes-3.0-flash", "glm-4-flash"],
+  "gemini-3.8-flash": ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-flash-lite-latest", "gemini-3.1-flash-lite", "qwen-plus", "qwen-plus-latest"],
+  "gemini-3.5-flash": ["gemini-3.5-flash-lite", "gemini-flash-lite-latest", "gemini-3.1-flash-lite", "qwen-plus", "qwen-plus-latest", "gemini-3.8-flash"],
+  "gemini-3.5-flash-lite": ["gemini-3.5-flash", "gemini-flash-lite-latest", "gemini-3.1-flash-lite", "qwen-plus", "qwen-plus-latest", "gemini-3.8-flash"],
+  "gemini-2.5-flash": ["gemini-3.5-flash-lite", "gemini-3.5-flash", "qwen-plus", "qwen-plus-latest", "gemini-3.8-flash"],
+  "gemini-2.5-flash-lite": ["gemini-3.5-flash-lite", "gemini-3.5-flash", "qwen-plus", "qwen-plus-latest", "gemini-3.8-flash"],
+  "free/gemini-3.8-flash": ["gemini-3.5-flash-lite", "gemini-3.5-flash", "qwen-plus", "gemini-3.8-flash"],
+  "free/gemini-3.1-pro": ["gemini-3.5-flash-lite", "gemini-2.5-pro", "qwen-max", "qwen-plus"],
+  "gemini-flash-lite-latest": ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.1-flash-lite", "qwen-plus", "qwen-plus-latest", "gemini-3.8-flash"],
+  "gemini-3.1-flash-lite": ["gemini-3.5-flash-lite", "gemini-3.5-flash", "qwen-plus", "qwen-plus-latest", "gemini-3.8-flash"],
+  "gpt-4o-mini": ["gemini-3.5-flash-lite", "gemini-3.8-flash", "qwen-plus", "qwen-plus-latest"],
+  "deepseek-v3": ["gpt-4o-mini", "gemini-3.5-flash-lite", "qwen-plus", "qwen-plus-latest"],
 
-  // NoirLight / Custom Chinese Models Fallbacks
-  "qwen-plus-latest": ["qwen-plus", "step-3.5-flash", "deepseek-v4-flash", "gemini-3.5-flash-lite", "gemini-3.5-flash"],
-  "qwen-plus": ["qwen-plus-latest", "step-3.5-flash", "deepseek-v4-flash", "gemini-3.5-flash-lite", "gemini-3.5-flash"],
-  "qwen-max": ["qwen-plus-latest", "qwen-plus", "deepseek-v4-flash", "gemini-3.5-flash"],
-  "step-3.5-flash": ["qwen-plus-latest", "qwen-plus", "deepseek-v4-flash", "gemini-3.5-flash-lite"],
-  "step-3.7-flash": ["step-3.5-flash", "qwen-plus-latest", "qwen-plus", "gemini-3.5-flash-lite"],
-  "deepseek-v4-flash": ["qwen-plus-latest", "qwen-plus", "gemini-3.5-flash-lite"],
-  "deepseek-v4.1-flash": ["deepseek-v4-flash", "qwen-plus-latest", "qwen-plus", "gemini-3.5-flash-lite"],
-  "deepseek-v4-284b": ["deepseek-v4-flash", "qwen-max", "gemini-3.5-flash", "gemini-3.5-flash-lite"],
-  "glm-5.3-flash": ["qwen-plus-latest", "qwen-plus", "gemini-3.5-flash-lite"],
-  "glm-4.5": ["qwen-plus-latest", "gemini-3.5-flash", "gemini-3.5-flash-lite", "glm-4-flash"],
-  "qwen3.8-27b": ["qwen-plus-latest", "qwen-plus", "gemini-3.5-flash", "gemini-3.5-flash-lite"],
-  "glm-5.3": ["gemini-2.5-pro", "gemini-3.5-flash", "gemini-3.5-flash-lite"],
-  "qwen-omni-plus": ["glm-4-flash", "qwen-plus-latest", "gemini-3.5-flash", "gemini-3.5-flash-lite"],
-  "nemotron-super": ["gemini-3.5-flash", "gemini-3.5-flash-lite", "qwen-plus-latest"],
-  "agnes-3.0-flash": ["qwen-plus-latest", "qwen-plus", "step-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.5-flash"],
-  "glm-4-flash": ["qwen-plus-latest", "gemini-3.5-flash-lite", "gemini-3.5-flash"],
-  "qwen-omni-flash": ["qwen-plus-latest", "gemini-3.5-flash-lite", "gemini-3.5-flash"],
-  "laguna": ["qwen-plus-latest", "gemini-3.5-flash-lite"],
-  "muse": ["qwen-plus-latest", "gemini-3.5-flash-lite"],
-  "llama": ["qwen-plus-latest", "gemini-3.5-flash-lite"],
-  "deepseek": ["qwen-plus-latest", "gemini-3.5-flash-lite"],
-  "kimi-k3": ["qwen-plus-latest", "gemini-3.5-flash-lite"],
-  "kimi-k3.1-pro": ["qwen-plus-latest", "gemini-3.5-flash-lite"],
+  // NoirLight / Custom Models Fallbacks (только живые проверенные модели)
+  "qwen-plus": ["qwen-plus-latest", "gemini-3.5-flash-lite", "gemini-3.5-flash", "qwen3.6-27b", "qwen-max"],
+  "qwen-plus-latest": ["qwen-plus", "gemini-3.5-flash-lite", "gemini-3.5-flash", "qwen3.6-27b", "qwen-max"],
+  "qwen3.6-27b": ["qwen-plus", "qwen-plus-latest", "gemini-3.5-flash-lite", "gemini-3.5-flash"],
+  "qwen-max": ["qwen-plus", "qwen-plus-latest", "gemini-3.5-flash", "gemini-3.5-flash-lite"],
+  "qwen-long": ["qwen-plus", "qwen-plus-latest", "gemini-3.5-flash-lite"],
+  "glm-5.3-flash-cc": ["qwen-plus", "qwen-plus-latest", "gemini-3.5-flash-lite"],
+  "deepseek-v3.2-guiji-cc": ["qwen-plus", "qwen-plus-latest", "gemini-3.5-flash-lite"],
 };
 
 export class ModelTierRouter {
   /**
-   * Нормализация названия модели (удаление префиксов models/, google/, openrouter/).
+   * Нормализация названия модели (удаление префиксов models/, google/, openrouter/ и маппинг устаревших 404-алиасов).
    */
   normalizeModelId(rawModel: string): string {
     let clean = rawModel.trim();
@@ -392,7 +246,24 @@ export class ModelTierRouter {
     if (clean.startsWith("google/")) clean = clean.replace(/^google\//, "");
     if (clean.startsWith("gemini/")) clean = clean.replace(/^gemini\//, "");
     const lower = clean.toLowerCase();
-    if (lower === "agnes-3.0-flash") return "qwen-plus-latest";
+    if (lower === "qwen3.8-27b") return "qwen3.6-27b";
+    if (lower === "glm-5.3-flash") return "glm-5.3-flash-cc";
+    if (
+      lower === "agnes-3.0-flash" ||
+      lower === "step-3.5-flash" ||
+      lower === "step-3.7-flash" ||
+      lower === "deepseek-v4-flash" ||
+      lower === "deepseek-v4.1-flash" ||
+      lower === "glm-4.5" ||
+      lower === "glm-4-flash" ||
+      lower === "qwen-omni-plus" ||
+      lower === "qwen-omni-flash" ||
+      lower === "laguna"
+    ) {
+      return "qwen-plus-latest";
+    }
+    if (lower === "gemini-2.5-flash") return "gemini-3.5-flash";
+    if (lower === "gemini-2.5-flash-lite") return "gemini-3.5-flash-lite";
     return lower;
   }
 
@@ -409,7 +280,7 @@ export class ModelTierRouter {
     if (url.includes("api.openai.com") || norm.startsWith("gpt-") || norm.startsWith("o1-") || norm.startsWith("o3-")) {
       return "openai";
     }
-    if (url.includes("api.deepseek.com") || (norm.includes("deepseek") && !url.includes("noirlight") && !norm.includes("v4"))) {
+    if (url.includes("api.deepseek.com") || (norm.includes("deepseek") && !url.includes("noirlight") && !norm.includes("v4") && !norm.endsWith("-cc"))) {
       return "deepseek";
     }
     if (url.includes("api.anthropic.com") || norm.includes("claude")) {
@@ -492,7 +363,8 @@ export class ModelTierRouter {
       }
     }
 
-    return chain;
+    const maxChainLen = Math.max(matrixFallbacks.length, 6);
+    return chain.slice(0, maxChainLen);
   }
 }
 

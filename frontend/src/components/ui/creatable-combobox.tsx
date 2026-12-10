@@ -29,6 +29,7 @@ export function CreatableCombobox({
 }: CreatableComboboxProps) {
   const [isOpen, setIsOpen] = useState(false);
   const [query, setQuery] = useState("");
+  const [isSearching, setIsSearching] = useState(false);
   const [isCreating, setIsCreating] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -36,6 +37,7 @@ export function CreatableCombobox({
   // Sync internal query with external value when dropdown is closed
   useEffect(() => {
     if (!isOpen) {
+      setIsSearching(false);
       setQuery(value || "");
     }
   }, [value, isOpen]);
@@ -45,6 +47,7 @@ export function CreatableCombobox({
     const handleClickOutside = (event: MouseEvent) => {
       if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
         setIsOpen(false);
+        setIsSearching(false);
         // Reset query back to selected value if user didn't pick anything
         setQuery(value || "");
       }
@@ -58,10 +61,11 @@ export function CreatableCombobox({
     };
   }, [isOpen, value]);
 
-  // Filter options based on query
+  // Show all options on open until user starts typing a new search query
   const filteredOptions = useMemo(() => {
+    if (!isSearching) return options;
     return options.filter((opt) => matchesSearchTokens(query, [opt]));
-  }, [options, query]);
+  }, [options, query, isSearching]);
 
   // Check if query exactly matches an existing option
   const exactMatch = useMemo(() => {
@@ -70,12 +74,13 @@ export function CreatableCombobox({
   }, [options, query]);
 
   const canCreate = Boolean(
-    onCreateOption && query.trim().length > 0 && !exactMatch,
+    onCreateOption && isSearching && query.trim().length > 0 && !exactMatch,
   );
 
   const handleSelect = (selected: string) => {
     onChange(selected);
     setQuery(selected);
+    setIsSearching(false);
     setIsOpen(false);
   };
 
@@ -107,12 +112,14 @@ export function CreatableCombobox({
     e.stopPropagation();
     onChange("");
     setQuery("");
+    setIsSearching(false);
     inputRef.current?.focus();
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === "Escape") {
       setIsOpen(false);
+      setIsSearching(false);
       setQuery(value || "");
     } else if (e.key === "Enter") {
       e.preventDefault();
@@ -136,11 +143,15 @@ export function CreatableCombobox({
           autoFocus={autoFocus}
           value={query}
           onChange={(e) => {
+            setIsSearching(true);
             setQuery(e.target.value);
             if (!isOpen) setIsOpen(true);
           }}
           onFocus={() => {
-            if (!disabled) setIsOpen(true);
+            if (!disabled) {
+              setIsSearching(false);
+              setIsOpen(true);
+            }
           }}
           placeholder={placeholder}
           onKeyDown={handleKeyDown}
@@ -169,7 +180,10 @@ export function CreatableCombobox({
             disabled={disabled}
             onClick={() => {
               if (!disabled) {
-                setIsOpen((prev) => !prev);
+                setIsOpen((prev) => {
+                  if (!prev) setIsSearching(false);
+                  return !prev;
+                });
                 inputRef.current?.focus();
               }
             }}

@@ -84,6 +84,12 @@ describe("identity-resolution - extractNameFromText", () => {
     expect(extractNameFromText("я тестер")).toBeNull();
     expect(extractNameFromText("я разработчик")).toBeNull();
     expect(extractNameFromText("Здравствуйте! Мой номер +79150946944. Подскажите, какие есть аппараты для тела?")).toBeNull();
+    expect(extractNameFromText("Я живу в городе Дивногорске Красноярского края")).toBeNull();
+    expect(extractNameFromText("Я сама точно незнаю и где взять полный список долгов?")).toBeNull();
+    expect(extractNameFromText("Это вроде точечной стимуляции?")).toBeNull();
+    expect(extractNameFromText("я ем")).toBeNull();
+    expect(extractNameFromText("Около 500 тыс")).toBeNull();
+    expect(extractNameFromText("Больше 700.000")).toBeNull();
   });
 
   it("извлекает имя из инвертированных фраз («[Имя] я, ...» и «[Имя], [номер]»)", () => {
@@ -145,6 +151,10 @@ describe("identity-resolution - isPlaceholderName", () => {
     expect(isPlaceholderName("Отладчик", "")).toBe(true);
     expect(isPlaceholderName("Тестер", "")).toBe(true);
     expect(isPlaceholderName("noname", "")).toBe(true);
+    expect(isPlaceholderName("Еже", "Написал")).toBe(true);
+    expect(isPlaceholderName("Дрлг", "")).toBe(true);
+    expect(isPlaceholderName("Через", "")).toBe(true);
+    expect(isPlaceholderName("Нет", "")).toBe(true);
     expect(isPlaceholderName("", "")).toBe(true);
   });
 

@@ -7,7 +7,7 @@ const mockTxQuery = vi.fn();
 const mockTxQueryOne = vi.fn();
 const mockTxQueryOneOrThrow = vi.fn();
 
-vi.mock("../../../db/client.js", () => ({
+vi.mock("../db/client.js", () => ({
   query: (...args: unknown[]) => mockQuery(...args),
   queryOne: (...args: unknown[]) => mockQueryOne(...args),
   runWithPlatformScope: (fn: () => Promise<unknown>) => fn(),
@@ -19,39 +19,40 @@ vi.mock("../../../db/client.js", () => ({
     }),
 }));
 
-vi.mock("../../../plugins/errorHandler.js", () => ({
+vi.mock("../plugins/errorHandler.js", () => ({
   NotFoundError: class extends Error {},
   ValidationError: class extends Error {},
   UnprocessableEntityError: class extends Error {},
+  AppError: class extends Error {},
 }));
 
-vi.mock("../leads/lead-notification.queue.js", () => ({
+vi.mock("../modules/crm/leads/lead-notification.queue.js", () => ({
   leadNotificationQueue: {
     checkAndTriggerNotification: vi.fn(),
   },
 }));
 
-vi.mock("../../notifications/notification.queue.js", () => ({
+vi.mock("../modules/notifications/notification.queue.js", () => ({
   notificationQueue: {},
 }));
 
-vi.mock("../../analytics/conversion-dispatcher.service.js", () => ({
+vi.mock("../modules/analytics/conversion-dispatcher.service.js", () => ({
   conversionDispatcher: {},
 }));
 
-vi.mock("../contacts/contact-activity.service.js", () => ({
+vi.mock("../modules/crm/contacts/contact-activity.service.js", () => ({
   ContactActivityService: class {},
 }));
 
-vi.mock("../translation/message-translation.service.js", () => ({
+vi.mock("../modules/translation/message-translation.service.js", () => ({
   messageTranslationService: {},
 }));
 
-vi.mock("../chat/chat-events.js", () => ({
+vi.mock("../modules/crm/chat/chat-events.js", () => ({
   chatEventBus: {},
 }));
 
-vi.mock("../../warehouse/warehouse.service.js", () => ({
+vi.mock("../modules/warehouse/warehouse.service.js", () => ({
   warehouseService: {
     consumeDealItemsInTx: vi.fn().mockResolvedValue([]),
   },
@@ -72,9 +73,8 @@ describe("DealsService.syncDealCompletionFromRepairs", () => {
   });
 
   it("does not transition if deal has 2 repair orders and only 1 is completed and paid", async () => {
-    // 1. Stats query: 2 total, 1 completed & paid
-    mockQueryOne.mockResolvedValueOnce({
-      total_orders: "2",
+    mockTxQueryOne.mockResolvedValueOnce({
+      active_orders: "2",
       completed_paid_orders: "1",
     });
 
@@ -86,8 +86,8 @@ describe("DealsService.syncDealCompletionFromRepairs", () => {
   });
 
   it("does not transition if deal has no repair orders", async () => {
-    mockQueryOne.mockResolvedValueOnce({
-      total_orders: "0",
+    mockTxQueryOne.mockResolvedValueOnce({
+      active_orders: "0",
       completed_paid_orders: "0",
     });
 
@@ -99,14 +99,12 @@ describe("DealsService.syncDealCompletionFromRepairs", () => {
   });
 
   it("does not transition if deal is already won", async () => {
-    // All 2 orders issued & paid
-    mockQueryOne.mockResolvedValueOnce({
-      total_orders: "2",
+    mockTxQueryOne.mockResolvedValueOnce({
+      active_orders: "2",
       completed_paid_orders: "2",
     });
 
-    // Deal already is_won = true
-    mockQueryOne.mockResolvedValueOnce({
+    mockTxQueryOne.mockResolvedValueOnce({
       id: dealId,
       pipeline_id: pipelineId,
       stage_id: wonStageId,
@@ -123,14 +121,12 @@ describe("DealsService.syncDealCompletionFromRepairs", () => {
   });
 
   it("automatically moves deal to won stage when ALL repair orders are issued and paid", async () => {
-    // 1. Stats: 2 orders, both completed & paid
-    mockQueryOne.mockResolvedValueOnce({
-      total_orders: "2",
+    mockTxQueryOne.mockResolvedValueOnce({
+      active_orders: "2",
       completed_paid_orders: "2",
     });
 
-    // 2. Deal info: not yet won
-    mockQueryOne.mockResolvedValueOnce({
+    mockTxQueryOne.mockResolvedValueOnce({
       id: dealId,
       pipeline_id: pipelineId,
       stage_id: initialStageId,
@@ -139,12 +135,11 @@ describe("DealsService.syncDealCompletionFromRepairs", () => {
       is_won: false,
     });
 
-    // 3. Won stage query
-    mockQueryOne.mockResolvedValueOnce({
+    mockTxQueryOne.mockResolvedValueOnce({
       id: wonStageId,
     });
 
-    const moveStageSpy = vi.spyOn(service, "moveStage").mockResolvedValueOnce(null as any);
+    const moveStageSpy = vi.spyOn(service, "moveStage").mockResolvedValueOnce(null);
 
     await service.syncDealCompletionFromRepairs(tenantId, dealId, userId);
 

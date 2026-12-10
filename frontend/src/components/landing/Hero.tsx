@@ -14,12 +14,12 @@ export function Hero() {
           CRM нового поколения
         </span>
 
-        <h1 className="text-4xl font-bold leading-tight tracking-tight text-[#111111] sm:text-5xl lg:text-6xl">
-          Управляйте клиентами,&nbsp;
+        <h1 className="text-3xl font-bold leading-tight tracking-tight text-[#111111] break-words sm:text-5xl lg:text-6xl">
+          Управляйте клиентами,{" "}
           <span className="bg-gradient-to-r from-[#4a38f5] to-[#7c3aed] bg-clip-text text-transparent">
-            продажами и&nbsp;сервисом
-          </span>
-          &nbsp;в&nbsp;одном месте
+            продажами и сервисом
+          </span>{" "}
+          в одном месте
         </h1>
 
         <p className="mx-auto mt-6 max-w-xl text-lg leading-relaxed text-[#666666]">
@@ -30,7 +30,7 @@ export function Hero() {
 
         <div className="mt-10 flex flex-col items-center gap-4 sm:flex-row sm:justify-center">
           <Link
-            href="/login"
+            href="/register"
             className="inline-flex items-center gap-2 rounded-[8px] bg-[#4a38f5] px-6 py-3 text-base font-semibold text-white shadow-xs transition-all duration-200 hover:bg-[#3d2ee0] focus-visible:ring-2 focus-visible:ring-[#4a38f5]/50 focus-visible:ring-offset-2 focus-visible:ring-offset-white active:scale-[0.97]"
           >
             Попробовать бесплатно

@@ -18,7 +18,7 @@ import {
 import { Sheet, SheetHeader } from "@/components/ui/sheet";
 import { Switch } from "@/components/ui/switch";
 import { toast } from "sonner";
-import { usePipelines } from "@/lib/api/use-deals";
+import { useKanban, usePipelines } from "@/lib/api/use-deals";
 import {
   type SiteIntegrationDTO,
   useCreateSiteIntegration,
@@ -33,6 +33,7 @@ interface SiteDrawerProps {
   site: SiteIntegrationDTO | null;
   mode: "create" | "edit" | "guide";
   onSwitchMode?: (mode: "create" | "edit" | "guide") => void;
+  onSiteSaved?: (site: SiteIntegrationDTO) => void;
 }
 
 export function SiteDrawer({
@@ -41,6 +42,7 @@ export function SiteDrawer({
   site,
   mode,
   onSwitchMode,
+  onSiteSaved,
 }: SiteDrawerProps) {
   const [name, setName] = useState("");
   const [siteUrl, setSiteUrl] = useState("");
@@ -73,18 +75,21 @@ export function SiteDrawer({
     }
   }, [site, mode, pipelines]);
 
-  // Выбранная воронка и список её этапов
+  // Выбранная воронка и список её этапов (загружаем через useKanban)
   const selectedPipeline = useMemo(
     () => pipelines.find((p) => p.id === targetPipelineId) || pipelines[0],
     [pipelines, targetPipelineId],
   );
 
-  const stages = useMemo(() => {
-    if (!selectedPipeline) return [];
-    // Если stages есть в объекте воронки
-    const s = (selectedPipeline as unknown as { stages?: { id: string; name: string }[] }).stages;
-    return s || [];
-  }, [selectedPipeline]);
+  const { data: kanbanColumns = [] } = useKanban(selectedPipeline?.id ?? null);
+
+  const stages = useMemo(
+    () =>
+      kanbanColumns
+        .filter((col) => !col.isWon && !col.isLost)
+        .map((col) => ({ id: col.stageId, name: col.stageName })),
+    [kanbanColumns],
+  );
 
   const handleCopyUrl = (url: string) => {
     navigator.clipboard.writeText(url);
@@ -101,6 +106,7 @@ export function SiteDrawer({
       { id: site.id },
       {
         onSuccess: (updated) => {
+          onSiteSaved?.(updated);
           toast.success("Токен обновлен. Скопируйте новый Webhook URL.");
         },
         onError: () => {
@@ -128,6 +134,7 @@ export function SiteDrawer({
         },
         {
           onSuccess: (created) => {
+            onSiteSaved?.(created);
             toast.success("Сайт успешно добавлен");
             if (onSwitchMode) {
               onSwitchMode("guide");
@@ -151,7 +158,8 @@ export function SiteDrawer({
           is_active: isActive,
         },
         {
-          onSuccess: () => {
+          onSuccess: (updated) => {
+            onSiteSaved?.(updated);
             toast.success("Настройки сайта сохранены");
             onClose();
           },
@@ -332,7 +340,7 @@ export function SiteDrawer({
                     Добавление Webhook в настройках сайта Tilda
                   </h3>
                   <ol className="list-decimal list-inside space-y-1.5 text-[12px] text-[#555555] pl-1">
-                    <li>В кабинете Tilda откройте <strong>Настройки сайта</strong> $\rightarrow$ вкладка <strong>Формы</strong>.</li>
+                    <li>В кабинете Tilda откройте <strong>Настройки сайта</strong> → вкладка <strong>Формы</strong>.</li>
                     <li>В блоке «Другие сервисы» выберите <strong>Webhook</strong>.</li>
                     <li>В поле <strong>Webhook URL</strong> вставьте ваш персональный адрес из блока выше.</li>
                     <li>

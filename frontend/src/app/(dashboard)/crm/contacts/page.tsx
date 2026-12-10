@@ -10,6 +10,7 @@ import {
   Clock,
   ChevronDown,
   Download,
+  GitMerge,
   Handshake,
   Linkedin,
   Mail,
@@ -32,11 +33,12 @@ import { ContactImportDialog } from "@/components/crm/contacts/ContactImportDial
 import { DrawerCreateContact } from "@/components/crm/deals/DrawerCreateContact";
 import { Sheet } from "@/components/ui/sheet";
 import { ContactCard } from "@/components/crm/contacts/ContactCard";
+import { ContactMergeModal } from "@/components/crm/contacts/ContactMergeModal";
+import { ContactDeleteDialog } from "@/components/crm/contacts/ContactDeleteDialog";
 import { DropdownMenu, MenuItem } from "@/components/ui/dropdown-menu";
 import { EmptyState } from "@/components/shared/EmptyState";
 import { SkeletonTable } from "@/components/shared/Skeleton";
 import { Guard } from "@/components/shared/Guard";
-import { ConfirmDialog } from "@/components/shared/ConfirmDialog";
 import { type RecordColumn } from "@/components/crm/shared/RecordTable";
 import { SyncedRecordTable } from "@/components/crm/shared/SyncedRecordTable";
 import { RecordCellShell, RecordCellEditor } from "@/components/crm/shared/RecordCell";
@@ -65,8 +67,6 @@ import {
   toContactFormValues,
   useContacts,
   useCreateContact,
-  useDeleteContact,
-  useBulkDeleteContacts,
   useUpdateContact,
   useExportContacts,
   type ContactDTO,
@@ -75,7 +75,7 @@ import type { ContactChannel, CreateContactPayload } from "@/schemas/contact.sch
 import { cn } from "@/lib/utils";
 
 const CHANNEL_TAG_COLORS: Record<ContactChannel, "sky" | "emerald" | "violet" | "amber" | "cyan"> = {
-  telegram: "sky", whatsapp: "emerald", max: "violet", rumax: "violet", phone: "amber", email: "cyan",
+  telegram: "sky", whatsapp: "emerald", max: "violet", rumax: "violet", phone: "amber", email: "cyan", web_form: "sky",
 };
 
 const CHANNEL_FILTERS = [
@@ -86,6 +86,7 @@ const CHANNEL_FILTERS = [
   { value: "rumax", label: "RuMAX" },
   { value: "phone", label: "Телефон" },
   { value: "email", label: "E-mail" },
+  { value: "web_form", label: "Форма сайта" },
 ] as const;
 
 const CONTACT_TYPE_FILTERS = [
@@ -198,9 +199,9 @@ function ContactsPageContent() {
     closeRecord: closeCompanyDetail,
   } = useRecordParam("company");
   const [deleteTarget, setDeleteTarget] = useState<ContactDTO | null>(null);
-  const [isDeleting, setIsDeleting] = useState(false);
   const [bulkDeleteConfirmOpen, setBulkDeleteConfirmOpen] = useState(false);
-  const [isBulkDeleting, setIsBulkDeleting] = useState(false);
+  const [bulkMergeOpen, setBulkMergeOpen] = useState(false);
+  const [knownContacts, setKnownContacts] = useState<Map<string, ContactDTO>>(() => new Map());
   const [editing, setEditing] = useState<{ rowId: string; columnId: string } | null>(null);
 
   // Debounced so typing does not fire a request per keystroke.
@@ -230,12 +231,22 @@ function ContactsPageContent() {
 
   const createContact = useCreateContact();
   const updateContact = useUpdateContact();
-  const deleteContact = useDeleteContact();
-  const bulkDeleteContacts = useBulkDeleteContacts();
   const companyDetail = useCompany(companyDetailId);
   const companyStats = useCompanyStats(companyDetailId);
 
   const contacts = query.data?.items ?? [];
+
+  // Кэшируем просмотренные карточки со всех страниц для корректного слияния 2+ контактов
+  useEffect(() => {
+    if (contacts.length === 0) return;
+    setKnownContacts((prev) => {
+      const next = new Map(prev);
+      for (const c of contacts) {
+        next.set(c.id, c);
+      }
+      return next;
+    });
+  }, [contacts]);
   /** Запись для карточки берётся из текущего списка: обновляется вместе с ним. */
   const detailTarget = detailId === null
     ? null
@@ -289,47 +300,24 @@ function ContactsPageContent() {
     setDeleteTarget(contact);
   }, []);
 
-  const confirmDelete = useCallback(async () => {
-    if (deleteTarget === null) return;
-    setIsDeleting(true);
-    try {
-      const result = await deleteContact.mutateAsync(deleteTarget.id);
-      closeDetail();
-      setDeleteTarget(null);
-      if (result.warning !== null) toast.warning(result.warning);
-      else toast.success(`Контакт ${contactFullName(deleteTarget)} удалён`);
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Не удалось удалить контакт");
-    } finally {
-      setIsDeleting(false);
-    }
-  }, [deleteContact, deleteTarget, closeDetail]);
+  const selectedBulkPayload = useMemo(
+    () => (bulkDeleteConfirmOpen ? selection.buildBulkPayload(contactsFiltersPayload) : null),
+    [bulkDeleteConfirmOpen, selection, contactsFiltersPayload],
+  );
 
-  const bulkDelete = useCallback(async () => {
-    setBulkDeleteConfirmOpen(false);
-    setIsBulkDeleting(true);
-    try {
-      const payload = selection.buildBulkPayload(contactsFiltersPayload);
-      const res = await bulkDeleteContacts.mutateAsync(payload);
-      toast.success(`Удалено контактов: ${res.count}`);
-      if (detailId !== null && selection.isRowSelected(detailId)) {
-        closeDetail();
-      }
-      selection.clear();
-      void query.refetch();
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Не удалось удалить контакты");
-    } finally {
-      setIsBulkDeleting(false);
+  const selectedMergeIds = useMemo(
+    () => (selection.isAllSelected ? [] : Array.from(selection.selectedIds)),
+    [selection.isAllSelected, selection.selectedIds],
+  );
+
+  const selectedMergeContacts = useMemo(() => {
+    const result: ContactDTO[] = [];
+    for (const id of selectedMergeIds) {
+      const found = contacts.find((c) => c.id === id) ?? knownContacts.get(id);
+      if (found) result.push(found);
     }
-  }, [
-    selection,
-    contactsFiltersPayload,
-    bulkDeleteContacts,
-    detailId,
-    closeDetail,
-    query,
-  ]);
+    return result;
+  }, [selectedMergeIds, contacts, knownContacts]);
 
   const editInitialValues = useMemo(
     () => (editTarget === null ? undefined : toContactFormValues(editTarget)),
@@ -824,8 +812,20 @@ function ContactsPageContent() {
                 onSelectAll={selection.selectAllAcrossPages}
                 onClearSelection={selection.clear}
                 onDelete={() => setBulkDeleteConfirmOpen(true)}
-                isDeleting={isBulkDeleting}
-              />
+              >
+                {!selection.isAllSelected && selection.effectiveSelectedCount >= 2 && (
+                  <Guard requiredPermission="contacts:write">
+                    <button
+                      type="button"
+                      onClick={() => setBulkMergeOpen(true)}
+                      className="flex items-center gap-1.5 rounded-[8px] border border-[#4a38f5]/30 bg-[#4a38f5]/10 px-3 py-1.5 text-xs font-medium text-[#4a38f5] hover:bg-[#4a38f5]/15 transition-colors cursor-pointer"
+                    >
+                      <GitMerge className="h-3.5 w-3.5" />
+                      <span>Объединить контакты</span>
+                    </button>
+                  </Guard>
+                )}
+              </TableBulkBar>
             }
             pagination={
               <WarehousePagination
@@ -876,7 +876,6 @@ function ContactsPageContent() {
           onClose={() => closeDetail()}
           onEdit={() => { setEditTarget(detailTarget); closeDetail(); }}
           onDelete={() => handleDelete(detailTarget)}
-          isDeleting={isDeleting}
           onOpenCompany={(companyId) => setCompanyDetailId(companyId)} />
       )}
 
@@ -891,34 +890,50 @@ function ContactsPageContent() {
         />
       )}
 
-      <ConfirmDialog
+      {bulkMergeOpen && selectedMergeIds.length >= 2 && (
+        <ContactMergeModal
+          open={bulkMergeOpen}
+          onClose={() => setBulkMergeOpen(false)}
+          primaryContact={selectedMergeContacts[0] ?? contacts[0]!}
+          selectedContacts={selectedMergeContacts}
+          selectedContactIds={selectedMergeIds}
+          onMerged={(result) => {
+            setBulkMergeOpen(false);
+            selection.clear();
+            if (detailId !== null && result.mergedContactIds.includes(detailId)) {
+              setDetailId(result.primaryContactId);
+            }
+            void query.refetch();
+          }}
+        />
+      )}
+
+      <ContactDeleteDialog
         open={deleteTarget !== null}
         onClose={() => setDeleteTarget(null)}
-        onConfirm={confirmDelete}
-        title="Удалить контакт"
-        description={`Удалить ${deleteTarget !== null ? contactFullName(deleteTarget) : ""}? В связанных сделках останется ссылка на удалённый контакт.`}
-        confirmLabel="Удалить"
-        variant="destructive"
-        isPending={isDeleting}
+        mode="single"
+        contact={deleteTarget}
+        onDeleted={() => {
+          if (deleteTarget && detailId === deleteTarget.id) {
+            closeDetail();
+          }
+          setDeleteTarget(null);
+        }}
       />
 
-      <ConfirmDialog
+      <ContactDeleteDialog
         open={bulkDeleteConfirmOpen}
         onClose={() => setBulkDeleteConfirmOpen(false)}
-        onConfirm={bulkDelete}
-        title={
-          selection.isAllSelected
-            ? `Удалить контакты (${selection.effectiveSelectedCount})?`
-            : `Удалить контакты: ${selection.effectiveSelectedCount}?`
-        }
-        description={
-          selection.isAllSelected
-            ? `Выбранные контакты (${selection.effectiveSelectedCount} шт.), соответствующие текущим фильтрам, будут перемещены в корзину.`
-            : "Контакты будут перемещены в корзину (мягкое удаление). В связанных сделках останется ссылка на удалённый контакт."
-        }
-        confirmLabel="Удалить"
-        variant="destructive"
-        isPending={isBulkDeleting}
+        mode="bulk"
+        bulkPayload={selectedBulkPayload}
+        selectedCount={selection.effectiveSelectedCount}
+        onDeleted={() => {
+          if (detailId !== null && selection.isRowSelected(detailId)) {
+            closeDetail();
+          }
+          selection.clear();
+          void query.refetch();
+        }}
       />
     </div>
   );

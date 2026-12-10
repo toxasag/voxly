@@ -25,6 +25,8 @@ import { CompanyPickerModal } from "@/components/repairs/detail/CompanyPickerMod
 import { CrmChatView } from "@/components/crm/shared/CrmChatView";
 import { RepairNotesSection } from "@/components/repairs/RepairNotesSection";
 import { DictionarySelectField } from "@/components/repairs/DictionarySelectField";
+import { CreatableCombobox } from "@/components/ui/creatable-combobox";
+import { useContactDealsHistory } from "@/lib/api/use-contact-deals-history";
 import { TagPill, type TagColor } from "@/components/ui/tag";
 import { StatusBadge } from "@/components/shared/StatusBadge";
 import { ConfirmDialog } from "@/components/shared/ConfirmDialog";
@@ -168,6 +170,8 @@ export default function RepairDetailPage() {
   }, [hasUnsavedWorkOrPartDraft]);
 
   const { data: detail, isLoading, isError, error, refetch: refetchRepair } = useRepair(params.id);
+  const contactDealsQuery = useContactDealsHistory(detail?.customerId);
+  const contactDeals = useMemo(() => contactDealsQuery.data?.deals ?? [], [contactDealsQuery.data?.deals]);
   const { data: works = [] } = useRepairWorks(params.id);
   const { data: parts = [] } = useRepairParts(params.id);
   const { data: mastersData } = useRepairMasters();
@@ -226,6 +230,7 @@ export default function RepairDetailPage() {
     customerEmail: string;
     companyName: string;
     companyInn: string;
+    dealId: string;
     dealTitle: string;
     dealNote: string;
     equipmentType: string;
@@ -246,6 +251,7 @@ export default function RepairDetailPage() {
     customerEmail: "",
     companyName: "",
     companyInn: "",
+    dealId: "",
     dealTitle: "",
     dealNote: "",
     equipmentType: "",
@@ -291,6 +297,7 @@ export default function RepairDetailPage() {
       customerEmail: detail.customerEmail ?? "",
       companyName: detail.companyName ?? "",
       companyInn: detail.companyInn ?? "",
+      dealId: detail.dealId ?? "",
       dealTitle: detail.dealTitle ?? "",
       dealNote: detail.dealNote ?? "",
       equipmentType: detail.equipment?.type ?? "",
@@ -345,12 +352,14 @@ export default function RepairDetailPage() {
     const estNum = parseFloat(editForm.estimatedCost);
     const trimmedDealNote = editForm.dealNote.trim();
     const prevDealNote = (detail.dealNote ?? "").trim();
+    const prevDealId = detail.dealId ?? "";
+    const dealIdChanged = editForm.dealId !== prevDealId;
 
     try {
       await updateMutation.mutateAsync({
         id: detail.id,
         payload: {
-          deal_title: editForm.dealTitle.trim() || undefined,
+          deal_id: dealIdChanged ? editForm.dealId : undefined,
           deal_note: trimmedDealNote !== prevDealNote ? trimmedDealNote : undefined,
           equipment_type: eqType,
           equipment_brand: eqBrand,
@@ -571,8 +580,8 @@ export default function RepairDetailPage() {
   if (isLoading || !ticket) {
     return (
       <Guard requiredPermission="service_center:read" requiredModule="service_center">
-        <div className="flex flex-col md:h-[calc(100vh-4rem)] -m-6 bg-white">
-          <div className="shrink-0 flex items-center justify-between border-b border-[#e5e5e5] bg-white px-6 py-3">
+        <div className="flex flex-col -mx-4 -mt-3 -mb-20 h-[calc(100dvh-2.75rem-4rem)] md:-mx-5 md:-my-4 md:h-[calc(100dvh-2.75rem)] bg-white">
+          <div className="shrink-0 flex items-center justify-between border-b border-[#e5e5e5] bg-white px-4 py-3 md:px-6">
             <div className="h-4 w-32 bg-[#f0f0f0] rounded animate-pulse" />
             <div className="h-8 w-48 bg-[#f0f0f0] rounded animate-pulse" />
           </div>
@@ -586,9 +595,9 @@ export default function RepairDetailPage() {
 
   return (
     <Guard requiredPermission="service_center:read" requiredModule="service_center">
-      <div className="flex flex-col h-[calc(100vh-4rem)] -m-6 bg-white">
+      <div className="flex flex-col -mx-4 -mt-3 -mb-20 h-[calc(100dvh-2.75rem-4rem)] md:-mx-5 md:-my-4 md:h-[calc(100dvh-2.75rem)] bg-white">
         {/* Top Bar с кнопками «Акт приемки» и «Акт выполненных работ» */}
-        <div className="shrink-0 flex flex-wrap items-center justify-between gap-y-2 border-b border-[#e5e5e5] bg-white px-6 py-3">
+        <div className="shrink-0 flex flex-wrap items-center justify-between gap-y-2 border-b border-[#e5e5e5] bg-white px-4 py-3 md:px-6">
           <div className="flex items-center gap-3">
             <Link
               href="/repairs"
@@ -984,14 +993,66 @@ export default function RepairDetailPage() {
               ) : (
                 <div className="space-y-2 text-xs">
                   <div>
-                    <label className="text-[11px] text-[#666666] mb-0.5 block">Название сделки</label>
-                    <input
-                      type="text"
-                      value={editForm.dealTitle}
-                      onChange={(e) => setEditForm((prev) => ({ ...prev, dealTitle: e.target.value }))}
-                      placeholder="Например: Ремонт iPhone 14 Pro"
-                      className="w-full rounded-[6px] border border-[#e5e5e5] bg-white px-2.5 py-1 text-xs text-[#111111] focus:border-[#4a38f5] focus:outline-none"
-                    />
+                    <label className="text-[11px] text-[#666666] mb-0.5 block">Сделка клиента</label>
+                    {(() => {
+                      const titleCounts = new Map<string, number>();
+                      for (const d of contactDeals) {
+                        const key = d.title.trim().toLowerCase();
+                        titleCounts.set(key, (titleCounts.get(key) ?? 0) + 1);
+                      }
+
+                      const dealOptionList = contactDeals.map((d) => {
+                        const isDuplicate = (titleCounts.get(d.title.trim().toLowerCase()) ?? 0) > 1;
+                        const label = isDuplicate ? `${d.title} (${d.stageName})` : d.title;
+                        return { id: d.id, title: d.title, label };
+                      });
+
+                      const selectedOption = dealOptionList.find((o) => o.id === editForm.dealId);
+                      const currentDisplayValue = selectedOption?.label ?? editForm.dealTitle;
+
+                      const placeholder = !detail?.customerId
+                        ? "Сначала выберите клиента"
+                        : contactDealsQuery.isLoading
+                          ? "Загрузка сделок клиента..."
+                          : contactDeals.length === 0
+                            ? "У клиента нет сделок в CRM"
+                            : "Выберите сделку клиента...";
+
+                      return (
+                        <div className="space-y-1">
+                          <CreatableCombobox
+                            value={currentDisplayValue}
+                            options={dealOptionList.map((o) => o.label)}
+                            disabled={!detail?.customerId || contactDealsQuery.isLoading}
+                            placeholder={placeholder}
+                            onChange={(selectedLabel) => {
+                              if (!selectedLabel) {
+                                setEditForm((prev) => ({ ...prev, dealId: "", dealTitle: "" }));
+                                return;
+                              }
+                              const matched = dealOptionList.find((o) => o.label === selectedLabel);
+                              if (matched) {
+                                setEditForm((prev) => ({
+                                  ...prev,
+                                  dealId: matched.id,
+                                  dealTitle: matched.title,
+                                }));
+                              }
+                            }}
+                          />
+                          {!detail?.customerId && (
+                            <p className="text-[10px] text-[#888888]">
+                              Привяжите клиента в блоке выше, чтобы выбрать сделку CRM.
+                            </p>
+                          )}
+                          {detail?.customerId && !contactDealsQuery.isLoading && contactDeals.length === 0 && (
+                            <p className="text-[10px] text-[#888888]">
+                              У этого клиента пока нет сделок в CRM.
+                            </p>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
                   <div>
                     <label className="text-[11px] text-[#666666] mb-0.5 block">Заметка к сделке</label>
@@ -1601,6 +1662,7 @@ export default function RepairDetailPage() {
                   <PartsTable
                     orderId={ticket.id}
                     items={ticket.parts_used}
+                    worksTotal={ticket.work_items.reduce((sum, w) => sum + w.cost, 0)}
                     onChange={() => {}}
                     onDraftStateChange={setUnsavedPartDraft}
                   />
@@ -1654,7 +1716,7 @@ export default function RepairDetailPage() {
                                   href={`/repairs/${item.id}`}
                                   className="font-mono text-xs font-semibold text-[#4a38f5] hover:underline"
                                 >
-                                  №{item.ticketNumber}
+                                  {item.ticketNumber.startsWith("№") ? item.ticketNumber : `№${item.ticketNumber}`}
                                 </Link>
                                 {isCurrentTicket && (
                                   <span className="rounded bg-[#4a38f5]/10 text-[#4a38f5] text-[10px] font-medium px-1.5 py-0.5">
@@ -1734,6 +1796,60 @@ export default function RepairDetailPage() {
                                       <span className="text-[#111111]">{w.description}</span>
                                       <span className="font-mono tabular-nums text-[#666666]">
                                         {formatCost(w.cost)}
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+
+                            {/* Товары и запчасти */}
+                            {item.parts && item.parts.length > 0 && (
+                              <div className="space-y-1">
+                                <span className="text-[11px] font-medium text-[#888888]">
+                                  Товары и запчасти:
+                                </span>
+                                <div className="space-y-1">
+                                  {item.parts.map((p) => (
+                                    <div
+                                      key={p.id}
+                                      className="flex items-center justify-between text-xs py-1 px-2 rounded bg-[#fafafa] border border-[#f0f0f0]"
+                                    >
+                                      <span className="text-[#111111]">
+                                        {p.name} ({p.quantity} шт.)
+                                      </span>
+                                      <span className="font-mono tabular-nums text-[#666666]">
+                                        {formatCost(p.total)}
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+
+                            {/* Комментарии и заметки */}
+                            {(item.orderNotes?.trim() || (item.notes && item.notes.length > 0)) && (
+                              <div className="space-y-1">
+                                <span className="text-[11px] font-medium text-[#888888]">
+                                  Комментарии и заметки:
+                                </span>
+                                <div className="space-y-1">
+                                  {item.orderNotes?.trim() && (
+                                    <div className="text-xs py-1 px-2 rounded bg-[#fafafa] border border-[#f0f0f0] text-[#333333]">
+                                      {item.orderNotes}
+                                    </div>
+                                  )}
+                                  {item.notes?.map((n) => (
+                                    <div
+                                      key={n.id}
+                                      className="flex items-center justify-between gap-2 text-xs py-1 px-2 rounded bg-[#fafafa] border border-[#f0f0f0]"
+                                    >
+                                      <span className="text-[#333333] truncate">
+                                        {n.content}
+                                        {n.authorName ? ` (${n.authorName})` : ""}
+                                      </span>
+                                      <span className="text-[11px] text-[#888888] shrink-0">
+                                        {formatDate(n.createdAt)}
                                       </span>
                                     </div>
                                   ))}

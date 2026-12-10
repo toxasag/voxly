@@ -319,7 +319,7 @@ export class KnowledgeSynthesizerService {
 
     const completion = await this.chatProvider.complete({
       model: "glm-4.5",
-      fallbackModels: ["qwen3.8-27b", "gemini-3.5-flash", "gemini-3.5-flash-lite"],
+      fallbackModels: ["qwen-plus", "gemini-3.5-flash", "gemini-3.5-flash-lite"],
       messages: [
         { role: "system", content: systemPrompt },
         {
@@ -605,7 +605,7 @@ export class KnowledgeSynthesizerService {
 
     const completion = await this.chatProvider.complete({
       model: "glm-4.5",
-      fallbackModels: ["qwen3.8-27b", "gemini-3.5-flash", "gemini-3.5-flash-lite"],
+      fallbackModels: ["qwen-plus", "gemini-3.5-flash", "gemini-3.5-flash-lite"],
       messages: [
         { role: "system", content: systemPrompt },
         { role: "user", content: userPrompt },
