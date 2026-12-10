@@ -1,7 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { IncomingEvent, OutboundAttachment, SendMessageParams } from "../modules/messaging/adapters/IMessagingAdapter.js";
-import { MaxProtocolError, MaxTsAdapter } from "../modules/messaging/adapters/max/MaxTsAdapter.js";
 import {
+  MaxProtocolError,
+  MaxTsAdapter,
+  selectMaxVideoPlayUrl,
+} from "../modules/messaging/adapters/max/MaxTsAdapter.js";
+import {
+  MAX_DEFAULT_HEADER_UA,
   MaxCommand,
   MaxOpcode,
   packMaxFrame,
@@ -148,6 +153,7 @@ type TestableDealMessaging = {
 describe("MAX adapter & routing fixes", () => {
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
   });
 
   it("resolveTargetChatId computes XOR chatId for user:<id> and uses CONTACT_UPDATE (34)", async () => {
@@ -251,17 +257,6 @@ describe("MAX adapter & routing fixes", () => {
     internal.sendRpc = async (_sess, opcode, payload) => {
       rpcPayloads.push({ opcode, payload });
       if (opcode === MaxOpcode.FILE_UPLOAD) {
-        queueMicrotask(() => {
-          internal.handleRawFrame(
-            session,
-            packMaxFrame({
-              cmd: MaxCommand.REQUEST,
-              seq: 10,
-              opcode: MaxOpcode.NOTIF_ATTACH,
-              payload: { fileId: 777111 },
-            }),
-          );
-        });
         return { info: [{ fileId: 777111, url: "https://upload.example.test/file" }] };
       }
       return { url: "https://upload.example.test/photo" };
@@ -277,6 +272,15 @@ describe("MAX adapter & routing fixes", () => {
       if (url.includes("photo")) {
         return new Response(JSON.stringify({ photos: { p1: { token: "photo-tok" } } }), { status: 200 });
       }
+      internal.handleRawFrame(
+        session,
+        packMaxFrame({
+          cmd: MaxCommand.REQUEST,
+          seq: 10,
+          opcode: MaxOpcode.NOTIF_ATTACH,
+          payload: { fileId: 777111 },
+        }),
+      );
       return new Response("", { status: 200 });
     });
 
@@ -342,6 +346,8 @@ describe("MAX adapter & routing fixes", () => {
   });
 
   it("MaxBridgeService.sendMessage strips user: prefix into peerUserId", async () => {
+    vi.stubEnv("DATABASE_URL", "postgres://postgres:postgres@127.0.0.1:5432/getvoxly_test");
+    vi.stubEnv("JWT_SECRET", "test-jwt-secret-at-least-32-chars-long-for-vitest");
     const bridge = new MaxBridgeService();
     const capturedBodies: Array<Record<string, unknown>> = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
@@ -652,5 +658,83 @@ describe("MAX adapter & routing fixes", () => {
     expect(res.firstName).toBe("Станислав");
     expect(res.lastName).toBe("Дьяков");
     expect(res.phone).toBe("+79164735257");
+  });
+
+  it("selectMaxVideoPlayUrl picks highest MP4_<quality> and falls back to dynamicUrl/url", () => {
+    expect(
+      selectMaxVideoPlayUrl({
+        MP4_360: "https://cdn.example/360.mp4",
+        MP4_720: "https://cdn.example/720.mp4",
+        MP4_480: "https://cdn.example/480.mp4",
+        HLS: "https://cdn.example/playlist.m3u8",
+        EXTERNAL: "https://m.ok.ru/video/123",
+      }),
+    ).toBe("https://cdn.example/720.mp4");
+
+    expect(
+      selectMaxVideoPlayUrl({
+        dynamicUrl: "https://cdn.example/dynamic.mp4",
+      }),
+    ).toBe("https://cdn.example/dynamic.mp4");
+
+    expect(
+      selectMaxVideoPlayUrl({
+        url: "https://cdn.example/direct.mp4",
+      }),
+    ).toBe("https://cdn.example/direct.mp4");
+  });
+
+  it("downloadMedia sends Chrome User-Agent without Origin when fetching MAX video from okcdn.ru", async () => {
+    const adapter = new MaxTsAdapter();
+    const internal = adapter as unknown as TestableMaxAdapter;
+    const { session } = createFakeSession("254468389");
+    internal.getOrCreateSession = async () => session;
+
+    const rpcCalls: Array<{ opcode: number; payload: unknown }> = [];
+    internal.sendRpc = async (_sess, opcode, payload) => {
+      rpcCalls.push({ opcode, payload });
+      if (opcode === MaxOpcode.VIDEO_PLAY) {
+        return {
+          MP4_360: "https://maxvd370.okcdn.ru/?id=360",
+          MP4_720: "https://maxvd370.okcdn.ru/?id=720&srcAg=CHROME",
+          HLS: "https://maxvd370.okcdn.ru/hls",
+        };
+      }
+      return {};
+    };
+
+    const mp4Bytes = Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32]);
+    let fetchedUrl = "";
+    let fetchedHeaders: Record<string, string> = {};
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      fetchedUrl = typeof input === "string" ? input : input.toString();
+      const rawHeaders = (init?.headers ?? {}) as Record<string, string>;
+      fetchedHeaders = { ...rawHeaders };
+      return new Response(new Uint8Array(mp4Bytes), {
+        status: 200,
+        headers: { "content-type": "video/mp4" },
+      });
+    });
+
+    const result = await adapter.downloadMedia(
+      session.tenantId,
+      session.channelAccountId,
+      "max:7125608:117750827600998198:video:17001392660372",
+    );
+
+    expect(rpcCalls[0]?.opcode).toBe(MaxOpcode.VIDEO_PLAY);
+    expect(rpcCalls[0]?.payload).toEqual({
+      chatId: 7125608,
+      messageId: 117750827600998198n,
+      videoId: 17001392660372,
+    });
+    expect(fetchedUrl).toBe("https://maxvd370.okcdn.ru/?id=720&srcAg=CHROME");
+    expect(fetchedHeaders["User-Agent"]).toBe(MAX_DEFAULT_HEADER_UA);
+    expect(fetchedHeaders["Accept"]).toBe("*/*");
+    expect(fetchedHeaders["Origin"]).toBeUndefined();
+    expect(fetchedHeaders["origin"]).toBeUndefined();
+    expect(result.ok).toBe(true);
+    expect(result.mimeType).toBe("video/mp4");
+    expect(result.buffer).toEqual(mp4Bytes);
   });
 });

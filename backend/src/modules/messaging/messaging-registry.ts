@@ -326,10 +326,11 @@ export class MessagingRegistry {
               attachmentType: undefined as string | undefined,
               externalMessageId: msg.id,
               sourceMetadata:
-                msg.id || isForwarded
+                msg.id || isForwarded || msgAtts[0]?.fileId
                   ? buildMaxAttachmentMetadata({
                       externalMessageId: msg.id,
                       parentMessageId: msg.id ?? null,
+                      attachmentFileId: msgAtts[0]?.fileId ?? null,
                       isForwarded,
                       forwardFromUserId,
                     })

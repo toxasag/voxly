@@ -6,6 +6,7 @@ import type { MaxBridgeDialog, MaxBridgeDialogMessage, MaxPrivateDialogsResponse
 import {
   buildMaxUserAgent,
   isFatalMaxAuthError,
+  MAX_DEFAULT_HEADER_UA,
   MAX_SEQ_LIMIT,
   MAX_WS_ENDPOINT,
   MaxCommand,
@@ -51,6 +52,47 @@ const HEARTBEAT_INTERVAL_MS = 10_000;
 const PING_IDLE_THRESHOLD_MS = 15_000;
 const RPC_TIMEOUT_MS = 20_000;
 const UPLOAD_WAIT_TIMEOUT_MS = 60_000;
+const VIDEO_DOWNLOAD_TIMEOUT_MS = 60_000;
+const MEDIA_DOWNLOAD_TIMEOUT_MS = 30_000;
+
+// okcdn.ru signs CDN URLs with srcAg=CHROME and rejects Node's default UA or an Origin header with HTTP 400.
+export const MAX_CDN_DOWNLOAD_HEADERS: Record<string, string> = {
+  "User-Agent": MAX_DEFAULT_HEADER_UA,
+  Accept: "*/*",
+};
+
+/**
+ * Выбирает URL видео с максимальным доступным качеством MP4_<quality> из ответа VIDEO_PLAY.
+ */
+export function selectMaxVideoPlayUrl(res: Record<string, unknown>): string | undefined {
+  const numbered: Array<{ quality: number; url: string }> = [];
+  for (const [key, val] of Object.entries(res)) {
+    if (typeof val !== "string" || !val.trim()) continue;
+    const match = key.match(/^MP4_(\d+)$/i);
+    if (match?.[1]) {
+      numbered.push({ quality: Number(match[1]), url: val.trim() });
+    }
+  }
+  if (numbered.length > 0) {
+    numbered.sort((a, b) => b.quality - a.quality);
+    return numbered[0]?.url;
+  }
+
+  for (const [key, val] of Object.entries(res)) {
+    if (typeof val === "string" && val.trim() && key.toUpperCase().startsWith("MP4")) {
+      return val.trim();
+    }
+  }
+
+  for (const fallbackKey of ["dynamicUrl", "dynamic_url", "url"] as const) {
+    const candidate = res[fallbackKey];
+    if (typeof candidate === "string" && candidate.trim()) {
+      return candidate.trim();
+    }
+  }
+
+  return undefined;
+}
 
 export interface MaxSessionRecord {
   id: number | string;
@@ -1893,8 +1935,8 @@ export class MaxTsAdapter implements IMessagingAdapter {
           messageId: toMaxIdValue(msgId),
           videoId: toMaxIdValue(nativeId),
         });
-        const videoUrl = Object.entries(res).find(([k, v]) => k.startsWith("MP4") && typeof v === "string")?.[1];
-        if (typeof videoUrl === "string") mediaUrl = videoUrl;
+        const videoUrl = selectMaxVideoPlayUrl(res);
+        if (videoUrl) mediaUrl = videoUrl;
       } else if (!mediaUrl && kind === "audio") {
         const res = await this.sendRpc(session, MaxOpcode.AUDIO_PLAY, {
           audioId: toMaxIdValue(nativeId),
@@ -1933,12 +1975,19 @@ export class MaxTsAdapter implements IMessagingAdapter {
         return { ok: false, error: "URL вложения MAX не найден" };
       }
 
-      let resp = await fetch(mediaUrl, { signal: AbortSignal.timeout(30_000) });
+      const fetchTimeoutMs = kind === "video" ? VIDEO_DOWNLOAD_TIMEOUT_MS : MEDIA_DOWNLOAD_TIMEOUT_MS;
+      let resp = await fetch(mediaUrl, {
+        headers: MAX_CDN_DOWNLOAD_HEADERS,
+        signal: AbortSignal.timeout(fetchTimeoutMs),
+      });
       if (!resp.ok && kind === "photo" && (resp.status === 403 || resp.status === 404 || resp.status === 410)) {
         const refreshedUrl = await this.refreshPhotoUrl(session, chatId, msgId, nativeId);
         if (refreshedUrl && refreshedUrl !== mediaUrl) {
           mediaUrl = refreshedUrl;
-          resp = await fetch(mediaUrl, { signal: AbortSignal.timeout(30_000) });
+          resp = await fetch(mediaUrl, {
+            headers: MAX_CDN_DOWNLOAD_HEADERS,
+            signal: AbortSignal.timeout(fetchTimeoutMs),
+          });
         }
       }
       if (!resp.ok) {
