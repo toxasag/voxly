@@ -2501,4 +2501,4 @@
   - `frontend/public/widget.js`, `backend/src/modules/channels/widget-script.ts`: таймаут клиента `55000` мс и корректное сохранение `isBotResponding` при запланированном retry.
   - `backend/src/tests/llm-webchat-resilience.test.ts`: добавлены unit-тесты на все 5 сценариев инцидента.
 - **Где ещё используется:** `GatewayChatProvider`, `AgentPipelineService`, `WebchatService`, `deal-messaging.service.ts`, `lead-summary.service.ts`, `message-translation.service.ts`, `ai.service.ts` (обратная совместимость сохранена).
-- **Верификация:** `tsc --noEmit` (backend + frontend), Vitest + `node:test` без ошибок; деплой не запускался.
+- **Верификация:** `tsc --noEmit` (backend + frontend), 11/11 модульных сьютов Vitest (59/59) без ошибок; выкладка на прод `150.241.98.135` выполнена (релиз `20261210T144446Z-webchat-enrich`, контейнеры `backend` и `frontend` `healthy`, `https://api.getvoxly.ru/health` и `https://getvoxly.ru/login` → HTTP 200, `widget.js` отдаёт `55000`), ветка `vtm/1-rol-ty-senior-6` запушена на GitHub.
