@@ -3,7 +3,7 @@ import {
   formatContactFullName,
   syncRepairOrdersFromContactInTx,
 } from "../../../lib/contact-name.js";
-import { buildSortOrderBy, nullableTextExpr } from "../../../lib/table-query.js";
+import { buildSortOrderBy, extractCanonicalPhoneNeedle, nullableTextExpr } from "../../../lib/table-query.js";
 import { NotFoundError, ValidationError } from "../../../plugins/errorHandler.js";
 import type {
   CallerIdLookupDTO,
@@ -206,28 +206,45 @@ export class ContactsService {
     const conditions: string[] = ["c.tenant_id = $1", "c.deleted_at IS NULL"];
     const params: SqlParam[] = [tenantId];
 
-    if (options.search !== undefined && options.search.length > 0) {
-      params.push(`%${options.search}%`);
+    if (options.search !== undefined && options.search.trim().length > 0) {
+      const trimmedSearch = options.search.trim();
+      params.push(`%${trimmedSearch}%`);
       const placeholder = `$${params.length}`;
+      const phoneNeedle = extractCanonicalPhoneNeedle(trimmedSearch);
+      let phoneDigitsClause = "";
+      if (phoneNeedle !== null) {
+        params.push(`%${phoneNeedle}%`);
+        const phonePlaceholder = `$${params.length}`;
+        phoneDigitsClause = `
+          OR regexp_replace(COALESCE(c.phone, ''), '\\D', '', 'g') LIKE ${phonePlaceholder}
+          OR regexp_replace(COALESCE(c.whatsapp, ''), '\\D', '', 'g') LIKE ${phonePlaceholder}
+          OR EXISTS (
+            SELECT 1 FROM jsonb_array_elements(COALESCE(c.additional_phones, '[]'::jsonb)) AS extra
+            WHERE regexp_replace(COALESCE(extra ->> 'number', ''), '\\D', '', 'g') LIKE ${phonePlaceholder}
+          )`;
+      }
       conditions.push(
         `(c.first_name ILIKE ${placeholder}
           OR c.last_name ILIKE ${placeholder}
           OR c.middle_name ILIKE ${placeholder}
+          OR CONCAT_WS(' ', c.first_name, c.last_name) ILIKE ${placeholder}
           OR c.city ILIKE ${placeholder}
           OR c.address ILIKE ${placeholder}
           OR c.phone ILIKE ${placeholder}
+          OR c.whatsapp ILIKE ${placeholder}
+          OR c.telegram_username ILIKE ${placeholder}
           OR c.email ILIKE ${placeholder}
           OR c.job_title ILIKE ${placeholder}
           OR c.company_name ILIKE ${placeholder}
           OR comp.name ILIKE ${placeholder}
           OR EXISTS (
-            SELECT 1 FROM jsonb_array_elements(c.additional_phones) AS extra
+            SELECT 1 FROM jsonb_array_elements(COALESCE(c.additional_phones, '[]'::jsonb)) AS extra
             WHERE extra ->> 'number' ILIKE ${placeholder}
           )
           OR EXISTS (
-            SELECT 1 FROM jsonb_array_elements(c.socials) AS social
+            SELECT 1 FROM jsonb_array_elements(COALESCE(c.socials, '[]'::jsonb)) AS social
             WHERE social ->> 'value' ILIKE ${placeholder}
-          ))`,
+          )${phoneDigitsClause})`,
       );
     }
 
@@ -718,15 +735,27 @@ export class ContactsService {
     const filters = payload.filters ?? {};
 
     if (typeof filters.search === "string" && filters.search.trim().length > 0) {
-      params.push(`%${filters.search.trim()}%`);
+      const trimmedSearch = filters.search.trim();
+      params.push(`%${trimmedSearch}%`);
       const placeholder = `$${params.length}`;
+      const phoneNeedle = extractCanonicalPhoneNeedle(trimmedSearch);
+      let phoneDigitsClause = "";
+      if (phoneNeedle !== null) {
+        params.push(`%${phoneNeedle}%`);
+        const phonePlaceholder = `$${params.length}`;
+        phoneDigitsClause = `
+          OR regexp_replace(COALESCE(c.phone, ''), '\\D', '', 'g') LIKE ${phonePlaceholder}
+          OR regexp_replace(COALESCE(c.whatsapp, ''), '\\D', '', 'g') LIKE ${phonePlaceholder}`;
+      }
       conditions.push(
         `(c.first_name ILIKE ${placeholder}
           OR c.last_name ILIKE ${placeholder}
           OR c.middle_name ILIKE ${placeholder}
+          OR CONCAT_WS(' ', c.first_name, c.last_name) ILIKE ${placeholder}
           OR c.email ILIKE ${placeholder}
           OR c.phone ILIKE ${placeholder}
-          OR c.company_name ILIKE ${placeholder})`,
+          OR c.telegram_username ILIKE ${placeholder}
+          OR c.company_name ILIKE ${placeholder}${phoneDigitsClause})`,
       );
     }
 

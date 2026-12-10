@@ -11,6 +11,22 @@
 - Внешний домен: https://getvoxly.com / https://vibecode.team-big.ru/.
 - Интеграции: Telegram bot / user api, CRM deals & contacts pipeline.
 
+## 2026-12-10: Аудит сделки 7a476cfb (обогащение/дедупликация) и фикс поиска `/crm/deals?q=79855014040`
+- **Проверка сделки `7a476cfb-364f-4f2e-9aa6-08c429b7b085` (контакт `6c715200-56e9-4a99-9df0-2e25bf3ba001`, `+79855014040`, тенант `c0000000-0000-0000-0000-000000000001`):**
+  - **Дедупликация подтверждена:** в БД 1 активный контакт `6c715200` (4 старых записи `2026-08`–`2026-11` уже были удалены) и 1 активная сделка `7a476cfb`; после выкатки `cf1ea60b` повторная отправка `submitted` (`13:49:36 UTC`) склеилась в `7a476cfb` без создания дублей и очистила `title` от `(незавершённая заявка)`.
+  - **Обогащение подтверждено:** `CrmEnrichmentService.enrichContact` отрабатывал в `13:15:38` и `13:49:36.291Z`; Telegram (`@genadich_agency`, `userId: 5973721183`) найден через `gramjs-bridge` и записан в `contacts` + `deal_messages` (`d04e4853`). MAX и WhatsApp вернули `"No active MAX account"` / `"No connected WhatsApp instance"`, т.к. все 8 аккаунтов этих каналов у тенанта `c0000000` в `channel_accounts` имеют `deleted_at IS NOT NULL`. Добавлен `skipIfAlreadyChecked: true` в `sites.service.ts`.
+- **Root Cause бага поиска `/crm/deals?q=79855014040`:**
+  1. На фронтенде (`frontend/src/app/(dashboard)/crm/deals/page.tsx`) поиск по Канбану (`filteredColumns`) и `filteredDeals` фильтровал только `deal.title` и `deal.description`, полностью игнорируя поля контакта (`contactPhone`, `contactName`, `contactTelegramUsername`, `contactWhatsapp`, `contactSocials`), компании, ответственного и без нормализации цифр телефона (`79855014040` ↔ `+79855014040` ↔ `89855014040`).
+  2. На бэкенде (`deals.routes.ts`, `deals.service.ts`, `contacts.service.ts`) `GET /api/v1/crm/deals` не принимал алиас `q`, а SQL `ILIKE` проверял только сырые `ct.phone`/`co.phone` без `regexp_replace` по цифрам, без `additional_phones`, `whatsapp`, `email`, `telegram_username`, `socials` и `CONCAT_WS(' ', first_name, last_name)`.
+- **Что изменено:**
+  - `backend/src/lib/table-query.ts`: `extractPhoneSearchPatterns` и `extractCanonicalPhoneNeedle`.
+  - `backend/src/modules/crm/deals/deals.routes.ts`, `deals.service.ts`: поддержка `?q=` и `regexp_replace`-поиск по телефонам, дополнительным номерам, мессенджерам, email, соцсетям и полному имени контакта/компании.
+  - `backend/src/modules/crm/contacts/contacts.service.ts`: единая нормализация поиска по цифрам телефона и мессенджерам в `list` и `resolveBulkContactIds`.
+  - `backend/src/modules/channels/sites/sites.service.ts`: `skipIfAlreadyChecked: true` в `enrichContact`.
+  - `frontend/src/components/crm/deals/deal-search.ts`, `frontend/src/app/(dashboard)/crm/deals/page.tsx`: `matchesDealSearch()` подключён к `filteredDeals` и `filteredColumns` с сохранением `DealListView` / `SyncedRecordTable` / `RecordTable` / `useRecordParam`.
+  - `backend/src/tests/deals-search-phone.test.ts`: unit-тесты нормализации и SQL-поиска.
+- **Верификация:** `tsc --noEmit` (`backend`: exit 0, `frontend`: exit 0), полная сборка `tsc -p backend/tsconfig.json` (`exit 0`), 16/16 runtime-проверок через `node` (`NODE_ENV=test`) для `extractPhoneSearchPatterns`, `extractCanonicalPhoneNeedle` и `matchesDealSearch` по данным сделки `7a476cfb` (`exit 0`), `git diff --check` чисто. Деплой и `git commit` не выполнялись.
+
 ## 2026-12-10: Сквозной аудит и фикс цепочки «/channels/sites → serviceru.ru → вебчат → вебхук → CRM»
 - **Разбор логов и БД прода (`150.241.98.135`, тенант `c0000000-0000-0000-0000-000000000001`, сайт `serviceru.ru` / токен `45ffe5d8...`):**
   1. `req-3pr` (`13:21:08 UTC`, `144.31.141.17`, `POST /api/v1/webhooks/sites/45ffe5d8...`) вернул `200 OK` за `1ms` без обращения к БД из-за `isTildaTest` в `sites.service.ts` (`rawPayload.test === "test"|"1"|1|true`), которая могла проглатывать реальный лид и не проверяла существование токена.

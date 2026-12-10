@@ -1216,6 +1216,7 @@ export class SitesService {
           phoneOverride: enrichmentPhone,
           channels: ["telegram", "max", "whatsapp"],
           dealId: savedDeal?.id,
+          skipIfAlreadyChecked: true,
         })
         .catch(() => {});
     }
