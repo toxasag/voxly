@@ -28,6 +28,7 @@ import {
   defaultDealCardFields,
   normalizeDealCardFields,
 } from "@/components/crm/deals/deal-card-fields";
+import { matchesDealSearch } from "@/components/crm/deals/deal-search";
 import {
   useCreateDeal,
   useCreateStage,
@@ -341,11 +342,7 @@ function DealsContent() {
     }
 
     if (query === "") return all;
-    return all.filter(
-      (deal) =>
-        deal.title.toLowerCase().includes(query) ||
-        deal.description.toLowerCase().includes(query),
-    );
+    return all.filter((deal) => matchesDealSearch(deal, query));
   }, [columns, presetView, search]);
 
   /**
@@ -365,11 +362,7 @@ function DealsContent() {
       }
 
       if (query !== "") {
-        deals = deals.filter(
-          (deal) =>
-            deal.title.toLowerCase().includes(query) ||
-            deal.description.toLowerCase().includes(query),
-        );
+        deals = deals.filter((deal) => matchesDealSearch(deal, query));
       }
 
       if (deals.length > 1) {

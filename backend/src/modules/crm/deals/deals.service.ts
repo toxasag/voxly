@@ -2,6 +2,7 @@ import { nullIfBlank } from "../../../lib/string.utils.js";
 import {
   appendExcludedIdsCondition,
   buildSortOrderBy,
+  extractCanonicalPhoneNeedle,
   nullableTextExpr,
   type SortDirection,
 } from "../../../lib/table-query.js";
@@ -315,8 +316,27 @@ export class DealsService {
     }
 
     if (options.search !== undefined && options.search.trim().length > 0) {
-      params.push(`%${options.search.trim()}%`);
+      const trimmedSearch = options.search.trim();
+      params.push(`%${trimmedSearch}%`);
       const placeholder = `$${params.length}`;
+
+      const phoneNeedle = extractCanonicalPhoneNeedle(trimmedSearch);
+      let contactPhoneDigitsSql = "";
+      let companyPhoneDigitsSql = "";
+      if (phoneNeedle !== null) {
+        params.push(`%${phoneNeedle}%`);
+        const phonePlaceholder = `$${params.length}`;
+        contactPhoneDigitsSql = `
+                OR regexp_replace(COALESCE(ct.phone, ''), '\\D', '', 'g') LIKE ${phonePlaceholder}
+                OR regexp_replace(COALESCE(ct.whatsapp, ''), '\\D', '', 'g') LIKE ${phonePlaceholder}
+                OR EXISTS (
+                  SELECT 1 FROM jsonb_array_elements(COALESCE(ct.additional_phones, '[]'::jsonb)) AS ep
+                  WHERE regexp_replace(COALESCE(ep->>'number', ''), '\\D', '', 'g') LIKE ${phonePlaceholder}
+                )`;
+        companyPhoneDigitsSql = `
+                OR regexp_replace(COALESCE(co.phone, ''), '\\D', '', 'g') LIKE ${phonePlaceholder}`;
+      }
+
       conditions.push(
         `(d.title ILIKE ${placeholder}
           OR d.description ILIKE ${placeholder}
@@ -326,13 +346,29 @@ export class DealsService {
               AND (
                 ct.first_name ILIKE ${placeholder}
                 OR ct.last_name ILIKE ${placeholder}
+                OR CONCAT_WS(' ', ct.first_name, ct.last_name) ILIKE ${placeholder}
                 OR ct.phone ILIKE ${placeholder}
+                OR ct.whatsapp ILIKE ${placeholder}
+                OR ct.email ILIKE ${placeholder}
+                OR ct.telegram_username ILIKE ${placeholder}
+                OR EXISTS (
+                  SELECT 1 FROM jsonb_array_elements(COALESCE(ct.additional_phones, '[]'::jsonb)) AS ep
+                  WHERE ep->>'number' ILIKE ${placeholder}
+                )
+                OR EXISTS (
+                  SELECT 1 FROM jsonb_array_elements(COALESCE(ct.socials, '[]'::jsonb)) AS sc
+                  WHERE sc->>'value' ILIKE ${placeholder}
+                )${contactPhoneDigitsSql}
               )
           )
           OR EXISTS (
             SELECT 1 FROM companies co
             WHERE co.id = d.company_id AND co.tenant_id = d.tenant_id AND co.deleted_at IS NULL
-              AND (co.name ILIKE ${placeholder} OR co.phone ILIKE ${placeholder})
+              AND (
+                co.name ILIKE ${placeholder}
+                OR co.phone ILIKE ${placeholder}
+                OR co.email ILIKE ${placeholder}${companyPhoneDigitsSql}
+              )
           ))`,
       );
     }
