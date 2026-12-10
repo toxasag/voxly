@@ -4397,6 +4397,7 @@
     async function executeSendMessage(fullText, isDraft, attachment, attachmentType, retryCount) {
       retryCount = retryCount || 0;
       var MAX_RETRIES = 3;
+      var retryScheduled = false;
 
       if (!isDraft) {
         isBotResponding = true;
@@ -4467,7 +4468,9 @@
         };
 
         var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-        var timeoutId = controller ? setTimeout(function () { controller.abort(); }, 45000) : null;
+        var timeoutId = controller ? setTimeout(function () {
+          try { controller.abort(new Error('timeout_55s')); } catch (_) { controller.abort(); }
+        }, 55000) : null;
 
         var res = await fetch(apiUrl + '/api/v1/public/chat/message/' + channelAccountId, {
           method: 'POST',
@@ -4527,6 +4530,7 @@
         showTypingIndicator(false);
         if (!isDraft) {
           if (retryCount < MAX_RETRIES) {
+            retryScheduled = true;
             var delays = [3000, 6000, 10000];
             var delayMs = delays[retryCount] || 5000;
             var seconds = Math.round(delayMs / 1000);
@@ -4543,7 +4547,7 @@
           }
         }
       } finally {
-        if (!isDraft && (retryCount === 0 || retryCount >= MAX_RETRIES)) {
+        if (!isDraft && !retryScheduled) {
           isBotResponding = false;
           showTypingIndicator(false);
 
