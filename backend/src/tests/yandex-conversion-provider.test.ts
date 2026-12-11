@@ -155,4 +155,39 @@ describe("YandexConversionProvider", () => {
     expect(bodyStr).toContain("lead");
     expect(bodyStr).toContain("15000");
   });
+
+  it("maps built-in channel events to lowercase and preserves case for custom channelGoals", async () => {
+    const uploadedTargets: string[] = [];
+
+    globalThis.fetch = vi.fn().mockImplementation(async (_url: string | URL | Request, init?: RequestInit) => {
+      const bodyStr = Buffer.isBuffer(init?.body) ? init.body.toString("utf-8") : String(init?.body ?? "");
+      uploadedTargets.push(bodyStr);
+      return new Response(JSON.stringify({ uploading: { id: 777, status: "UPLOADED" } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    for (const ev of ["WhatsApp", "Telegram", "MAX", "WA_Custom_Goal", "TG"]) {
+      const res = await provider.sendEvent(
+        {
+          tenantId: "tenant-1",
+          eventName: ev,
+          ymUid: "1794309270387294568",
+          isTest: false,
+        },
+        {
+          counterId: "114153352",
+          oauthToken: "test_oauth_token",
+        },
+      );
+      expect(res.success).toBe(true);
+    }
+
+    expect(uploadedTargets[0]).toContain('"whatsapp"');
+    expect(uploadedTargets[1]).toContain('"telegram"');
+    expect(uploadedTargets[2]).toContain('"max"');
+    expect(uploadedTargets[3]).toContain('"WA_Custom_Goal"');
+    expect(uploadedTargets[4]).toContain('"TG"');
+  });
 });

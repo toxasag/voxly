@@ -71,7 +71,7 @@ export function ConfigureLinkModal({
       const msg = text.trim() ? `?text=${encodeURIComponent(text.trim())}` : "";
       direct = `https://wa.me/${cleanId}${msg}`;
     } else if (channel === "max") {
-      direct = `https://max.ru/${cleanId}`;
+      direct = account.links?.directUrl || account.maxLink || (/^\d+$/.test(cleanId) ? "" : `https://max.ru/${cleanId}`);
     } else {
       // Telegram User
       const isDigits = /^\d+$/.test(cleanId);

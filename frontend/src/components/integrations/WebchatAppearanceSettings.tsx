@@ -2195,8 +2195,11 @@ export function WebchatAppearanceSettings({ account, onBack }: WebchatAppearance
                                 const foundAcc = maxAccounts.find((a) => a.id === selectedId);
                                 if (foundAcc) {
                                   const accCreds = (foundAcc.credentials ?? {}) as Record<string, unknown>;
-                                  if (typeof accCreds.maxLink === "string" && accCreds.maxLink.trim()) {
-                                    setMaxLink(accCreds.maxLink.trim());
+                                  const cand =
+                                    foundAcc.maxLink ||
+                                    (typeof accCreds.maxLink === "string" ? accCreds.maxLink : "");
+                                  if (cand.trim()) {
+                                    setMaxLink(cand.trim());
                                   }
                                 }
                               }}
@@ -2229,6 +2232,11 @@ export function WebchatAppearanceSettings({ account, onBack }: WebchatAppearance
                               <p className="text-[11px] text-[#888888]">
                                 В приложении MAX откройте свой профиль → «Поделиться профилем» → скопируйте ссылку (вид: <code className="font-mono text-[#6366f1]">https://max.ru/u/...</code>) и вставьте сюда. По ней клиенты с сайта будут сразу переходить в личный диалог.
                               </p>
+                              {maxEnabled && !maxLink.trim() && (
+                                <p className="text-[11px] font-medium text-amber-700 bg-amber-50 border border-amber-200 rounded px-2 py-1">
+                                  Кнопка MAX не отобразится в виджете на сайте, пока поле «Ссылка на диалог в MAX» пустое.
+                                </p>
+                              )}
                             </div>
                           </div>
                         ) : (
@@ -2460,7 +2468,7 @@ export function WebchatAppearanceSettings({ account, onBack }: WebchatAppearance
                                 Перейти &rarr;
                               </span>
                             </div>
-                          ) : singleTarget === "max" && (maxLink || maxAccountId) ? (
+                          ) : singleTarget === "max" && Boolean(maxLink.trim()) ? (
                             <div className="flex items-center justify-between border-b border-indigo-500/20 bg-indigo-500/10 px-3 py-2 text-xs text-indigo-700">
                               <div className="flex items-center gap-1.5 min-w-0">
                                 <MaxIcon className="h-3.5 w-3.5 text-indigo-600 shrink-0" />
@@ -2483,22 +2491,27 @@ export function WebchatAppearanceSettings({ account, onBack }: WebchatAppearance
                               Продолжить в:
                             </span>
                             <div className="flex items-center gap-1.5 flex-wrap justify-end">
-                              {telegramEnabled && (
+                              {telegramEnabled && Boolean(telegramBot.trim() || telegramAccountId) && (
                                 <span className="inline-flex items-center gap-1 rounded bg-[#0284c7] px-2 py-0.5 text-[10px] font-medium text-white shadow-2xs">
                                   <TelegramIcon className="h-2.5 w-2.5" />
                                   <span>Telegram</span>
                                 </span>
                               )}
-                              {whatsappEnabled && (
+                              {whatsappEnabled && Boolean(whatsappPhone.trim() || whatsappAccountId) && (
                                 <span className="inline-flex items-center gap-1 rounded bg-[#16a34a] px-2 py-0.5 text-[10px] font-medium text-white shadow-2xs">
                                   <WhatsAppIcon className="h-2.5 w-2.5" />
                                   <span>WhatsApp</span>
                                 </span>
                               )}
-                              {maxEnabled && (
+                              {maxEnabled && Boolean(maxLink.trim()) && (
                                 <span className="inline-flex items-center gap-1 rounded bg-[#6366f1] px-2 py-0.5 text-[10px] font-medium text-white shadow-2xs">
                                   <MaxIcon className="h-2.5 w-2.5" />
                                   <span>MAX</span>
+                                </span>
+                              )}
+                              {maxEnabled && !maxLink.trim() && (
+                                <span className="inline-flex items-center gap-1 rounded border border-dashed border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-medium text-amber-700">
+                                  MAX: нужна ссылка
                                 </span>
                               )}
                             </div>

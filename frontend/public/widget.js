@@ -175,19 +175,25 @@
       waDefaultPreText: 'Здравствуйте! [ID:ref_{visitorId}]',
       prechatTgTitle: 'Написать в Telegram',
       prechatWaTitle: 'Написать в WhatsApp',
-      prechatTgSub: 'Свяжитесь с нами напрямую',
-      prechatWaSub: 'Ответим в течение 2 минут',
-      prechatTgCta: 'Перейти в Telegram',
-      prechatWaCta: 'Перейти в WhatsApp',
-      prechatPreviewLabel: 'Текст сообщения в чате:',
-      prechatPreviewTemplate: 'Здравствуйте! Меня зовут {name}. (код: vx-...)',
-      prechatYourName: '[Ваше имя]',
-      prechatNameLabel: 'Как к вам обращаться? *',
+      prechatMaxTitle: 'Написать в MAX',
+      prechatTgSub: 'обычно отвечает за 2 мин',
+      prechatWaSub: 'в сети',
+      prechatMaxSub: 'быстрый ответ в MAX',
+      prechatTgCta: 'Отправить в Telegram',
+      prechatWaCta: 'Отправить в WhatsApp',
+      prechatMaxCta: 'Перейти в MAX',
+      prechatNameLabel: 'Ваше имя *',
       prechatNamePlaceholder: 'Например, Иван',
-      prechatNoteLabel: 'Тема или вопрос (необязательно)',
-      prechatNotePlaceholder: 'Например, консультация по ценам',
-      prechatFooterNote: 'Код диалога свяжет обращение с сайтом без потери истории и контактов',
-      prechatPreparing: 'Подготовка перехода...',
+      prechatPhoneLabel: 'Телефон (необязательно)',
+      prechatPhonePlaceholder: '+7 (999) 000-00-00',
+      prechatMsgLabel: 'Сообщение *',
+      prechatMsgPlaceholder: 'Напишите ваш вопрос...',
+      prechatMaxMsgPlaceholder: 'Напишите ваш вопрос (скопируем в буфер при переходе)...',
+      prechatDefaultGreeting: 'Здравствуйте! Напишите имя и ваш вопрос — сразу передадим менеджеру.',
+      prechatRequiredError: 'Укажите ваше имя и текст сообщения',
+      prechatMaxClipboardHint: 'Текст вопроса скопируется в буфер — просто вставьте его в чат MAX',
+      prechatFooterNote: 'После нажатия откроется приложение мессенджера с вашим обращением',
+      prechatPreparing: 'Переход...',
       prechatDefaultVisitorName: 'Посетитель',
       prechatCloseTitle: 'Закрыть',
     },
@@ -236,19 +242,25 @@
       waDefaultPreText: 'Hello! [ID:ref_{visitorId}]',
       prechatTgTitle: 'Chat in Telegram',
       prechatWaTitle: 'Chat in WhatsApp',
-      prechatTgSub: 'Connect with us directly',
-      prechatWaSub: 'We will reply within 2 minutes',
-      prechatTgCta: 'Continue to Telegram',
-      prechatWaCta: 'Continue to WhatsApp',
-      prechatPreviewLabel: 'Message text in chat:',
-      prechatPreviewTemplate: 'Hello! My name is {name}. (code: vx-...)',
-      prechatYourName: '[Your name]',
-      prechatNameLabel: 'What is your name? *',
+      prechatMaxTitle: 'Chat in MAX',
+      prechatTgSub: 'typically replies in 2 min',
+      prechatWaSub: 'online',
+      prechatMaxSub: 'fast reply in MAX',
+      prechatTgCta: 'Send in Telegram',
+      prechatWaCta: 'Send in WhatsApp',
+      prechatMaxCta: 'Continue to MAX',
+      prechatNameLabel: 'Your name *',
       prechatNamePlaceholder: 'e.g., John',
-      prechatNoteLabel: 'Topic or question (optional)',
-      prechatNotePlaceholder: 'e.g., pricing questions',
-      prechatFooterNote: 'The conversation code connects your inquiry to this site',
-      prechatPreparing: 'Preparing redirect...',
+      prechatPhoneLabel: 'Phone (optional)',
+      prechatPhonePlaceholder: '+1 (555) 000-0000',
+      prechatMsgLabel: 'Message *',
+      prechatMsgPlaceholder: 'Type your question...',
+      prechatMaxMsgPlaceholder: 'Type your question (we will copy it for MAX)...',
+      prechatDefaultGreeting: 'Hello! Enter your name and question to start the chat.',
+      prechatRequiredError: 'Please enter your name and message',
+      prechatMaxClipboardHint: 'Your message will be copied to clipboard — just paste it in MAX',
+      prechatFooterNote: 'Your messenger app will open with your inquiry',
+      prechatPreparing: 'Opening...',
       prechatDefaultVisitorName: 'Visitor',
       prechatCloseTitle: 'Close',
     },
@@ -1905,10 +1917,13 @@
       color: #ffffff !important;
     }
     .getvoxly-prechat-header.theme-telegram {
-      background: #2AABEE !important;
+      background: #1c93e3 !important;
     }
     .getvoxly-prechat-header.theme-whatsapp {
       background: #075E54 !important;
+    }
+    .getvoxly-prechat-header.theme-max {
+      background: #5b5ce6 !important;
     }
     .getvoxly-prechat-header-left {
       display: flex !important;
@@ -1925,17 +1940,28 @@
       align-items: center !important;
       justify-content: center !important;
       flex-shrink: 0 !important;
+      overflow: hidden !important;
     }
     .getvoxly-prechat-title {
-      font-size: 13px !important;
-      font-weight: 600 !important;
+      font-size: 13.5px !important;
+      font-weight: 700 !important;
       line-height: 1.2 !important;
     }
     .getvoxly-prechat-sub {
       font-size: 11px !important;
-      opacity: 0.85 !important;
+      opacity: 0.9 !important;
       line-height: 1.2 !important;
-      margin-top: 1px !important;
+      margin-top: 2px !important;
+      display: flex !important;
+      align-items: center !important;
+      gap: 5px !important;
+    }
+    .getvoxly-prechat-online-dot {
+      width: 7px !important;
+      height: 7px !important;
+      border-radius: 50% !important;
+      background: #4ade80 !important;
+      display: inline-block !important;
     }
     .getvoxly-prechat-close {
       background: transparent !important;
@@ -1957,35 +1983,38 @@
       padding: 14px !important;
       display: flex !important;
       flex-direction: column !important;
-      gap: 12px !important;
+      gap: 10px !important;
       background: #ffffff !important;
       overflow-y: auto !important;
     }
-    .getvoxly-prechat-preview-box {
-      border-radius: 8px !important;
-      padding: 10px 12px !important;
-      font-size: 12px !important;
+    .getvoxly-prechat-body.theme-whatsapp {
+      background: #efeae2 !important;
+    }
+    .getvoxly-prechat-body.theme-telegram {
+      background: #e6ebee !important;
+    }
+    .getvoxly-prechat-body.theme-max {
+      background: #f3f4ff !important;
+    }
+    .getvoxly-prechat-bubble {
+      align-self: flex-start !important;
+      max-width: 90% !important;
+      border-radius: 12px 12px 12px 4px !important;
+      padding: 9px 12px !important;
+      font-size: 12.5px !important;
       line-height: 1.4 !important;
-      border: 1px solid #e5e5e5 !important;
-      background: #fafafa !important;
+      color: #111111 !important;
+      background: #ffffff !important;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08) !important;
     }
-    .getvoxly-prechat-preview-box.theme-telegram {
-      background: #eef7fe !important;
-      border-color: #cbe6fa !important;
-      color: #0c4a6e !important;
-    }
-    .getvoxly-prechat-preview-box.theme-whatsapp {
-      background: #dcf8c6 !important;
-      border-color: #c7e8a9 !important;
-      color: #064e3b !important;
-    }
-    .getvoxly-prechat-preview-label {
-      font-size: 10px !important;
-      font-weight: 600 !important;
-      text-transform: uppercase !important;
-      letter-spacing: 0.05em !important;
-      opacity: 0.7 !important;
-      margin-bottom: 4px !important;
+    .getvoxly-prechat-form-card {
+      background: #ffffff !important;
+      border-radius: 12px !important;
+      padding: 12px !important;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06) !important;
+      display: flex !important;
+      flex-direction: column !important;
+      gap: 9px !important;
     }
     .getvoxly-prechat-field {
       display: flex !important;
@@ -1993,31 +2022,50 @@
       gap: 4px !important;
     }
     .getvoxly-prechat-label {
-      font-size: 11.5px !important;
+      font-size: 11px !important;
       font-weight: 600 !important;
-      color: #111111 !important;
+      color: #444444 !important;
     }
-    .getvoxly-prechat-input {
+    .getvoxly-prechat-input,
+    .getvoxly-prechat-textarea {
       width: 100% !important;
-      height: 34px !important;
-      padding: 0 10px !important;
-      border: 1px solid #e5e5e5 !important;
-      border-radius: 6px !important;
-      font-size: 12.5px !important;
+      padding: 8px 10px !important;
+      border: 1px solid #e2e4e8 !important;
+      border-radius: 8px !important;
+      font-size: 13px !important;
+      font-family: inherit !important;
       color: #111111 !important;
       background: #ffffff !important;
       outline: none !important;
       box-sizing: border-box !important;
       transition: border-color 0.15s, box-shadow 0.15s !important;
     }
-    .getvoxly-prechat-input:focus {
+    .getvoxly-prechat-input {
+      height: 36px !important;
+    }
+    .getvoxly-prechat-textarea {
+      min-height: 68px !important;
+      resize: vertical !important;
+      line-height: 1.35 !important;
+    }
+    .getvoxly-prechat-input:focus,
+    .getvoxly-prechat-textarea:focus {
       border-color: #4a38f5 !important;
-      box-shadow: 0 0 0 2px rgba(74, 56, 245, 0.15) !important;
+      box-shadow: 0 0 0 2px rgba(74, 56, 245, 0.14) !important;
+    }
+    .getvoxly-prechat-error {
+      font-size: 11.5px !important;
+      color: #dc2626 !important;
+      background: #fef2f2 !important;
+      border: 1px solid #fecaca !important;
+      border-radius: 6px !important;
+      padding: 6px 8px !important;
+      display: none !important;
     }
     .getvoxly-prechat-submit {
       width: 100% !important;
-      height: 38px !important;
-      border-radius: 8px !important;
+      height: 40px !important;
+      border-radius: 10px !important;
       border: none !important;
       font-size: 13px !important;
       font-weight: 600 !important;
@@ -2031,18 +2079,21 @@
       transition: opacity 0.15s, transform 0.1s ease !important;
     }
     .getvoxly-prechat-submit:hover {
-      opacity: 0.92 !important;
+      opacity: 0.93 !important;
       transform: translateY(-1px) !important;
     }
     .getvoxly-prechat-submit.btn-telegram {
-      background: #2AABEE !important;
+      background: #229ed9 !important;
     }
     .getvoxly-prechat-submit.btn-whatsapp {
       background: #25D366 !important;
     }
+    .getvoxly-prechat-submit.btn-max {
+      background: #5b5ce6 !important;
+    }
     .getvoxly-prechat-footer-note {
       font-size: 10.5px !important;
-      color: #888888 !important;
+      color: #777777 !important;
       text-align: center !important;
       line-height: 1.3 !important;
     }
@@ -3436,16 +3487,128 @@
     if (badge) badge.addEventListener('click', openWidget);
     if (closeBtn) closeBtn.addEventListener('click', closeWidget);
 
-    function trackMessengerClick(mType) {
+    function generateZwToken() {
+      var chars = '0123456789abcdef';
+      var out = '';
+      for (var i = 0; i < 6; i++) {
+        out += chars.charAt(Math.floor(Math.random() * 16));
+      }
+      return out;
+    }
+
+    function encodeZeroWidth(hexToken) {
+      var clean = String(hexToken || '').toLowerCase();
+      if (!/^[0-9a-f]{4,8}$/.test(clean)) return '';
+      var ZERO = '\u200B';
+      var ONE = '\u200C';
+      var FRAME = '\u200D';
+      var bits = '';
+      for (var i = 0; i < clean.length; i++) {
+        var nibble = parseInt(clean.charAt(i), 16).toString(2);
+        while (nibble.length < 4) nibble = '0' + nibble;
+        bits += nibble;
+      }
+      var res = FRAME;
+      for (var b = 0; b < bits.length; b++) {
+        res += bits.charAt(b) === '1' ? ONE : ZERO;
+      }
+      return res + FRAME;
+    }
+
+    function generateSessionToken() {
+      var chars = '0123456789abcdef';
+      var out = 'ref_';
+      for (var i = 0; i < 16; i++) {
+        out += chars.charAt(Math.floor(Math.random() * 16));
+      }
+      return out;
+    }
+
+    function escapeHtmlAttr(str) {
+      return String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function refreshLiveTrackingIds() {
+      try {
+        var liveYm = getCookie('_ym_uid');
+        if (liveYm) ymUid = liveYm;
+        var liveYandexUid = getCookie('yandexuid');
+        if (liveYandexUid) yandexuid = liveYandexUid;
+        var liveGa = getCookie('_ga');
+        if (liveGa) gaId = liveGa;
+      } catch (e) {}
+    }
+
+    function sendPreChatLeadBeacon(payload) {
+      var url = 'https://api.getvoxly.ru/api/v1/analytics/pre-chat-lead';
+      var bodyStr = JSON.stringify(payload);
+      try {
+        if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+          var blob = new Blob([bodyStr], { type: 'application/json' });
+          if (navigator.sendBeacon(url, blob)) {
+            return;
+          }
+        }
+      } catch (e) {}
+      try {
+        fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: bodyStr,
+          keepalive: true
+        }).catch(function () {});
+      } catch (e) {}
+    }
+
+    function buildMessengerDirectUrl(mType, baseUrl, accountType, msgText, zwToken, sessionToken) {
+      var cleanBase = String(baseUrl || '').split('?')[0];
+      var textWithZw = String(msgText || '').trim() + encodeZeroWidth(zwToken);
+      if (mType === 'whatsapp') {
+        return cleanBase + '?text=' + encodeURIComponent(textWithZw);
+      }
+      if (mType === 'telegram') {
+        if (accountType === 'bot') {
+          return cleanBase + '?start=' + encodeURIComponent(sessionToken);
+        }
+        return cleanBase + '?text=' + encodeURIComponent(textWithZw);
+      }
+      if (mType === 'max') {
+        if (cleanBase.indexOf('/u/') !== -1) {
+          return cleanBase;
+        }
+        return cleanBase + '?start=' + encodeURIComponent(sessionToken);
+      }
+      return baseUrl;
+    }
+
+    function navigateToMessenger(finalUrl) {
+      if (!finalUrl) return;
+      if (isMobileScreen()) {
+        window.location.href = finalUrl;
+      } else {
+        window.open(finalUrl, '_blank', 'noopener,noreferrer');
+      }
+    }
+
+    function trackMessengerClick(mType, spamFlags) {
+      if (spamFlags && (spamFlags.isPasted || spamFlags.hasUrl)) {
+        return;
+      }
       try {
         if (typeof window.ym === 'function') {
-          var cId = null;
-          if (window.Ya && window.Ya.Metrika2 && window.Ya.Metrika2.counters && window.Ya.Metrika2.counters()[0]) {
-            cId = window.Ya.Metrika2.counters()[0].id;
+          var counters = [];
+          if (window.Ya && window.Ya.Metrika2 && typeof window.Ya.Metrika2.counters === 'function') {
+            counters = window.Ya.Metrika2.counters() || [];
           }
-          if (cId) {
-            window.ym(cId, 'reachGoal', 'getvoxly_click_' + mType);
-            window.ym(cId, 'reachGoal', 'getvoxly_messenger_click');
+          for (var c = 0; c < counters.length; c++) {
+            if (counters[c] && counters[c].id) {
+              window.ym(counters[c].id, 'reachGoal', 'getvoxly_click_' + mType);
+              window.ym(counters[c].id, 'reachGoal', 'getvoxly_messenger_click');
+            }
           }
         }
       } catch (err) {}
@@ -3493,58 +3656,80 @@
       }
     }
 
-    function openPreChatModal(mType, targetUrl) {
+    function openPreChatModal(mType, targetUrl, btnMeta) {
       if (!prechatModalEl) return;
+      refreshLiveTrackingIds();
+
+      var meta = btnMeta || {};
+      var accountType = meta.accountType || (mType === 'whatsapp' ? 'whatsapp' : mType === 'max' ? 'max' : 'user_api');
+      var targetAccountId = meta.targetAccountId || null;
+      var baseUrl = meta.baseUrl || String(targetUrl || '').split('?')[0];
 
       var isTg = mType === 'telegram';
-      var themeClass = isTg ? 'theme-telegram' : 'theme-whatsapp';
-      var btnClass = isTg ? 'btn-telegram' : 'btn-whatsapp';
-      var titleText = isTg ? t('prechatTgTitle') : t('prechatWaTitle');
-      var subText = isTg ? t('prechatTgSub') : t('prechatWaSub');
-      var ctaText = isTg ? t('prechatTgCta') : t('prechatWaCta');
+      var isMax = mType === 'max';
+      var themeClass = isTg ? 'theme-telegram' : isMax ? 'theme-max' : 'theme-whatsapp';
+      var btnClass = isTg ? 'btn-telegram' : isMax ? 'btn-max' : 'btn-whatsapp';
+      var titleText = (currentConfig && currentConfig.consultantName)
+        ? currentConfig.consultantName
+        : (isTg ? t('prechatTgTitle') : isMax ? t('prechatMaxTitle') : t('prechatWaTitle'));
+      var subText = isTg ? t('prechatTgSub') : isMax ? t('prechatMaxSub') : t('prechatWaSub');
+      var ctaText = isTg ? t('prechatTgCta') : isMax ? t('prechatMaxCta') : t('prechatWaCta');
 
       var messengerIconSvg = isTg
         ? '<svg width="18" height="18" viewBox="0 0 24 24" fill="#ffffff"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm4.64 6.8c-.15 1.58-.8 5.42-1.13 7.19-.14.75-.42 1-.68 1.03-.58.05-1.02-.38-1.58-.75-.88-.58-1.38-.94-2.23-1.5-.99-.65-.35-1.01.22-1.59.15-.15 2.71-2.48 2.76-2.69a.2.2 0 00-.05-.18c-.06-.05-.14-.03-.21-.02-.09.02-1.49.95-4.22 2.79-.4.27-.76.41-1.08.4-.36-.01-1.04-.2-1.55-.37-.63-.2-1.12-.31-1.08-.66.02-.18.27-.36.75-.55 2.92-1.27 4.86-2.11 5.83-2.51 2.78-1.16 3.35-1.36 3.73-1.36.08 0 .27.02.39.12.1.08.13.19.14.27-.01.06.01.24 0 .38z"/></svg>'
-        : '<svg width="18" height="18" viewBox="0 0 24 24" fill="#ffffff"><path d="M12.04 2C6.58 2 2.13 6.45 2.13 11.91C2.13 13.66 2.59 15.36 3.45 16.86L2.05 22L7.3 20.62C8.75 21.41 10.38 21.83 12.04 21.83C17.5 21.83 21.95 17.38 21.95 11.92C21.95 9.27 20.92 6.78 19.05 4.91C17.18 3.03 14.69 2 12.04 2M12.05 3.67C14.25 3.67 16.31 4.53 17.87 6.09C19.42 7.65 20.28 9.72 20.28 11.92C20.28 16.46 16.58 20.15 12.04 20.15C10.56 20.15 9.11 19.76 7.85 19.01L7.55 18.83L4.43 19.65L5.26 16.61L5.06 16.29C4.24 14.99 3.8 13.47 3.8 11.91C3.81 7.37 7.5 3.67 12.05 3.67M9.53 7.34C9.36 7.34 9.09 7.4 8.87 7.65C8.65 7.89 8.02 8.49 8.02 9.71C8.02 10.93 8.91 12.11 9.03 12.27C9.15 12.44 10.74 14.98 13.23 15.96C15.3 16.77 15.72 16.61 16.17 16.57C16.62 16.53 17.62 15.98 17.83 15.4C18.04 14.81 18.04 14.31 17.98 14.21C17.92 14.1 17.76 14.04 17.51 13.92C17.27 13.79 16.07 13.2 15.85 13.12C15.63 13.04 15.46 13 15.3 13.25C15.13 13.49 14.66 14.04 14.52 14.21C14.38 14.37 14.24 14.4 14 14.27C13.75 14.15 12.96 13.89 12.03 13.06C11.3 12.41 10.81 11.61 10.67 11.36C10.53 11.12 10.65 10.99 10.78 10.86C10.89 10.75 11.03 10.57 11.16 10.42C11.28 10.27 11.32 10.16 11.41 9.99C11.49 9.83 11.45 9.68 11.39 9.56C11.33 9.44 10.83 8.21 10.62 7.71C10.42 7.22 10.21 7.29 10.06 7.28C9.92 7.27 9.75 7.27 9.58 7.27"/></svg>';
+        : isMax
+          ? '<svg width="18" height="18" viewBox="0 0 24 24" fill="#ffffff"><path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/></svg>'
+          : '<svg width="18" height="18" viewBox="0 0 24 24" fill="#ffffff"><path d="M12.04 2C6.58 2 2.13 6.45 2.13 11.91C2.13 13.66 2.59 15.36 3.45 16.86L2.05 22L7.3 20.62C8.75 21.41 10.38 21.83 12.04 21.83C17.5 21.83 21.95 17.38 21.95 11.92C21.95 9.27 20.92 6.78 19.05 4.91C17.18 3.03 14.69 2 12.04 2M12.05 3.67C14.25 3.67 16.31 4.53 17.87 6.09C19.42 7.65 20.28 9.72 20.28 11.92C20.28 16.46 16.58 20.15 12.04 20.15C10.56 20.15 9.11 19.76 7.85 19.01L7.55 18.83L4.43 19.65L5.26 16.61L5.06 16.29C4.24 14.99 3.8 13.47 3.8 11.91C3.81 7.37 7.5 3.67 12.05 3.67M9.53 7.34C9.36 7.34 9.09 7.4 8.87 7.65C8.65 7.89 8.02 8.49 8.02 9.71C8.02 10.93 8.91 12.11 9.03 12.27C9.15 12.44 10.74 14.98 13.23 15.96C15.3 16.77 15.72 16.61 16.17 16.57C16.62 16.53 17.62 15.98 17.83 15.4C18.04 14.81 18.04 14.31 17.98 14.21C17.92 14.1 17.76 14.04 17.51 13.92C17.27 13.79 16.07 13.2 15.85 13.12C15.63 13.04 15.46 13 15.3 13.25C15.13 13.49 14.66 14.04 14.52 14.21C14.38 14.37 14.24 14.4 14 14.27C13.75 14.15 12.96 13.89 12.03 13.06C11.3 12.41 10.81 11.61 10.67 11.36C10.53 11.12 10.65 10.99 10.78 10.86C10.89 10.75 11.03 10.57 11.16 10.42C11.28 10.27 11.32 10.16 11.41 9.99C11.49 9.83 11.45 9.68 11.39 9.56C11.33 9.44 10.83 8.21 10.62 7.71C10.42 7.22 10.21 7.29 10.06 7.28C9.92 7.27 9.75 7.27 9.58 7.27"/></svg>';
 
-      var initialName = safeStorage.getItem('getvoxly_client_name') || '';
+      var avatarHtml = (currentConfig && currentConfig.avatarType === 'photo' && currentConfig.consultantAvatar)
+        ? '<img src="' + escapeHtmlAttr(resolveAssetUrl(currentConfig.consultantAvatar)) + '" alt="" style="width:100%;height:100%;object-fit:cover;border-radius:50%;">'
+        : messengerIconSvg;
+
+      var greetingText = (currentConfig && currentConfig.greeting)
+        ? currentConfig.greeting
+        : t('prechatDefaultGreeting');
+
+      var initialName = escapeHtmlAttr(safeStorage.getItem('getvoxly_client_name') || '');
+      var initialPhone = escapeHtmlAttr(safeStorage.getItem('getvoxly_client_phone') || '');
+      var msgPlaceholder = isMax ? t('prechatMaxMsgPlaceholder') : t('prechatMsgPlaceholder');
+      var footerText = (isMax && baseUrl.indexOf('/u/') !== -1) ? t('prechatMaxClipboardHint') : t('prechatFooterNote');
 
       prechatModalEl.innerHTML =
         '<div class="getvoxly-prechat-card">' +
           '<div class="getvoxly-prechat-header ' + themeClass + '">' +
             '<div class="getvoxly-prechat-header-left">' +
-              '<div class="getvoxly-prechat-avatar">' + messengerIconSvg + '</div>' +
+              '<div class="getvoxly-prechat-avatar">' + avatarHtml + '</div>' +
               '<div>' +
-                '<div class="getvoxly-prechat-title">' + titleText + '</div>' +
-                '<div class="getvoxly-prechat-sub">' + subText + '</div>' +
+                '<div class="getvoxly-prechat-title">' + escapeHtmlAttr(titleText) + '</div>' +
+                '<div class="getvoxly-prechat-sub"><span class="getvoxly-prechat-online-dot"></span><span>' + escapeHtmlAttr(subText) + '</span></div>' +
               '</div>' +
             '</div>' +
-            '<button class="getvoxly-prechat-close" id="getvoxly-prechat-btn-close" type="button" title="' + t('prechatCloseTitle') + '">' +
+            '<button class="getvoxly-prechat-close" id="getvoxly-prechat-btn-close" type="button" title="' + escapeHtmlAttr(t('prechatCloseTitle')) + '">' +
               '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">' +
                 '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>' +
               '</svg>' +
             '</button>' +
           '</div>' +
-          '<div class="getvoxly-prechat-body">' +
-            '<div class="getvoxly-prechat-preview-box ' + themeClass + '">' +
-              '<div class="getvoxly-prechat-preview-label">' + t('prechatPreviewLabel') + '</div>' +
-              '<div id="getvoxly-prechat-preview-text">' +
-                t('prechatPreviewTemplate', { name: initialName || ('<span style="opacity:0.6">' + t('prechatYourName') + '</span>') }) +
+          '<div class="getvoxly-prechat-body ' + themeClass + '">' +
+            '<div class="getvoxly-prechat-bubble">' + escapeHtmlAttr(greetingText) + '</div>' +
+            '<div class="getvoxly-prechat-form-card">' +
+              '<div class="getvoxly-prechat-field">' +
+                '<label class="getvoxly-prechat-label">' + escapeHtmlAttr(t('prechatNameLabel')) + '</label>' +
+                '<input class="getvoxly-prechat-input" id="getvoxly-prechat-input-name" placeholder="' + escapeHtmlAttr(t('prechatNamePlaceholder')) + '" value="' + initialName + '" autocomplete="name" />' +
               '</div>' +
-            '</div>' +
-            '<div class="getvoxly-prechat-field">' +
-              '<label class="getvoxly-prechat-label">' + t('prechatNameLabel') + '</label>' +
-              '<input class="getvoxly-prechat-input" id="getvoxly-prechat-input-name" placeholder="' + t('prechatNamePlaceholder') + '" value="' + initialName + '" autocomplete="name" />' +
-            '</div>' +
-            '<div class="getvoxly-prechat-field">' +
-              '<label class="getvoxly-prechat-label">' + t('prechatNoteLabel') + '</label>' +
-              '<input class="getvoxly-prechat-input" id="getvoxly-prechat-input-note" placeholder="' + t('prechatNotePlaceholder') + '" />' +
-            '</div>' +
-            '<button class="getvoxly-prechat-submit ' + btnClass + '" id="getvoxly-prechat-btn-submit" type="button">' +
-              messengerIconSvg + ' ' + ctaText +
-            '</button>' +
-            '<div class="getvoxly-prechat-footer-note">' +
-              t('prechatFooterNote') +
+              '<div class="getvoxly-prechat-field">' +
+                '<label class="getvoxly-prechat-label">' + escapeHtmlAttr(t('prechatPhoneLabel')) + '</label>' +
+                '<input class="getvoxly-prechat-input" id="getvoxly-prechat-input-phone" type="tel" placeholder="' + escapeHtmlAttr(t('prechatPhonePlaceholder')) + '" value="' + initialPhone + '" autocomplete="tel" />' +
+              '</div>' +
+              '<div class="getvoxly-prechat-field">' +
+                '<label class="getvoxly-prechat-label">' + escapeHtmlAttr(t('prechatMsgLabel')) + '</label>' +
+                '<textarea class="getvoxly-prechat-textarea" id="getvoxly-prechat-input-msg" placeholder="' + escapeHtmlAttr(msgPlaceholder) + '"></textarea>' +
+              '</div>' +
+              '<div class="getvoxly-prechat-error" id="getvoxly-prechat-error"></div>' +
+              '<button class="getvoxly-prechat-submit ' + btnClass + '" id="getvoxly-prechat-btn-submit" type="button">' +
+                messengerIconSvg + '<span>' + escapeHtmlAttr(ctaText) + '</span>' +
+              '</button>' +
+              '<div class="getvoxly-prechat-footer-note">' + escapeHtmlAttr(footerText) + '</div>' +
             '</div>' +
           '</div>' +
         '</div>';
@@ -3553,19 +3738,29 @@
       prechatModalEl.style.setProperty('display', 'flex', 'important');
 
       var nameInput = document.getElementById('getvoxly-prechat-input-name');
-      var noteInput = document.getElementById('getvoxly-prechat-input-note');
-      var previewText = document.getElementById('getvoxly-prechat-preview-text');
+      var phoneInput = document.getElementById('getvoxly-prechat-input-phone');
+      var msgInput = document.getElementById('getvoxly-prechat-input-msg');
+      var errEl = document.getElementById('getvoxly-prechat-error');
       var closeBtn = document.getElementById('getvoxly-prechat-btn-close');
       var submitBtn = document.getElementById('getvoxly-prechat-btn-submit');
 
-      if (nameInput) {
-        nameInput.focus();
-        nameInput.addEventListener('input', function () {
-          var val = (nameInput.value || '').trim();
-          if (previewText) {
-            previewText.innerHTML = t('prechatPreviewTemplate', { name: val || ('<span style="opacity:0.6">' + t('prechatYourName') + '</span>') });
-          }
+      var isPastedFlag = false;
+      var firstKeyAt = 0;
+
+      if (msgInput) {
+        msgInput.addEventListener('paste', function () {
+          isPastedFlag = true;
         });
+        msgInput.addEventListener('input', function () {
+          if (!firstKeyAt) firstKeyAt = Date.now();
+          if (errEl) errEl.style.setProperty('display', 'none', 'important');
+        });
+      }
+
+      if (nameInput && !nameInput.value) {
+        nameInput.focus();
+      } else if (msgInput) {
+        msgInput.focus();
       }
 
       if (closeBtn) {
@@ -3581,23 +3776,44 @@
       if (submitBtn) {
         submitBtn.addEventListener('click', function () {
           var clientName = nameInput ? (nameInput.value || '').trim() : '';
-          var clientNote = noteInput ? (noteInput.value || '').trim() : '';
+          var clientPhone = phoneInput ? (phoneInput.value || '').trim() : '';
+          var clientMsg = msgInput ? (msgInput.value || '').trim() : '';
 
-          if (clientName) {
-            safeStorage.setItem('getvoxly_client_name', clientName);
+          if (!clientName || !clientMsg) {
+            if (errEl) {
+              errEl.textContent = t('prechatRequiredError');
+              errEl.style.setProperty('display', 'block', 'important');
+            }
+            return;
           }
 
-          submitBtn.disabled = true;
-          submitBtn.innerHTML = t('prechatPreparing');
+          safeStorage.setItem('getvoxly_client_name', clientName);
+          if (clientPhone) {
+            safeStorage.setItem('getvoxly_client_phone', clientPhone);
+          }
+
+          var hasUrlFlag = /(((https?:\/\/)|(www\.))[^\s]+)/i.test(clientMsg);
+          var typingMsVal = firstKeyAt ? Math.max(0, Date.now() - firstKeyAt) : 0;
+          var zwToken = generateZwToken();
+          var sessionToken = generateSessionToken();
+
+          refreshLiveTrackingIds();
 
           var payload = {
-            name: clientName || t('prechatDefaultVisitorName'),
+            name: clientName,
+            phone: clientPhone || null,
+            message: clientMsg,
             messenger: mType,
             channelAccountId: channelAccountId,
-            sessionId: visitorId,
+            targetAccountId: targetAccountId,
+            sessionId: sessionToken,
+            zwToken: zwToken,
             abVariant: abPrechatVariant,
-            customNote: clientNote || null,
-            gaClientId: typeof gaClientId !== 'undefined' ? gaClientId : null,
+            customNote: clientMsg,
+            isPasted: isPastedFlag,
+            hasUrl: hasUrlFlag,
+            typingMs: typingMsVal,
+            gaClientId: typeof gaId !== 'undefined' ? gaId : null,
             ymClientId: typeof ymUid !== 'undefined' ? ymUid : null,
             yandexuid: typeof yandexuid !== 'undefined' ? yandexuid : null,
             gclid: (clickIds && clickIds.gclid) || null,
@@ -3611,26 +3827,18 @@
             pageUrl: typeof window !== 'undefined' ? window.location.href : ''
           };
 
-          fetch('https://api.getvoxly.ru/api/v1/analytics/pre-chat-lead', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
-          })
-            .then(function (res) { return res.json(); })
-            .then(function (json) {
-              closePreChatModal();
-              if (json && json.data && json.data.deepLink) {
-                window.open(json.data.deepLink, '_blank');
-              } else if (targetUrl) {
-                window.open(targetUrl, '_blank');
-              }
-            })
-            .catch(function () {
-              closePreChatModal();
-              if (targetUrl) {
-                window.open(targetUrl, '_blank');
-              }
-            });
+          sendPreChatLeadBeacon(payload);
+          trackMessengerClick(mType, { isPasted: isPastedFlag, hasUrl: hasUrlFlag });
+
+          if (isMax && baseUrl.indexOf('/u/') !== -1 && typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            try {
+              navigator.clipboard.writeText(clientMsg).catch(function () {});
+            } catch (e) {}
+          }
+
+          var finalUrl = buildMessengerDirectUrl(mType, baseUrl, accountType, clientMsg, zwToken, sessionToken) || targetUrl;
+          closePreChatModal();
+          navigateToMessenger(finalUrl);
         });
       }
     }
@@ -3643,19 +3851,127 @@
         var isWa = a.classList.contains('btn-whatsapp') || a.classList.contains('is-whatsapp');
         var isMax = a.classList.contains('btn-max') || a.classList.contains('is-max');
         var mType = isTg ? 'telegram' : isWa ? 'whatsapp' : isMax ? 'max' : 'generic';
-        trackMessengerClick(mType);
+
+        var accountType = a.getAttribute('data-account-type') || (isWa ? 'whatsapp' : isMax ? 'max' : 'user_api');
+        var targetAccountId = a.getAttribute('data-target-account-id') || null;
+        var baseUrl = a.getAttribute('data-base-url') || (a.getAttribute('href') || '').split('?')[0];
 
         var prechatCfg = currentConfig && currentConfig.prechatModal;
         var isModalActive = prechatCfg ? prechatCfg.enabled !== false : true;
 
-        if (isModalActive && (isTg || isWa)) {
-          if (abPrechatVariant === 'modal') {
+        if (isModalActive && (isTg || isWa || isMax) && abPrechatVariant === 'modal') {
+          e.preventDefault();
+          sendPreChatTelemetry('modal_open', mType);
+          openPreChatModal(mType, a.getAttribute('href') || '', {
+            accountType: accountType,
+            targetAccountId: targetAccountId,
+            baseUrl: baseUrl
+          });
+          return;
+        }
+
+        // Direct-режим: фиксируем клик и Zero-Width/sessionToken синхронно до перехода
+        if (isTg || isWa || isMax) {
+          refreshLiveTrackingIds();
+          var zwToken = generateZwToken();
+          var sessionToken = generateSessionToken();
+          var defaultGreeting = currentConfig && currentConfig.locale === 'en' ? 'Hello!' : 'Здравствуйте!';
+
+          sendPreChatLeadBeacon({
+            name: safeStorage.getItem('getvoxly_client_name') || t('prechatDefaultVisitorName'),
+            phone: safeStorage.getItem('getvoxly_client_phone') || null,
+            message: defaultGreeting,
+            messenger: mType,
+            channelAccountId: channelAccountId,
+            targetAccountId: targetAccountId,
+            sessionId: sessionToken,
+            zwToken: zwToken,
+            abVariant: 'direct',
+            customNote: defaultGreeting,
+            gaClientId: typeof gaId !== 'undefined' ? gaId : null,
+            ymClientId: typeof ymUid !== 'undefined' ? ymUid : null,
+            yandexuid: typeof yandexuid !== 'undefined' ? yandexuid : null,
+            gclid: (clickIds && clickIds.gclid) || null,
+            gbraid: (clickIds && clickIds.gbraid) || null,
+            wbraid: (clickIds && clickIds.wbraid) || null,
+            yclid: (clickIds && clickIds.yclid) || null,
+            fbclid: (clickIds && clickIds.fbclid) || null,
+            vkclid: (clickIds && clickIds.vkclid) || null,
+            utm: utmTags || {},
+            referrer: typeof document !== 'undefined' ? document.referrer : '',
+            pageUrl: typeof window !== 'undefined' ? window.location.href : ''
+          });
+
+          sendPreChatTelemetry('direct_click', mType);
+          trackMessengerClick(mType, { isPasted: false, hasUrl: false });
+
+          var directUrl = buildMessengerDirectUrl(mType, baseUrl, accountType, defaultGreeting, zwToken, sessionToken);
+          if (directUrl) {
             e.preventDefault();
-            sendPreChatTelemetry('modal_open', mType);
-            openPreChatModal(mType, a.getAttribute('href') || '');
-            return;
-          } else {
-            sendPreChatTelemetry('direct_click', mType);
+            navigateToMessenger(directUrl);
+          }
+        }
+      });
+    }
+
+    // Глобальный перехват кастомных кнопок на сайте (.getvoxly-wa / .getvoxly-tg / .getvoxly-max)
+    // и обогащение внешних Smart Links (https://api.getvoxly.ru/to/...) клиентскими ID
+    if (typeof document !== 'undefined' && !window.__gvx_global_links_bound__) {
+      window.__gvx_global_links_bound__ = true;
+      document.addEventListener('click', function (e) {
+        var el = e.target && e.target.closest ? e.target.closest('.getvoxly-wa, .getvoxly-tg, .getvoxly-max, a[href*="/to/"]') : null;
+        if (!el) return;
+        if (msgContainer && msgContainer.contains(el)) return;
+
+        var customType = el.classList.contains('getvoxly-wa')
+          ? 'whatsapp'
+          : el.classList.contains('getvoxly-tg')
+            ? 'telegram'
+            : el.classList.contains('getvoxly-max')
+              ? 'max'
+              : null;
+
+        if (customType && currentConfig && Array.isArray(currentConfig.messengerButtons)) {
+          for (var idx = 0; idx < currentConfig.messengerButtons.length; idx++) {
+            var btnItem = currentConfig.messengerButtons[idx];
+            if (btnItem && btnItem.type === customType) {
+              e.preventDefault();
+              sendPreChatTelemetry('modal_open', customType);
+              openPreChatModal(customType, btnItem.url, {
+                accountType: btnItem.accountType || customType,
+                targetAccountId: btnItem.channelAccountId || null,
+                baseUrl: btnItem.url
+              });
+              return;
+            }
+          }
+        }
+
+        if (el.tagName === 'A') {
+          var rawHref = el.getAttribute('href') || '';
+          if (rawHref.indexOf('getvoxly.ru/to/') !== -1 || rawHref.indexOf('/to/') === 0) {
+            try {
+              refreshLiveTrackingIds();
+              var parsedUrl = new URL(rawHref, window.location.href);
+              if (ymUid && !parsedUrl.searchParams.get('ym_client_id')) parsedUrl.searchParams.set('ym_client_id', ymUid);
+              if (yandexuid && !parsedUrl.searchParams.get('yandexuid')) parsedUrl.searchParams.set('yandexuid', yandexuid);
+              if (gaId && !parsedUrl.searchParams.get('ga_client_id')) parsedUrl.searchParams.set('ga_client_id', gaId);
+              if (clickIds && clickIds.yclid && !parsedUrl.searchParams.get('yclid')) parsedUrl.searchParams.set('yclid', clickIds.yclid);
+              if (clickIds && clickIds.gclid && !parsedUrl.searchParams.get('gclid')) parsedUrl.searchParams.set('gclid', clickIds.gclid);
+              if (clickIds && clickIds.fbclid && !parsedUrl.searchParams.get('fbclid')) parsedUrl.searchParams.set('fbclid', clickIds.fbclid);
+              if (clickIds && clickIds.vkclid && !parsedUrl.searchParams.get('vkclid')) parsedUrl.searchParams.set('vkclid', clickIds.vkclid);
+              if (utmTags) {
+                ['utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'utm_term'].forEach(function (uKey) {
+                  if (utmTags[uKey] && !parsedUrl.searchParams.get(uKey)) {
+                    parsedUrl.searchParams.set(uKey, utmTags[uKey]);
+                  }
+                });
+              }
+              if (!parsedUrl.searchParams.get('page_url')) {
+                parsedUrl.searchParams.set('page_url', window.location.href);
+              }
+              el.setAttribute('href', parsedUrl.toString());
+            } catch (err) {}
           }
         }
       });
@@ -4133,8 +4449,15 @@
             if (buttons.length === 1) {
               var b = buttons[0];
               var linkHref = b.url;
+              var bAccType = b.accountType || (b.type === 'whatsapp' ? 'whatsapp' : b.type === 'max' ? 'max' : 'user_api');
+              var bTargetId = b.channelAccountId || '';
               if (b.type === 'telegram') {
-                linkHref += (linkHref.indexOf('?') === -1 ? '?start=ref_' + visitorId : '&start=ref_' + visitorId);
+                if (bAccType === 'bot') {
+                  linkHref += (linkHref.indexOf('?') === -1 ? '?start=ref_' + visitorId : '&start=ref_' + visitorId);
+                } else {
+                  var tgDef = currentConfig && currentConfig.locale === 'en' ? 'Hello!' : 'Здравствуйте!';
+                  linkHref += (linkHref.indexOf('?') === -1 ? '?text=' : '&text=') + encodeURIComponent(tgDef);
+                }
               } else if (b.type === 'whatsapp') {
                 var waSep = linkHref.indexOf('?') === -1 ? '?' : '&';
                 linkHref += waSep + 'text=' + encodeURIComponent(t('waDefaultPreText', { visitorId: visitorId }));
@@ -4154,7 +4477,7 @@
               }
 
               var actionText = t('bannerActionText');
-              msgContainer.innerHTML = '<a href="' + linkHref + '" target="_blank" rel="noopener noreferrer" class="getvoxly-msg-banner-single is-' + b.type + '">' +
+              msgContainer.innerHTML = '<a href="' + linkHref + '" data-account-type="' + escapeHtmlAttr(bAccType) + '" data-target-account-id="' + escapeHtmlAttr(bTargetId) + '" data-base-url="' + escapeHtmlAttr(b.url) + '" target="_blank" rel="noopener noreferrer" class="getvoxly-msg-banner-single is-' + b.type + '">' +
                 '<div class="getvoxly-msg-banner-left">' +
                   iconSvg +
                   '<span class="getvoxly-msg-banner-title">' + t('bannerContinueIn', { label: b.label }) + '</span>' +
@@ -4166,8 +4489,15 @@
               for (var j = 0; j < buttons.length; j++) {
                 var btn = buttons[j];
                 var href = btn.url;
+                var btnAccType = btn.accountType || (btn.type === 'whatsapp' ? 'whatsapp' : btn.type === 'max' ? 'max' : 'user_api');
+                var btnTargetId = btn.channelAccountId || '';
                 if (btn.type === 'telegram') {
-                  href += (href.indexOf('?') === -1 ? '?start=ref_' + visitorId : '&start=ref_' + visitorId);
+                  if (btnAccType === 'bot') {
+                    href += (href.indexOf('?') === -1 ? '?start=ref_' + visitorId : '&start=ref_' + visitorId);
+                  } else {
+                    var tgDef2 = currentConfig && currentConfig.locale === 'en' ? 'Hello!' : 'Здравствуйте!';
+                    href += (href.indexOf('?') === -1 ? '?text=' : '&text=') + encodeURIComponent(tgDef2);
+                  }
                 } else if (btn.type === 'whatsapp') {
                   var waSep2 = href.indexOf('?') === -1 ? '?' : '&';
                   href += waSep2 + 'text=' + encodeURIComponent(t('waDefaultPreText', { visitorId: visitorId }));
@@ -4184,7 +4514,7 @@
                 } else if (btn.type === 'max') {
                   icon = '<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/></svg>';
                 }
-                buttonsHtml += '<a href="' + href + '" target="_blank" rel="noopener noreferrer" class="getvoxly-msg-btn-pill btn-' + btn.type + '">' + icon + ' ' + btn.label + '</a>';
+                buttonsHtml += '<a href="' + href + '" data-account-type="' + escapeHtmlAttr(btnAccType) + '" data-target-account-id="' + escapeHtmlAttr(btnTargetId) + '" data-base-url="' + escapeHtmlAttr(btn.url) + '" target="_blank" rel="noopener noreferrer" class="getvoxly-msg-btn-pill btn-' + btn.type + '">' + icon + ' ' + btn.label + '</a>';
               }
 
               msgContainer.innerHTML = '<div class="getvoxly-msg-bar-multi">' +

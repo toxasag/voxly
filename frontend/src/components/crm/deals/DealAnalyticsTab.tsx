@@ -16,6 +16,7 @@ import {
   HardDrive,
   Laptop,
   Layers,
+  Link2,
   MapPin,
   MessageCircle,
   Monitor,
@@ -59,6 +60,35 @@ interface DeviceInfoData {
   maxTouchPoints?: number;
   canvasHash?: string;
   gpuRenderer?: string;
+}
+
+interface AttributionMatchMeta {
+  method?: string;
+  confidence?: number;
+  delaySeconds?: number;
+  sessionId?: string;
+  matchedAt?: string;
+  isPasted?: boolean;
+  hasUrl?: boolean;
+}
+
+const ATTRIBUTION_METHOD_LABELS: Record<string, string> = {
+  zw_token: "Невидимая метка",
+  start_token: "Стартовый токен (/start)",
+  lead_code: "Код лида",
+  bot_start_user: "Старт бота (/start)",
+  phone_exact: "Совпадение телефона",
+  text_similarity: "Совпадение текста",
+  name_time_window: "Совпадение имени + окно",
+  time_window_unique: "Временное окно",
+};
+
+function formatDelayLabel(seconds: number | undefined): string {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds)) return "";
+  if (seconds < 60) return `${seconds} сек`;
+  const mins = Math.floor(seconds / 60);
+  const rem = seconds % 60;
+  return rem > 0 ? `${mins} мин ${rem} сек` : `${mins} мин`;
 }
 
 interface VisitorGeoData {
@@ -203,6 +233,15 @@ export function DealAnalyticsTab({ deal }: DealAnalyticsTabProps) {
   const geoLon = rawGeo?.longitude !== undefined && rawGeo.longitude !== null ? Number(rawGeo.longitude) : NaN;
   const hasValidCoords = Number.isFinite(geoLat) && Number.isFinite(geoLon);
 
+  const dealSourceMeta = (deal.sourceMetadata ?? {}) as Record<string, unknown>;
+  const rawAttributionMatch = (
+    dealFields.attribution_match && typeof dealFields.attribution_match === "object"
+      ? dealFields.attribution_match
+      : dealSourceMeta.attribution_match && typeof dealSourceMeta.attribution_match === "object"
+        ? dealSourceMeta.attribution_match
+        : undefined
+  ) as AttributionMatchMeta | undefined;
+
   const hasAnyAnalytics =
     Boolean(pageUrl) ||
     Boolean(referrer) ||
@@ -212,6 +251,7 @@ export function DealAnalyticsTab({ deal }: DealAnalyticsTabProps) {
     Boolean(webchatVisitorId) ||
     Boolean(deviceFingerprint) ||
     Boolean(rawGeo) ||
+    Boolean(rawAttributionMatch) ||
     Object.keys(utmTags).length > 0 ||
     Object.keys(clickIds).length > 0 ||
     Boolean(rawDeviceInfo.ip || rawDeviceInfo.os || rawDeviceInfo.browser);
@@ -295,6 +335,31 @@ export function DealAnalyticsTab({ deal }: DealAnalyticsTabProps) {
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+          {rawAttributionMatch && (
+            <div className="md:col-span-2 flex flex-wrap items-center justify-between gap-2 rounded-[6px] border border-[#e5e5e5] bg-[#fbfbfb] px-3 py-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <Link2 className="w-3.5 h-3.5 text-[#4a38f5] shrink-0" />
+                <span className="text-xs font-medium text-[#111111]">
+                  Склейка с сайтом:{" "}
+                  {ATTRIBUTION_METHOD_LABELS[rawAttributionMatch.method || ""] ||
+                    rawAttributionMatch.method ||
+                    "Автоматически"}
+                </span>
+              </div>
+              <div className="flex items-center gap-2 text-xs">
+                {typeof rawAttributionMatch.confidence === "number" && (
+                  <TagPill color="emerald">
+                    {Math.round(rawAttributionMatch.confidence * 100)}% уверенность
+                  </TagPill>
+                )}
+                {typeof rawAttributionMatch.delaySeconds === "number" && (
+                  <span className="font-mono tabular-nums text-[11px] text-[#666666] bg-white border border-[#e5e5e5] px-2 py-0.5 rounded-[4px]">
+                    переход за {formatDelayLabel(rawAttributionMatch.delaySeconds)}
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
           {pageUrl && (
             <div className="space-y-1">
               <span className="text-xs text-[#666666] font-medium flex items-center gap-1.5">

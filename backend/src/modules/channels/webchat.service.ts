@@ -6,6 +6,7 @@ import { extractPhoneNumber, extractEmailAddress } from "../crm/channel-identity
 import { extractNameFromText } from "../crm/identity-resolution.js";
 import { preChatModalService } from "../analytics/prechat-modal.service.js";
 import { GeoEnrichmentService } from "../../services/geo-enrichment.service.js";
+import { normalizeMaxUrl } from "./channel-links.service.js";
 
 // ---------------------------------------------------------------------------
 // Сервис публичного онлайн-чата на сайте (WebChat).
@@ -21,6 +22,8 @@ export interface WebchatMessengerButton {
   label: string;
   url: string;
   handle?: string;
+  accountType?: "bot" | "user_api" | "whatsapp" | "max";
+  channelAccountId?: string;
 }
 
 export type WebchatAttentionEffect = "none" | "shimmer" | "pulse" | "glow" | "bounce";
@@ -315,18 +318,71 @@ export class WebchatService {
 
     const messengerButtons: WebchatMessengerButton[] = [];
 
-    if (rawTg && (messengerBannerMode === "multi" ? tgEnabled : singleTarget === "telegram")) {
-      const clean = rawTg.replace(/^https?:\/\/t\.me\//, "").replace(/^@/, "");
+    let resolvedTg = rawTg;
+    const tgAccId = typeof creds.telegramAccountId === "string" ? creds.telegramAccountId : "";
+    let resolvedTgAccountType: "bot" | "user_api" = /bot$/i.test(resolvedTg.replace(/^https?:\/\/t\.me\//, "").replace(/^@/, ""))
+      ? "bot"
+      : "user_api";
+    let resolvedTgAccountId: string | undefined = tgAccId && tgAccId.length === 36 ? tgAccId : undefined;
+
+    if (tgAccId || !resolvedTg) {
+      const tgAccount = await runWithPlatformScope(() =>
+        queryOne<ChannelAccountRow & { channel: string }>(
+          `SELECT id, tenant_id, channel, label, status, external_id, credentials
+           FROM channel_accounts
+           WHERE tenant_id = $1
+             AND channel IN ('telegram', 'telegram_bot')
+             AND deleted_at IS NULL
+             AND (
+               id = $2::uuid
+               OR external_id = $3
+               OR credentials->>'username' = $4
+             )
+           ORDER BY CASE WHEN id = $2::uuid THEN 0 ELSE 1 END, created_at ASC
+           LIMIT 1`,
+          [
+            account.tenant_id,
+            tgAccId && tgAccId.length === 36 ? tgAccId : "00000000-0000-0000-0000-000000000000",
+            rawTg,
+            rawTg.replace(/^https?:\/\/t\.me\//, "").replace(/^@/, ""),
+          ],
+        ),
+      );
+      if (tgAccount) {
+        resolvedTgAccountId = tgAccount.id;
+        const tCreds = (tgAccount.credentials ?? {}) as Record<string, unknown>;
+        if (tgAccount.channel === "telegram_bot" || tCreds.botToken || tCreds.token) {
+          resolvedTgAccountType = "bot";
+        } else if (typeof tCreds.session === "string" && tCreds.session.length > 0) {
+          resolvedTgAccountType = "user_api";
+        }
+        if (!resolvedTg) {
+          const cand =
+            (typeof tCreds.username === "string" && tCreds.username.trim()) ||
+            (typeof tCreds.telegramBot === "string" && tCreds.telegramBot.trim()) ||
+            tgAccount.external_id;
+          if (cand && !/^\d+$/.test(cand.replace(/^@/, ""))) {
+            resolvedTg = cand;
+          }
+        }
+      }
+    }
+
+    if (resolvedTg && (messengerBannerMode === "multi" ? tgEnabled : singleTarget === "telegram")) {
+      const clean = resolvedTg.replace(/^https?:\/\/t\.me\//, "").replace(/^@/, "");
       messengerButtons.push({
         type: "telegram",
         label: "Telegram",
         url: `https://t.me/${clean}`,
         handle: `@${clean}`,
+        accountType: resolvedTgAccountType,
+        channelAccountId: resolvedTgAccountId,
       });
     }
 
     let resolvedWaPhone = rawWa;
     const waAccId = typeof creds.whatsappAccountId === "string" ? creds.whatsappAccountId : "";
+    let resolvedWaAccountId: string | undefined = waAccId && waAccId.length === 36 ? waAccId : undefined;
     if (waAccId || (rawWa && rawWa.replace(/\D/g, "").length < 10)) {
       const waAccount = await runWithPlatformScope(() =>
         queryOne<ChannelAccountRow>(
@@ -345,6 +401,7 @@ export class WebchatService {
         ),
       );
       if (waAccount) {
+        resolvedWaAccountId = waAccount.id;
         const waCreds = (waAccount.credentials ?? {}) as Record<string, unknown>;
         const cand = String(waCreds.phone || waCreds.ownerJid || waAccount.external_id || "");
         if (cand.replace(/\D/g, "").length >= 10) {
@@ -363,19 +420,23 @@ export class WebchatService {
           label: "WhatsApp",
           url: waUrl,
           handle: resolvedWaPhone.startsWith("+") ? resolvedWaPhone : `+${waDigits}`,
+          accountType: "whatsapp",
+          channelAccountId: resolvedWaAccountId,
         });
       }
     }
 
     let resolvedMax = rawMax;
     const maxAccId = typeof creds.maxAccountId === "string" ? creds.maxAccountId : "";
+    let resolvedMaxAccountId: string | undefined = maxAccId && maxAccId.length === 36 ? maxAccId : undefined;
+    let resolvedMaxAccountType: "max" | "bot" = "max";
     if (maxAccId || !resolvedMax || resolvedMax === "id505030516451_bot" || /^\d+$/.test(resolvedMax)) {
       const maxAccount = await runWithPlatformScope(() =>
-        queryOne<ChannelAccountRow>(
-          `SELECT id, tenant_id, label, status, external_id, credentials
+        queryOne<ChannelAccountRow & { channel: string }>(
+          `SELECT id, tenant_id, channel, label, status, external_id, credentials
            FROM channel_accounts
            WHERE tenant_id = $1
-             AND channel = 'max'
+             AND channel IN ('max', 'max_bot')
              AND deleted_at IS NULL
              AND (
                id = $2::uuid
@@ -386,6 +447,8 @@ export class WebchatService {
         ),
       );
       if (maxAccount) {
+        resolvedMaxAccountId = maxAccount.id;
+        if (maxAccount.channel === "max_bot") resolvedMaxAccountType = "bot";
         const mCreds = (maxAccount.credentials ?? {}) as Record<string, unknown>;
         const cand = typeof mCreds.maxLink === "string" ? mCreds.maxLink.trim() : "";
         if (cand) {
@@ -395,28 +458,15 @@ export class WebchatService {
     }
 
     if (resolvedMax && (messengerBannerMode === "multi" ? maxEnabled : singleTarget === "max")) {
-      const trimmed = resolvedMax.trim();
-      let maxUrl: string | null = null;
-      if (trimmed.startsWith("https://") || trimmed.startsWith("http://")) {
-        maxUrl = trimmed;
-      } else if (trimmed.startsWith("max.ru/")) {
-        maxUrl = `https://${trimmed}`;
-      } else if (trimmed.startsWith("u/") || trimmed.startsWith("/u/")) {
-        const path = trimmed.replace(/^\/+/, "");
-        maxUrl = `https://max.ru/${path}`;
-      } else {
-        const clean = trimmed.replace(/^@/, "");
-        if (!/^\d+$/.test(clean) && clean !== "id505030516451_bot") {
-          maxUrl = `https://max.ru/${clean}`;
-        }
-      }
-
+      const maxUrl = normalizeMaxUrl(resolvedMax);
       if (maxUrl) {
         messengerButtons.push({
           type: "max",
           label: "MAX",
           url: maxUrl,
           handle: resolvedMax,
+          accountType: resolvedMaxAccountType,
+          channelAccountId: resolvedMaxAccountId,
         });
       }
     }
@@ -584,10 +634,10 @@ export class WebchatService {
       messengerBannerMode,
       singleTarget,
       messengerButtons,
-      telegramBot: rawTg ? rawTg.replace(/^@/, "") : undefined,
+      telegramBot: resolvedTg ? resolvedTg.replace(/^https?:\/\/t\.me\//, "").replace(/^@/, "") : undefined,
       showTelegramBanner: showMessengerBanner && messengerButtons.some((b) => b.type === "telegram"),
-      whatsappPhone: rawWa || undefined,
-      maxLink: rawMax || undefined,
+      whatsappPhone: resolvedWaPhone || undefined,
+      maxLink: resolvedMax || undefined,
       consultantName: typeof creds.consultantName === "string" && creds.consultantName.trim().length > 0 ? creds.consultantName.trim() : undefined,
       consultantAvatar,
       avatarType,

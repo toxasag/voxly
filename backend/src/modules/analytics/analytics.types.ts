@@ -325,15 +325,24 @@ export type PreChatTelemetryEventType =
 
 export interface PreChatLeadPayload {
   name: string;
+  phone?: string | null;
+  message?: string | null;
   messenger: MessengerType;
   channelAccountId?: string | null;
+  targetAccountId?: string | null;
   sessionId?: string | null;
+  zwToken?: string | null;
   abVariant?: PreChatABVariant;
   customNote?: string | null;
+  isPasted?: boolean;
+  hasUrl?: boolean;
+  typingMs?: number | null;
   gaClientId?: string | null;
   ymClientId?: string | null;
   yandexuid?: string | null;
   gclid?: string | null;
+  gbraid?: string | null;
+  wbraid?: string | null;
   yclid?: string | null;
   fbclid?: string | null;
   vkclid?: string | null;
@@ -350,6 +359,7 @@ export interface PreChatLeadPayload {
 
 export interface PreChatLeadResult {
   leadCode: string;
+  zwToken: string;
   deepLink: string;
   messageText: string;
   sessionToken: string;
