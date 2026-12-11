@@ -234,13 +234,14 @@ export const webchatRoutes: FastifyPluginAsync = async (app: FastifyInstance) =>
         request.ip;
       const userAgent = (request.headers["user-agent"] as string) || "";
 
+      // Слушаем reply.raw, а не request.raw: в Node.js 18+/22 request.raw эмитит close сразу после чтения тела запроса
       const abortController = new AbortController();
       const onClose = (): void => {
         if (!reply.raw.writableEnded) {
           abortController.abort();
         }
       };
-      request.raw.on("close", onClose);
+      reply.raw.on("close", onClose);
 
       try {
         const result = await service.processIncomingMessage({
@@ -276,7 +277,7 @@ export const webchatRoutes: FastifyPluginAsync = async (app: FastifyInstance) =>
 
         return reply.status(200).send({ data: result });
       } finally {
-        request.raw.off("close", onClose);
+        reply.raw.off("close", onClose);
       }
     },
   );
