@@ -8,6 +8,7 @@ import {
   normalizeAnalyticsProvider,
   type AnalyticsIntegrationRow,
   type AnalyticsProvider,
+  type CanonicalAnalyticsProvider,
   type ConversionDeliveryAttemptRow,
   type ConversionEventPayload,
   type ConversionResult,
@@ -15,6 +16,7 @@ import {
   type TestQueueStatus,
 } from "./analytics.types.js";
 import type { IConversionProvider } from "./conversion-provider.interface.js";
+import { getAgencyYandexToken } from "./platform-oauth.store.js";
 import { YandexConversionProvider } from "./providers/yandex-conversion.provider.js";
 import { Ga4ConversionProvider } from "./providers/ga4-conversion.provider.js";
 import { MetaConversionProvider } from "./providers/meta-conversion.provider.js";
@@ -566,6 +568,46 @@ export class ConversionDispatcherService {
     }
   }
 
+  private async buildDecryptedConfig(
+    integration: AnalyticsIntegrationRow,
+    canonical: CanonicalAnalyticsProvider,
+  ): Promise<{ decryptedConfig: Record<string, unknown>; missingAgencyTokenError?: string }> {
+    const rawConfig = integration.config || {};
+    const decryptedConfig: Record<string, unknown> = { ...rawConfig };
+    if (!decryptedConfig.counterId && integration.counter_id) {
+      decryptedConfig.counterId = integration.counter_id;
+    }
+    if (typeof decryptedConfig.oauthToken === "string") {
+      decryptedConfig.oauthToken = safeDecrypt(decryptedConfig.oauthToken);
+    }
+    if (typeof decryptedConfig.apiSecret === "string") {
+      decryptedConfig.apiSecret = safeDecrypt(decryptedConfig.apiSecret);
+    }
+    if (typeof decryptedConfig.accessToken === "string") {
+      decryptedConfig.accessToken = safeDecrypt(decryptedConfig.accessToken);
+    }
+    if (typeof decryptedConfig.developerToken === "string") {
+      decryptedConfig.developerToken = safeDecrypt(decryptedConfig.developerToken);
+    }
+    if (typeof decryptedConfig.refreshToken === "string") {
+      decryptedConfig.refreshToken = safeDecrypt(decryptedConfig.refreshToken);
+    }
+
+    if (canonical === "yandex" && integration.auth_mode === "platform_agency") {
+      const agencyToken = await getAgencyYandexToken();
+      if (!agencyToken) {
+        return {
+          decryptedConfig: { ...decryptedConfig, oauthToken: "" },
+          missingAgencyTokenError:
+            "Агентский аккаунт Яндекс Метрики не подключён в настройках платформы",
+        };
+      }
+      decryptedConfig.oauthToken = agencyToken;
+    }
+
+    return { decryptedConfig };
+  }
+
   /**
    * Прямая синхронная проверка одного конкретного счетчика по его ID
    */
@@ -585,19 +627,18 @@ export class ConversionDispatcherService {
       };
     }
 
-    const rawConfig = integration.config || {};
-    const decryptedConfig: Record<string, unknown> = { ...rawConfig };
-    if (!decryptedConfig.counterId && integration.counter_id) {
-      decryptedConfig.counterId = integration.counter_id;
-    }
-    if (typeof decryptedConfig.oauthToken === "string") {
-      decryptedConfig.oauthToken = safeDecrypt(decryptedConfig.oauthToken);
-    }
-    if (typeof decryptedConfig.apiSecret === "string") {
-      decryptedConfig.apiSecret = safeDecrypt(decryptedConfig.apiSecret);
-    }
-    if (typeof decryptedConfig.accessToken === "string") {
-      decryptedConfig.accessToken = safeDecrypt(decryptedConfig.accessToken);
+    const { decryptedConfig, missingAgencyTokenError } = await this.buildDecryptedConfig(
+      integration,
+      canonical,
+    );
+    if (missingAgencyTokenError) {
+      return {
+        provider: integration.provider,
+        success: false,
+        eventName: "TestConversion",
+        status: 400,
+        error: missingAgencyTokenError,
+      };
     }
 
     const testPayload: ConversionEventPayload = {
@@ -666,7 +707,7 @@ export class ConversionDispatcherService {
     return withTenant(payload.tenantId, async (tx) => {
       // Получаем активные интеграции для тенанта
       const integrations = await tx.query<AnalyticsIntegrationRow>(
-        `SELECT id, tenant_id, provider, site_name, site_url, counter_id, channel_account_id, is_default, config, event_rules, is_active, created_at, updated_at
+        `SELECT id, tenant_id, provider, site_name, site_url, counter_id, channel_account_id, is_default, auth_mode, config, event_rules, is_active, created_at, updated_at
          FROM analytics_integrations
          WHERE tenant_id = $1 AND is_active = true`,
         [payload.tenantId],
@@ -719,25 +760,10 @@ export class ConversionDispatcherService {
           stageEvents[payload.stageId || ""] ||
           (payload.isWon ? "Purchase" : payload.eventName || "Lead");
 
-        const decryptedConfig: Record<string, unknown> = { ...rawConfig };
-        if (!decryptedConfig.counterId && integration.counter_id) {
-          decryptedConfig.counterId = integration.counter_id;
-        }
-        if (typeof decryptedConfig.oauthToken === "string") {
-          decryptedConfig.oauthToken = safeDecrypt(decryptedConfig.oauthToken);
-        }
-        if (typeof decryptedConfig.apiSecret === "string") {
-          decryptedConfig.apiSecret = safeDecrypt(decryptedConfig.apiSecret);
-        }
-        if (typeof decryptedConfig.accessToken === "string") {
-          decryptedConfig.accessToken = safeDecrypt(decryptedConfig.accessToken);
-        }
-        if (typeof decryptedConfig.developerToken === "string") {
-          decryptedConfig.developerToken = safeDecrypt(decryptedConfig.developerToken);
-        }
-        if (typeof decryptedConfig.refreshToken === "string") {
-          decryptedConfig.refreshToken = safeDecrypt(decryptedConfig.refreshToken);
-        }
+        const { decryptedConfig, missingAgencyTokenError } = await this.buildDecryptedConfig(
+          integration,
+          canonical,
+        );
 
         // Если Google Ads не имеет собственных API-ключей, проверяем наличие активного потока GA4 для моста
         if (canonical === "google_ads" && !decryptedConfig.ga4MeasurementId && !decryptedConfig.developerToken) {
@@ -785,17 +811,27 @@ export class ConversionDispatcherService {
         if (claimed.length === 0) continue;
 
         let result: ConversionResult;
-        try {
-          result = await provider.sendEvent(eventPayloadWithMappedName, decryptedConfig);
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
+        if (missingAgencyTokenError) {
           result = {
             provider: canonical,
             success: false,
             eventName: mappedEventName,
-            status: 500,
-            error: message,
+            status: 400,
+            error: missingAgencyTokenError,
           };
+        } else {
+          try {
+            result = await provider.sendEvent(eventPayloadWithMappedName, decryptedConfig);
+          } catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            result = {
+              provider: canonical,
+              success: false,
+              eventName: mappedEventName,
+              status: 500,
+              error: message,
+            };
+          }
         }
         results.push(result);
         await tx.query(

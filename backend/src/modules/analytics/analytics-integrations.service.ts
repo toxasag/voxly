@@ -1,8 +1,10 @@
 import { toIsoOrNow as toIso } from "../../lib/date.utils.js";
 import { query, queryOne, withTenant } from "../../db/client.js";
+import { ValidationError } from "../../plugins/errorHandler.js";
 import { encryptSecret } from "../../services/credentials-cipher.js";
 import {
   normalizeAnalyticsProvider,
+  type AnalyticsAuthMode,
   type AnalyticsEventRules,
   type AnalyticsIntegrationDTO,
   type AnalyticsIntegrationRow,
@@ -15,6 +17,7 @@ import {
   type UpdateAnalyticsIntegrationPayload,
 } from "./analytics.types.js";
 import { conversionDispatcher, maskToken } from "./conversion-dispatcher.service.js";
+import { getAgencyYandexToken } from "./platform-oauth.store.js";
 
 function maskConfigSecrets(config: Record<string, unknown>): Record<string, unknown> {
   const result: Record<string, unknown> = { ...config };
@@ -40,6 +43,11 @@ function rowToDto(row: AnalyticsIntegrationRow): AnalyticsIntegrationDTO {
     onFirstMessage: true,
   };
 
+  const authMode: AnalyticsAuthMode =
+    canonical === "yandex" && row.auth_mode === "platform_agency"
+      ? "platform_agency"
+      : "custom_token";
+
   return {
     id: row.id,
     provider: row.provider,
@@ -50,6 +58,7 @@ function rowToDto(row: AnalyticsIntegrationRow): AnalyticsIntegrationDTO {
     counterId: row.counter_id,
     channelAccountId: row.channel_account_id,
     isDefault: row.is_default,
+    authMode,
     config: maskedConfig,
     credentials: maskedConfig,
     eventRules,
@@ -66,7 +75,7 @@ export class AnalyticsIntegrationsService {
   async listIntegrations(tenantId: string): Promise<AnalyticsIntegrationDTO[]> {
     const rows = await query<AnalyticsIntegrationRow>(
       `SELECT id, tenant_id, provider, site_name, name, site_url, counter_id,
-              channel_account_id, is_default, config, event_rules, is_active, created_at, updated_at
+              channel_account_id, is_default, auth_mode, config, event_rules, is_active, created_at, updated_at
        FROM analytics_integrations
        WHERE tenant_id = $1
        ORDER BY is_default DESC, created_at ASC`,
@@ -84,7 +93,25 @@ export class AnalyticsIntegrationsService {
     payload: CreateAnalyticsIntegrationPayload,
   ): Promise<AnalyticsIntegrationDTO> {
     const rawConfig = payload.credentials || payload.config || {};
+    const canonical = normalizeAnalyticsProvider(payload.provider);
+    const authMode: AnalyticsAuthMode =
+      canonical === "yandex" && payload.authMode === "platform_agency"
+        ? "platform_agency"
+        : "custom_token";
+
+    if (authMode === "platform_agency") {
+      const agencyToken = await getAgencyYandexToken();
+      if (!agencyToken) {
+        throw new ValidationError(
+          "Агентский аккаунт Яндекс Метрики не подключён в настройках платформы",
+        );
+      }
+    }
+
     const encryptedConfig = this.processIncomingSecrets({}, rawConfig);
+    if (authMode === "platform_agency") {
+      delete encryptedConfig.oauthToken;
+    }
 
     const counterId =
       payload.counterId ||
@@ -116,11 +143,11 @@ export class AnalyticsIntegrationsService {
     const row = await queryOne<AnalyticsIntegrationRow>(
       `INSERT INTO analytics_integrations (
          tenant_id, provider, site_name, name, site_url, counter_id,
-         channel_account_id, is_default, config, event_rules, is_active
+         channel_account_id, is_default, auth_mode, config, event_rules, is_active
        )
-       VALUES ($1, $2, $3, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10)
+       VALUES ($1, $2, $3, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb, $11)
        RETURNING id, tenant_id, provider, site_name, name, site_url, counter_id,
-                 channel_account_id, is_default, config, event_rules, is_active, created_at, updated_at`,
+                 channel_account_id, is_default, auth_mode, config, event_rules, is_active, created_at, updated_at`,
       [
         tenantId,
         payload.provider,
@@ -129,6 +156,7 @@ export class AnalyticsIntegrationsService {
         counterId || null,
         payload.channelAccountId || null,
         isDefault,
+        authMode,
         JSON.stringify(encryptedConfig),
         JSON.stringify(eventRules),
         payload.isActive !== undefined ? payload.isActive : true,
@@ -157,7 +185,26 @@ export class AnalyticsIntegrationsService {
     }
 
     const incomingConfig = payload.credentials || payload.config || {};
+    const canonical = normalizeAnalyticsProvider(existing.provider);
+    const requestedAuthMode = payload.authMode ?? existing.auth_mode ?? "custom_token";
+    const authMode: AnalyticsAuthMode =
+      canonical === "yandex" && requestedAuthMode === "platform_agency"
+        ? "platform_agency"
+        : "custom_token";
+
+    if (authMode === "platform_agency") {
+      const agencyToken = await getAgencyYandexToken();
+      if (!agencyToken) {
+        throw new ValidationError(
+          "Агентский аккаунт Яндекс Метрики не подключён в настройках платформы",
+        );
+      }
+    }
+
     const updatedConfig = this.processIncomingSecrets(existing.config || {}, incomingConfig);
+    if (authMode === "platform_agency") {
+      delete updatedConfig.oauthToken;
+    }
     const counterId =
       payload.counterId !== undefined
         ? payload.counterId
@@ -190,13 +237,14 @@ export class AnalyticsIntegrationsService {
            counter_id = COALESCE($5, counter_id),
            channel_account_id = COALESCE($6, channel_account_id),
            is_default = $7,
-           config = $8::jsonb,
-           event_rules = COALESCE($9::jsonb, event_rules),
-           is_active = COALESCE($10, is_active),
+           auth_mode = $8,
+           config = $9::jsonb,
+           event_rules = COALESCE($10::jsonb, event_rules),
+           is_active = COALESCE($11, is_active),
            updated_at = now()
        WHERE id = $1 AND tenant_id = $2
        RETURNING id, tenant_id, provider, site_name, name, site_url, counter_id,
-                 channel_account_id, is_default, config, event_rules, is_active, created_at, updated_at`,
+                 channel_account_id, is_default, auth_mode, config, event_rules, is_active, created_at, updated_at`,
       [
         id,
         tenantId,
@@ -205,6 +253,7 @@ export class AnalyticsIntegrationsService {
         counterId || null,
         payload.channelAccountId ?? null,
         isDefault,
+        authMode,
         JSON.stringify(updatedConfig),
         eventRules ? JSON.stringify(eventRules) : null,
         payload.isActive ?? null,
@@ -253,8 +302,8 @@ export class AnalyticsIntegrationsService {
     provider: AnalyticsProvider,
   ): Promise<AnalyticsIntegrationDTO | null> {
     const row = await queryOne<AnalyticsIntegrationRow>(
-      `SELECT id, tenant_id, provider, site_name, site_url, counter_id,
-              channel_account_id, is_default, config, is_active, created_at, updated_at
+      `SELECT id, tenant_id, provider, site_name, name, site_url, counter_id,
+              channel_account_id, is_default, auth_mode, config, event_rules, is_active, created_at, updated_at
        FROM analytics_integrations
        WHERE tenant_id = $1 AND provider = $2
        ORDER BY is_default DESC, created_at ASC

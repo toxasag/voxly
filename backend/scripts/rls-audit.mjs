@@ -6,7 +6,7 @@ import pg from 'pg';
 export const INTENTIONAL_EXCEPTIONS = new Set([
   'auth_sessions', 'contacts_company_backfill_0020', 'marketplace_modules', 'otp_codes',
   'password_reset_tokens', 'pgmigrations', 'pipelines', 'platform_billing_config',
-  'platform_integrations_config', 'refresh_tokens', 'repair_counters', 'reserved_slugs',
+  'platform_integrations_config', 'platform_oauth_connections', 'refresh_tokens', 'repair_counters', 'reserved_slugs',
   'stages', 'tenant_audit_log', 'tenants', 'users',
 ]);
 
