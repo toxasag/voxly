@@ -2533,6 +2533,18 @@
 - **Где ещё используется:** `RepairsService.searchEquipmentBySerial` / `clientLookup` (`repairs.routes.ts`), `useSearchEquipmentBySerial`, `useRepairClientLookup`, `DealsService.syncDealCompletionFromRepairs` (`finance.service.ts`, `invoices.service.ts`).
 - **Верификация:** локально проверены `tsc --noEmit` (backend + frontend), backend Vitest (`repairs-intake-history.test.ts`, `deals-repair-completion-sync.test.ts`) и frontend Vitest (`RepairIntakeModal.test.tsx`, `RepairClientSection.test.tsx`); деплой не выполнялся.
 
+### 2026-12-11 — Поиск и подсказки контактов по неполным и неупорядоченным цифрам телефона в приёмке СЦ
+- **Root Cause:**
+  1. На фронтенде (`useRepairClientLookup` в `use-repairs.ts` и `RepairClientSection.tsx`) порог поиска по телефону был `>= 6` цифр, маска `AsYouType("RU")` ставила скобки уже на коротких фрагментах (вроде `8 (955)`), а выпадающий список кандидатов отсутствовал.
+  2. На бэкенде (`RepairsService.clientLookup` в `repairs.service.ts`) поиск по телефону срабатывал только от 6 цифр, проверял лишь суффикс (`LIKE '%' || $2`) и отдавал только 1 строку (`LIMIT 1`), не учитывая фрагменты середины/хвоста, пропуски, неупорядоченные цифры и структурированный поиск по `additional_phones`.
+- **Что изменено:**
+  - `backend/src/lib/table-query.ts`: добавлены `normalizePhoneDigits`, `buildPhoneQueryVariants`, `buildDigitMultisetPatterns`, `buildSubsequenceLikePattern`, `extractAdditionalPhoneNumbers`, `scorePhoneDigitsMatch`, `matchBestContactPhone` с ранжированием `exact` (100) > `substring` (84–95) > `subsequence` (60–78) > `unordered` (30–59) и проверкой кратности цифр по каждому номеру отдельно; `extractPhoneSearchPatterns`/`extractCanonicalPhoneNeedle` сохранены.
+  - `backend/src/modules/repairs/repairs.types.ts`, `repairs.service.ts`: добавлен `ClientLookupCandidateDTO` и поле `candidates` в `ClientLookupResultDTO`; `clientLookup` ищет от 3 цифр по `contacts.phone`, `contacts.additional_phones` и `repair_orders.customer_phone` (включая multiset LIKE-префильтр и ранжирование), сохраняя автопривязку `found: true` только при `>= 6` непрерывных цифрах (`exact`/`substring`).
+  - `frontend/src/lib/api/use-repairs.ts`, `frontend/src/components/repairs/RepairClientSection.tsx`: порог `useRepairClientLookup` снижен до 3 цифр, debounce уменьшен до 180 мс, отключено навязчивое форматирование для фрагментов `< 7` цифр без `+`, исправлено удаление символов маски по Backspace, добавлен выпадающий список кандидатов (мышь + клавиатура + `useClickOutside`) с бейджами `Доп. номер`, `Фрагмент`, `Похожий` без перезаписи ручного ввода до выбора.
+  - `backend/src/tests/repair-phone-lookup.test.ts`, `frontend/src/components/repairs/RepairClientSection.test.tsx`: добавлены unit-тесты на неполные фрагменты, `additional_phones`, пропуски, неупорядоченные цифры и выбор кандидата.
+- **Где ещё используется:** `RepairsService.clientLookup` (`/api/v1/repairs/client-lookup`, `/lookup-client`), `RepairIntakeModal`, `RepairClientSection`.
+- **Верификация:** `tsc --noEmit` (backend + frontend, exit 0), Vitest backend (`repair-phone-lookup.test.ts`, `repairs-intake-history.test.ts`, `deals-repair-completion-sync.test.ts`, `deals-search-phone.test.ts` — 4/4 файла, 16/16), Vitest frontend (`RepairClientSection.test.tsx`, `RepairIntakeModal.test.tsx` — 2/2 файла, 15/15), read-only SQL-проверка в `getvoxly-db-1` (`5128`, `5598`), Fastify `app.inject`, Playwright-прогон UI в `RepairIntakeModal` (`5128` → `5598` → клик кандидата); деплой на прод не выполнялся.
+
 ### 2026-12-11 — Единый агентский OAuth-аккаунт Яндекс.Метрики (`platform_agency`) для подключения счётчиков по Counter ID
 - **Root Cause (по расследованию `/analytics` и прод-БД):**
   1. Ранее каждый счётчик Яндекс.Метрики в `analytics_integrations` требовал собственный `config.oauthToken` (у тенанта `voxly` для счётчика `114652174` токен отсутствовал, из-за чего тест падал с `[400] Укажите OAuth-токен Яндекс Метрики...`).
@@ -2550,4 +2562,3 @@
 - **Верификация и что осталось на проде:**
   - Локально пройдены: `backend` `tsc --noEmit` (exit 0), `frontend` `tsc --noEmit` (exit 0), `npm run audit:rls:test` (6/6), Vitest (`yandex-agency-oauth.test.ts`, `yandex-conversion-provider.test.ts`, `analytics-conversion.test.ts`, `rbac-routes-coverage.test.ts` — 20/20).
   - При выкладке на прод: применить миграцию `0149`, добавить `https://api.getvoxly.ru/api/v1/analytics/oauth/yandex/callback` в Redirect URI приложения на `oauth.yandex.ru` (или задать `YANDEX_OAUTH_CLIENT_ID`/`SECRET` в `/opt/getvoxly/.env`), подключить `nosova-e2024@yandex.ru` в панели `/analytics` (или вставить токен через карточку платформенного аккаунта) и перевести счётчик `114652174` в режим «Агентский доступ GETVOXLY».
-
