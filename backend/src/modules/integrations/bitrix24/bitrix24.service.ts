@@ -6,16 +6,18 @@
 // и фиксацию статуса синхронизации в tenant_bitrix24_configs под RLS.
 // ---------------------------------------------------------------------------
 
-import { query, queryOne } from "../../../db/client.js";
+import { query, queryOne, runWithPlatformScope } from "../../../db/client.js";
 import { AppError } from "../../../plugins/errorHandler.js";
 import {
   type Bitrix24ConfigDTO,
   type Bitrix24ConfigRow,
+  type Bitrix24ChannelStats,
   type Bitrix24DeliveryStatus,
   type Bitrix24LeadAddRequest,
   type Bitrix24LeadAddResponse,
   type Bitrix24SyncLogDTO,
   type Bitrix24SyncLogFilter,
+  type Bitrix24SyncLogSortKey,
   type Bitrix24SyncLogsSummary,
   type Bitrix24SyncStatus,
   type Bitrix24TestResult,
@@ -28,6 +30,15 @@ export const BITRIX24_SOURCE_ID = "UC_VWN1ZK";
 const DEFAULT_TIMEOUT_MS = 30_000;
 export const BITRIX24_SEND_LEAD_TIMEOUT_MS = 60_000;
 
+/** Минимальный и максимальный интервал автоповтора неотправленных сделок. */
+export const RETRY_BASE_INTERVAL_MS = 5 * 60_000;
+export const RETRY_MAX_INTERVAL_MS = 60 * 60_000;
+/** Если `skipped` появился позже последней ошибки больше чем на это время, повтор отменён настройками канала. */
+const RETRY_ABANDON_SKIP_GAP_MS = 150_000;
+
+/** Сделки, по которым сейчас идёт повторная отправка (защита от дублей в одном процессе). */
+const retryInFlight = new Set<string>();
+
 function extractWebhookDomain(url: string | null | undefined): string | null {
   if (!url) return null;
   try {
@@ -36,6 +47,19 @@ function extractWebhookDomain(url: string | null | undefined): string | null {
     return null;
   }
 }
+
+/**
+ * Белый список выражений сортировки журнала: пользовательский ввод никогда не попадает в SQL напрямую.
+ * Выражения применяются к CTE `entries`.
+ */
+const SYNC_LOG_SORT_SQL: Record<Bitrix24SyncLogSortKey, string> = {
+  created_at: "created_at",
+  deal: "LOWER(COALESCE(deal_title, ''))",
+  client: "LOWER(COALESCE(contact_name, contact_phone, ''))",
+  source: "LOWER(COALESCE(widget_name, source_id, ''))",
+  status:
+    "CASE status WHEN 'error' THEN 0 WHEN 'pending' THEN 1 WHEN 'success' THEN 2 ELSE 3 END",
+};
 
 function mapDeliveryStatus(status: string): Bitrix24DeliveryStatus {
   if (status === "success") return "sent";
@@ -1305,6 +1329,8 @@ export class Bitrix24Service {
       status?: Bitrix24SyncLogFilter;
       search?: string;
       sourceId?: string;
+      sortBy?: Bitrix24SyncLogSortKey;
+      sortDir?: "asc" | "desc";
     },
   ): Promise<{ logs: Bitrix24SyncLogDTO[]; total: number; summary: Bitrix24SyncLogsSummary }> {
     const safeLimit = Math.min(Math.max(1, Number.isFinite(limit) ? limit : 50), 100);
@@ -1312,6 +1338,8 @@ export class Bitrix24Service {
     const filterStatus: Bitrix24SyncLogFilter = options?.status ?? "all";
     const search = options?.search?.trim() || "";
     const sourceId = options?.sourceId?.trim() || "";
+    const sortDirection = options?.sortDir === "asc" ? "ASC" : "DESC";
+    const sortExpression = SYNC_LOG_SORT_SQL[options?.sortBy ?? "created_at"] ?? SYNC_LOG_SORT_SQL.created_at;
 
     const summaryRow = await queryOne<{
       sent_count: string;
@@ -1507,7 +1535,7 @@ export class Bitrix24Service {
       `WITH entries AS (${baseSql})
        SELECT * FROM entries
        ${whereClause}
-       ORDER BY created_at DESC
+       ORDER BY ${sortExpression} ${sortDirection} NULLS LAST, created_at DESC, id DESC
        LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
       [...filterParams, safeLimit, safeOffset],
     );
@@ -1552,9 +1580,153 @@ export class Bitrix24Service {
   }
 
   /**
+   * Статистика доставки по каналам Битрикс24 (группировка по SOURCE_ID из payload лога).
+   * `sent` — уникальные сделки с успешной отправкой, `failed` — сделки с ошибкой и без единого успеха
+   * (они автоматически повторяются фоновым процессом).
+   */
+  async getChannelStats(tenantId: string): Promise<Bitrix24ChannelStats[]> {
+    const sentRows = await query<{ source_id: string | null; sent: string; last_sent_at: Date | string | null }>(
+      `SELECT COALESCE(request_payload->'fields'->>'SOURCE_ID', '') AS source_id,
+              COUNT(DISTINCT deal_id)::text AS sent,
+              MAX(created_at) AS last_sent_at
+       FROM bitrix24_sync_logs
+       WHERE tenant_id = $1 AND status = 'success' AND deal_id IS NOT NULL
+       GROUP BY 1`,
+      [tenantId],
+    );
+
+    const failedRows = await query<{ source_id: string | null; failed: string; last_error_at: Date | string | null }>(
+      `SELECT source_id, COUNT(*)::text AS failed, MAX(created_at) AS last_error_at
+       FROM (
+         SELECT DISTINCT ON (l.deal_id)
+                COALESCE(l.request_payload->'fields'->>'SOURCE_ID', '') AS source_id,
+                l.created_at
+         FROM bitrix24_sync_logs l
+         WHERE l.tenant_id = $1
+           AND l.status = 'error'
+           AND l.deal_id IS NOT NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM bitrix24_sync_logs ok
+             WHERE ok.tenant_id = $1 AND ok.deal_id = l.deal_id AND ok.status = 'success'
+           )
+         ORDER BY l.deal_id, l.created_at DESC
+       ) latest_errors
+       GROUP BY source_id`,
+      [tenantId],
+    );
+
+    const toIso = (value: Date | string | null): string | null => {
+      if (!value) return null;
+      return value instanceof Date ? value.toISOString() : String(value);
+    };
+
+    const bySource = new Map<string, Bitrix24ChannelStats>();
+    const ensure = (sourceId: string): Bitrix24ChannelStats => {
+      let entry = bySource.get(sourceId);
+      if (!entry) {
+        entry = { source_id: sourceId, sent: 0, failed: 0, last_sent_at: null, last_error_at: null };
+        bySource.set(sourceId, entry);
+      }
+      return entry;
+    };
+
+    for (const r of Array.isArray(sentRows) ? sentRows : []) {
+      const entry = ensure(r.source_id ?? "");
+      entry.sent = parseInt(r.sent, 10) || 0;
+      entry.last_sent_at = toIso(r.last_sent_at);
+    }
+    for (const r of Array.isArray(failedRows) ? failedRows : []) {
+      const entry = ensure(r.source_id ?? "");
+      entry.failed = parseInt(r.failed, 10) || 0;
+      entry.last_error_at = toIso(r.last_error_at);
+    }
+
+    return Array.from(bySource.values());
+  }
+
+  /**
+   * Сделки во всех тенантах, которые не удалось отправить в Битрикс24 и пора повторить.
+   *
+   * Интервал между попытками растёт экспоненциально (5, 10, 20, 40 минут) и ограничен 60 минутами:
+   * повторы продолжаются, пока сделка не уйдёт. Сделка исключается, если после последней
+   * ошибки появилась запись `skipped` (повтор отфильтрован настройками канала) — тогда отправка
+   * больше не требуется.
+   */
+  async findDueFailedLeads(
+    limit = 8,
+    now: Date = new Date(),
+  ): Promise<Array<{ tenantId: string; dealId: string; attempts: number }>> {
+    const rows = await runWithPlatformScope(() =>
+      query<{
+        tenant_id: string;
+        deal_id: string;
+        attempts: string;
+        last_error_at: Date | string;
+        last_skipped_at: Date | string | null;
+      }>(
+        `SELECT l.tenant_id,
+                l.deal_id,
+                COUNT(*) FILTER (WHERE l.status = 'error')::text AS attempts,
+                MAX(l.created_at) FILTER (WHERE l.status = 'error') AS last_error_at,
+                MAX(l.created_at) FILTER (WHERE l.status = 'skipped') AS last_skipped_at
+         FROM bitrix24_sync_logs l
+         JOIN deals d ON d.id = l.deal_id AND d.tenant_id = l.tenant_id AND d.deleted_at IS NULL
+         WHERE l.deal_id IS NOT NULL
+         GROUP BY l.tenant_id, l.deal_id
+         HAVING COUNT(*) FILTER (WHERE l.status = 'success') = 0
+            AND COUNT(*) FILTER (WHERE l.status = 'error') > 0
+         ORDER BY MAX(l.created_at) FILTER (WHERE l.status = 'error') ASC
+         LIMIT 200`,
+      ),
+    );
+
+    const due: Array<{ tenantId: string; dealId: string; attempts: number }> = [];
+    for (const row of Array.isArray(rows) ? rows : []) {
+      const attempts = parseInt(row.attempts, 10) || 1;
+      const lastErrorMs = new Date(row.last_error_at).getTime();
+      if (!Number.isFinite(lastErrorMs)) continue;
+
+      if (row.last_skipped_at) {
+        const skippedMs = new Date(row.last_skipped_at).getTime();
+        if (Number.isFinite(skippedMs) && skippedMs - lastErrorMs > RETRY_ABANDON_SKIP_GAP_MS) {
+          continue;
+        }
+      }
+
+      const intervalMs = Math.min(
+        RETRY_MAX_INTERVAL_MS,
+        RETRY_BASE_INTERVAL_MS * 2 ** Math.min(Math.max(attempts - 1, 0), 10),
+      );
+      if (now.getTime() - lastErrorMs < intervalMs) continue;
+
+      due.push({ tenantId: row.tenant_id, dealId: row.deal_id, attempts });
+      if (due.length >= limit) break;
+    }
+    return due;
+  }
+
+  /**
    * Повторная отправка сделки в Битрикс24 по ID лога или сделки.
+   * Одновременный повтор той же сделки (кнопка + фоновый процесс) пропускается, чтобы не создать дубль лида.
    */
   async retryLeadSync(
+    tenantId: string,
+    logOrDealId: string,
+    preferredChannelId?: string,
+  ): Promise<{ success: boolean; leadId?: number | string; error?: string; skipped?: boolean }> {
+    const lockKey = `${tenantId}:${logOrDealId}`;
+    if (retryInFlight.has(lockKey)) {
+      return { success: false, skipped: true, error: "Повторная отправка этой сделки уже выполняется" };
+    }
+    retryInFlight.add(lockKey);
+    try {
+      return await this.executeRetryLeadSync(tenantId, logOrDealId, preferredChannelId);
+    } finally {
+      retryInFlight.delete(lockKey);
+    }
+  }
+
+  private async executeRetryLeadSync(
     tenantId: string,
     logOrDealId: string,
     preferredChannelId?: string,

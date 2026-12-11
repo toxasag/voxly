@@ -40,11 +40,13 @@ import {
   type NotificationChannelType,
 } from "@/lib/api/use-notification-channels";
 import {
+  useBitrix24ChannelStats,
   useBitrix24Config,
   useBitrix24Logs,
   useTenantWidgets,
   useTestBitrix24Connection,
   useUpdateBitrix24Config,
+  type Bitrix24ChannelStats,
   type LeadSource,
 } from "@/lib/api/use-bitrix24";
 import { useTenantInfo } from "@/lib/api/use-team";
@@ -96,6 +98,49 @@ function getBitrixDomain(url: string): string {
   } catch {
     return url.slice(0, 30);
   }
+}
+
+function ChannelDeliveryStats({ stats }: { stats?: Bitrix24ChannelStats }) {
+  const sent = stats?.sent ?? 0;
+  const failed = stats?.failed ?? 0;
+  return (
+    <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+      <span className="inline-flex items-center gap-1 rounded-[4px] border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-medium text-emerald-800">
+        <CheckCircle2 className="h-3 w-3 text-emerald-600" />
+        <span>Отправлено: <span className="font-mono">{sent}</span></span>
+      </span>
+      <span
+        className={`inline-flex items-center gap-1 rounded-[4px] border px-2 py-0.5 font-medium ${
+          failed > 0
+            ? "border-rose-200 bg-rose-50 text-rose-800"
+            : "border-[#e5e5e5] bg-white text-[#666666]"
+        }`}
+      >
+        <AlertCircle className={`h-3 w-3 ${failed > 0 ? "text-rose-600" : "text-[#aaaaaa]"}`} />
+        <span>Не отправлено: <span className="font-mono">{failed}</span></span>
+      </span>
+      {failed > 0 && (
+        <span className="text-[#666666]">повтор автоматически, пока не уйдёт</span>
+      )}
+    </div>
+  );
+}
+
+function BitrixTotalsBar({ stats }: { stats: Bitrix24ChannelStats[] }) {
+  if (stats.length === 0) return null;
+  const sent = stats.reduce((acc, st) => acc + st.sent, 0);
+  const failed = stats.reduce((acc, st) => acc + st.failed, 0);
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px]">
+      <span className="text-[#666666]">Экспорт в Битрикс24:</span>
+      <span className="font-medium text-emerald-700">
+        отправлено <span className="font-mono">{sent}</span>
+      </span>
+      <span className={failed > 0 ? "font-medium text-rose-700" : "text-[#666666]"}>
+        не отправлено <span className="font-mono">{failed}</span>
+      </span>
+    </div>
+  );
 }
 
 interface AddChannelModalProps {
@@ -808,6 +853,7 @@ export function LeadNotificationChannels() {
   const { preferences } = useNotificationPreferences();
   const { data: channels, isLoading } = useNotificationChannels();
   const { data: tenantWidgets = [] } = useTenantWidgets();
+  const { data: channelStats = [] } = useBitrix24ChannelStats();
   const { data: info } = useTenantInfo();
   const { data: bitrixConfig, isLoading: bitrixLoading } = useBitrix24Config();
   const updateBitrixMutation = useUpdateBitrix24Config();
@@ -953,6 +999,7 @@ export function LeadNotificationChannels() {
           <p className="mt-0.5 text-xs text-[#666666]">
             Куда отправлять оповещения о лидах (Telegram, Email, WhatsApp) и экспорт в Битрикс24
           </p>
+          <BitrixTotalsBar stats={channelStats} />
         </div>
         <button
           type="button"
@@ -1326,6 +1373,9 @@ export function LeadNotificationChannels() {
                             </>
                           )}
                         </div>
+                        <ChannelDeliveryStats
+                          stats={channelStats.find((st) => st.source_id === customSourceId)}
+                        />
                       </div>
                     </div>
 

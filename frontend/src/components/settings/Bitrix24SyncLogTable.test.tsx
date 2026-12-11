@@ -139,4 +139,23 @@ describe("Bitrix24SyncLogTable", () => {
     expect(screen.getByText("Детали отправки лида в Битрикс24")).toBeDefined();
     expect(screen.getByText("Сообщение / Ошибка:")).toBeDefined();
   });
+
+  it("sorts server-side by clicked column and toggles direction", async () => {
+    const user = userEvent.setup();
+    render(<Bitrix24SyncLogTable />);
+
+    const lastParams = () =>
+      useBitrix24LogsMock.mock.calls.at(-1)?.[0] as { sortBy?: string; sortDir?: string } | undefined;
+
+    expect(lastParams()).toMatchObject({ sortBy: "created_at", sortDir: "desc" });
+
+    await user.click(screen.getByRole("button", { name: "Статус в Битрикс24" }));
+    await waitFor(() => expect(lastParams()).toMatchObject({ sortBy: "status", sortDir: "asc" }));
+
+    await user.click(screen.getByRole("button", { name: "Статус в Битрикс24" }));
+    await waitFor(() => expect(lastParams()).toMatchObject({ sortBy: "status", sortDir: "desc" }));
+
+    await user.click(screen.getByRole("button", { name: "Время попытки" }));
+    await waitFor(() => expect(lastParams()).toMatchObject({ sortBy: "created_at", sortDir: "desc" }));
+  });
 });

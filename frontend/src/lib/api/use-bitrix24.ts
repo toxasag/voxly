@@ -58,6 +58,16 @@ export interface TestBitrix24Response {
 export type Bitrix24SyncStatus = "success" | "error" | "skipped" | "pending";
 export type Bitrix24SyncLogFilter = "all" | "sent" | "failed" | "pending" | "skipped";
 export type Bitrix24DeliveryStatus = "sent" | "failed" | "pending" | "skipped";
+export type Bitrix24SyncLogSortKey = "created_at" | "deal" | "client" | "source" | "status";
+export type Bitrix24SortDirection = "asc" | "desc";
+
+export interface Bitrix24ChannelStats {
+  source_id: string;
+  sent: number;
+  failed: number;
+  last_sent_at: string | null;
+  last_error_at: string | null;
+}
 
 export interface Bitrix24SyncLogsSummary {
   total: number;
@@ -107,7 +117,10 @@ export const bitrix24Keys = {
     status?: Bitrix24SyncLogFilter;
     search?: string;
     sourceId?: string;
+    sortBy?: Bitrix24SyncLogSortKey;
+    sortDir?: Bitrix24SortDirection;
   }) => [...bitrix24Keys.all, "logs", params] as const,
+  channelStats: () => [...bitrix24Keys.all, "channel-stats"] as const,
 };
 
 export function useTenantWidgets() {
@@ -177,6 +190,8 @@ export function useBitrix24Logs(
     status?: Bitrix24SyncLogFilter;
     search?: string;
     sourceId?: string;
+    sortBy?: Bitrix24SyncLogSortKey;
+    sortDir?: Bitrix24SortDirection;
   } = {},
 ) {
   const limit = params.limit ?? 50;
@@ -184,9 +199,11 @@ export function useBitrix24Logs(
   const status = params.status ?? "all";
   const search = params.search?.trim() || undefined;
   const sourceId = params.sourceId?.trim() || undefined;
+  const sortBy = params.sortBy ?? "created_at";
+  const sortDir = params.sortDir ?? "desc";
 
   return useQuery({
-    queryKey: bitrix24Keys.logs({ limit, page, status, search, sourceId }),
+    queryKey: bitrix24Keys.logs({ limit, page, status, search, sourceId, sortBy, sortDir }),
     queryFn: async (): Promise<Bitrix24LogsResponse> => {
       const qs = new URLSearchParams();
       qs.set("limit", String(limit));
@@ -194,6 +211,8 @@ export function useBitrix24Logs(
       qs.set("status", status);
       if (search) qs.set("search", search);
       if (sourceId) qs.set("sourceId", sourceId);
+      qs.set("sortBy", sortBy);
+      qs.set("sortDir", sortDir);
 
       const res = await apiClient.get<Bitrix24SyncLogDTO[] | Bitrix24LogsResponse>(
         `/api/v1/settings/integrations/bitrix24/logs?${qs.toString()}`,
@@ -239,6 +258,20 @@ export function useBitrix24Logs(
   });
 }
 
+export function useBitrix24ChannelStats() {
+  return useQuery({
+    queryKey: bitrix24Keys.channelStats(),
+    queryFn: async (): Promise<Bitrix24ChannelStats[]> => {
+      const res = await apiClient.get<Bitrix24ChannelStats[]>(
+        "/api/v1/settings/integrations/bitrix24/channel-stats",
+      );
+      return Array.isArray(res.data) ? res.data : [];
+    },
+    staleTime: 10_000,
+    refetchInterval: 30_000,
+  });
+}
+
 export function useRetryBitrix24Sync() {
   const queryClient = useQueryClient();
 
@@ -252,6 +285,7 @@ export function useRetryBitrix24Sync() {
     },
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: bitrix24Keys.logs() });
+      void queryClient.invalidateQueries({ queryKey: bitrix24Keys.channelStats() });
       void queryClient.invalidateQueries({ queryKey: bitrix24Keys.config() });
       void queryClient.invalidateQueries({ queryKey: ["settings", "notifications"] });
       void queryClient.invalidateQueries({ queryKey: ["deals"] });
@@ -274,6 +308,7 @@ export function useReplayFailedBitrixSync() {
     },
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: bitrix24Keys.logs() });
+      void queryClient.invalidateQueries({ queryKey: bitrix24Keys.channelStats() });
       void queryClient.invalidateQueries({ queryKey: bitrix24Keys.config() });
       void queryClient.invalidateQueries({ queryKey: ["settings", "notifications"] });
       void queryClient.invalidateQueries({ queryKey: ["deals"] });

@@ -128,6 +128,15 @@ export interface Bitrix24TestResult {
 export type Bitrix24SyncStatus = "success" | "error" | "skipped" | "pending";
 export type Bitrix24SyncLogFilter = "all" | "sent" | "failed" | "pending" | "skipped";
 export type Bitrix24DeliveryStatus = "sent" | "failed" | "pending" | "skipped";
+export type Bitrix24SyncLogSortKey = "created_at" | "deal" | "client" | "source" | "status";
+
+export interface Bitrix24ChannelStats {
+  source_id: string;
+  sent: number;
+  failed: number;
+  last_sent_at: string | null;
+  last_error_at: string | null;
+}
 
 export interface Bitrix24SyncLogsSummary {
   total: number;
