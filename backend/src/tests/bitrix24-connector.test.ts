@@ -6,15 +6,25 @@ vi.mock("../db/client.js", () => ({
   withTenant: vi.fn(async (_tenantId: string, fn: (tx: unknown) => Promise<unknown>) =>
     fn({ query: vi.fn().mockResolvedValue([]), queryOne: vi.fn().mockResolvedValue(null) }),
   ),
+  runWithTenantContext: vi.fn(async (_tenantId: string, fn: () => Promise<unknown>) => fn()),
 }));
 
+vi.mock("../infrastructure/redis.js", () => ({
+  getRedisConnectionOptions: vi.fn(() => null),
+  requireDurableQueue: vi.fn(),
+}));
+
+import { query, queryOne } from "../db/client.js";
 import {
+  BITRIX24_SEND_LEAD_TIMEOUT_MS,
   BITRIX24_SOURCE_ID,
   normalizeBitrixWebhookUrl,
   normalizeLeadSource,
   resolveLeadSource,
   bitrix24Service,
 } from "../modules/integrations/bitrix24/bitrix24.service.js";
+import { LeadNotificationQueueService } from "../modules/crm/leads/lead-notification.queue.js";
+import { NotificationChannelsService } from "../modules/notifications/notification-channels.service.js";
 import { LEAD_SOURCES } from "../modules/integrations/bitrix24/bitrix24.types.js";
 
 describe("Bitrix24 Lead Connector", () => {
@@ -343,6 +353,120 @@ describe("Bitrix24 Lead Connector", () => {
       const input = "https://bankirromsk.ru/rest/261/x8ci14yw7f8xzi39/";
       const result = normalizeBitrixWebhookUrl(input, "crm.lead.fields.json");
       expect(result).toBe("https://bankirromsk.ru/rest/261/x8ci14yw7f8xzi39/crm.lead.fields.json");
+    });
+  });
+
+  describe("Timeout protection, retry isolation, and channel error reset", () => {
+    it("uses 60s timeout for sendLead and avoids immediate retry on AbortError to prevent duplicates", async () => {
+      expect(BITRIX24_SEND_LEAD_TIMEOUT_MS).toBe(60_000);
+
+      const originalFetch = globalThis.fetch;
+      const abortErr = new Error("The operation was aborted");
+      abortErr.name = "AbortError";
+      const fetchMock = vi.fn().mockRejectedValue(abortErr);
+      globalThis.fetch = fetchMock;
+
+      try {
+        const res = await bitrix24Service.sendLead(
+          "tenant-b24",
+          {
+            leadId: "deal-timeout-1",
+            title: "Заявка с сайта",
+            contactName: "Иван",
+            phone: "+79990001122",
+            email: null,
+            source: "site_widget",
+          },
+          {
+            webhook_url: "https://bankirromsk.ru/rest/261/x8ci14yw7f8xzi39/crm.lead.add.json",
+            is_enabled: true,
+            allowed_sources: [],
+            selected_widget_ids: [],
+            custom_source_id: "UC_VWN1ZK",
+            send_utm_marks: true,
+            send_geo_data: true,
+          },
+        );
+
+        expect(res.success).toBe(false);
+        expect(res.error).toBe("Таймаут соединения с Битрикс24 (60 с)");
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+    });
+
+    it("clears extra_meta.last_error on bitrix24 channel when testConnection succeeds", async () => {
+      const mockedQuery = vi.mocked(query);
+      const mockedQueryOne = vi.mocked(queryOne);
+      mockedQuery.mockClear();
+      mockedQueryOne.mockReset();
+
+      mockedQueryOne
+        .mockResolvedValueOnce({
+          id: "ch-b24-1",
+          channel_type: "bitrix24",
+          destination: "https://bankirromsk.ru/rest/261/x8ci14yw7f8xzi39/crm.lead.add.json",
+        })
+        .mockResolvedValueOnce({ name: "Банкротство" });
+
+      const testSpy = vi
+        .spyOn(bitrix24Service, "testConnection")
+        .mockResolvedValueOnce({ success: true, message: "OK" });
+
+      try {
+        const notifService = new NotificationChannelsService();
+        const result = await notifService.sendTestNotification("tenant-b24", { id: "ch-b24-1" });
+
+        expect(result.delivered).toBe(true);
+        const updateCall = mockedQuery.mock.calls.find(
+          ([sql]) => typeof sql === "string" && sql.includes("UPDATE tenant_notification_channels"),
+        );
+        expect(updateCall).toBeDefined();
+        expect(updateCall?.[1]).toEqual([
+          "tenant-b24",
+          "ch-b24-1",
+          JSON.stringify({ last_error: null }),
+        ]);
+      } finally {
+        testSpy.mockRestore();
+      }
+    });
+
+    it("throws inside processBitrix24Retry on Bitrix24 failure and resolves on success or skip", async () => {
+      const queue = LeadNotificationQueueService.getInstance();
+      const retrySpy = vi.spyOn(bitrix24Service, "retryLeadSync");
+
+      try {
+        retrySpy.mockResolvedValueOnce({ success: false, error: "Таймаут соединения с Битрикс24 (60 с)" });
+        await expect(
+          queue.processBitrix24Retry({
+            tenantId: "tenant-b24",
+            leadId: "deal-1",
+            bitrixChannelId: "ch-b24-1",
+          }),
+        ).rejects.toThrow("Таймаут соединения с Битрикс24 (60 с)");
+
+        retrySpy.mockResolvedValueOnce({ success: true, leadId: 1018600 });
+        await expect(
+          queue.processBitrix24Retry({
+            tenantId: "tenant-b24",
+            leadId: "deal-1",
+            bitrixChannelId: "ch-b24-1",
+          }),
+        ).resolves.toBeUndefined();
+
+        retrySpy.mockResolvedValueOnce({ success: false, skipped: true });
+        await expect(
+          queue.processBitrix24Retry({
+            tenantId: "tenant-b24",
+            leadId: "deal-2",
+            bitrixChannelId: "ch-b24-1",
+          }),
+        ).resolves.toBeUndefined();
+      } finally {
+        retrySpy.mockRestore();
+      }
     });
   });
 });

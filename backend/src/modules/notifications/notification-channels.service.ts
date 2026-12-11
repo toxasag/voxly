@@ -600,6 +600,24 @@ export class NotificationChannelsService {
 
     if (channelType === "bitrix24") {
       const b24Res = await bitrix24Service.testConnection(tenantId, destination);
+      if (params.id) {
+        try {
+          await query(
+            `UPDATE tenant_notification_channels
+             SET extra_meta = extra_meta || $3::jsonb, updated_at = NOW()
+             WHERE tenant_id = $1 AND id = $2 AND channel_type = 'bitrix24'`,
+            [
+              tenantId,
+              params.id,
+              JSON.stringify({
+                last_error: b24Res.success
+                  ? null
+                  : b24Res.error || b24Res.message || "Ошибка подключения к Битрикс24",
+              }),
+            ],
+          );
+        } catch {}
+      }
       return {
         delivered: b24Res.success,
         message: b24Res.success

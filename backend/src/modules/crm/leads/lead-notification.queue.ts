@@ -25,6 +25,7 @@ import { getDealConversationSummary } from "./lead-summary.service.js";
 export interface LeadNotificationJobData {
   tenantId: string;
   leadId: string;
+  bitrixChannelId?: string;
 }
 
 export interface LeadNotificationData {
@@ -212,7 +213,11 @@ export class LeadNotificationQueueService {
 
       this.bullWorker = new Worker<LeadNotificationJobData>(
         LEAD_NOTIFICATIONS_QUEUE_NAME,
-        async (job: { data: LeadNotificationJobData }) => {
+        async (job: { name?: string; data: LeadNotificationJobData }) => {
+          if (job.name === "retryBitrix24LeadJob") {
+            await this.processBitrix24Retry(job.data);
+            return;
+          }
           await this.processLeadNotification(job.data);
         },
         {
@@ -285,6 +290,8 @@ export class LeadNotificationQueueService {
 
       if (item.name === "sendLeadNotificationJob") {
         await this.processLeadNotification(item.data);
+      } else if (item.name === "retryBitrix24LeadJob") {
+        await this.processBitrix24Retry(item.data);
       }
     } catch (err) {
       console.error("[LeadNotificationQueue] In-memory job failed:", err);
@@ -633,6 +640,7 @@ export class LeadNotificationQueueService {
                 ],
               );
             } catch {}
+            await this.scheduleBitrix24Retry(tenantId, lead.id, b24Ch.id);
           }
         }
       } else {
@@ -645,6 +653,8 @@ export class LeadNotificationQueueService {
           console.log(`[BullMQ] Lead ${lead.id} exported to Bitrix24 (ID: ${b24Result.leadId})`);
         } else if (b24Result.skipped) {
           console.log(`[BullMQ] Lead ${lead.id} skipped for Bitrix24 (${b24Result.reason || "skipped"})`);
+        } else {
+          await this.scheduleBitrix24Retry(tenantId, lead.id);
         }
       }
     } catch (b24Err) {
@@ -680,6 +690,49 @@ export class LeadNotificationQueueService {
     if (!claimed) {
       console.log(`[LeadNotification] Lead ${leadId} was claimed by another worker`);
     }
+    });
+  }
+
+  /**
+   * Постановка независимого отложенного повтора экспорта сделки в Битрикс24
+   * (без повторной отправки Email / Telegram / WhatsApp уведомлений).
+   */
+  async scheduleBitrix24Retry(
+    tenantId: string,
+    leadId: string,
+    bitrixChannelId?: string,
+  ): Promise<void> {
+    try {
+      await this.add(
+        "retryBitrix24LeadJob",
+        { tenantId, leadId, bitrixChannelId },
+        {
+          jobId: `b24-retry-${leadId}-${bitrixChannelId ?? "legacy"}`,
+          delay: 60_000,
+          attempts: 4,
+          backoff: {
+            type: "exponential",
+            delay: 120_000,
+          },
+        },
+      );
+    } catch (err) {
+      console.warn(`[LeadNotification] Failed to schedule Bitrix24 retry for lead ${leadId}:`, err);
+    }
+  }
+
+  /**
+   * Выполнение отложенного повтора экспорта сделки только в Битрикс24.
+   * Выбрасывает ошибку при сбое, чтобы BullMQ повторил попытку по backoff.
+   */
+  async processBitrix24Retry(data: LeadNotificationJobData): Promise<void> {
+    const { tenantId, leadId, bitrixChannelId } = data;
+    await runWithTenantContext(tenantId, async () => {
+      const res = await bitrix24Service.retryLeadSync(tenantId, leadId, bitrixChannelId);
+      if (res.success || res.skipped) {
+        return;
+      }
+      throw new Error(res.error || `Bitrix24 export retry failed for lead ${leadId}`);
     });
   }
 
