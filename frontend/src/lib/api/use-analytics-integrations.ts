@@ -15,6 +15,7 @@ export type AnalyticsProvider =
   | "vk_ads";
 
 export type CanonicalAnalyticsProvider = "yandex" | "ga4" | "google_ads" | "meta" | "vk";
+export type AnalyticsAuthMode = "platform_agency" | "custom_token";
 
 export function normalizeAnalyticsProvider(provider: string): CanonicalAnalyticsProvider {
   switch (provider) {
@@ -53,6 +54,7 @@ export interface AnalyticsIntegrationDTO {
   counterId: string | null;
   channelAccountId: string | null;
   isDefault: boolean;
+  authMode?: AnalyticsAuthMode;
   config: Record<string, unknown>;
   credentials?: Record<string, unknown>;
   eventRules?: AnalyticsEventRules;
@@ -69,6 +71,7 @@ export interface CreateIntegrationPayload {
   counterId?: string | null;
   channelAccountId?: string | null;
   isDefault?: boolean;
+  authMode?: AnalyticsAuthMode;
   isActive?: boolean;
   config?: Record<string, unknown>;
   credentials?: Record<string, unknown>;
@@ -83,6 +86,7 @@ export interface UpdateIntegrationPayload {
   counterId?: string | null;
   channelAccountId?: string | null;
   isDefault?: boolean;
+  authMode?: AnalyticsAuthMode;
   isActive?: boolean;
   config?: Record<string, unknown>;
   credentials?: Record<string, unknown>;
@@ -305,6 +309,9 @@ export type AnalyticsOAuthProvider = "google" | "yandex";
 export interface AnalyticsOAuthStatusDTO {
   googleConfigured: boolean;
   yandexConfigured: boolean;
+  yandexAgencyConnected: boolean;
+  yandexAgencyLogin: string | null;
+  yandexAgencyUpdatedAt: string | null;
 }
 
 export interface GoogleGa4StreamOptionDTO {
@@ -321,6 +328,18 @@ export interface YandexCounterOptionDTO {
   name: string;
   site: string;
   codeStatus: string;
+  permission?: string;
+  canWrite?: boolean;
+}
+
+export interface VerifyYandexAgencyCounterResult {
+  counterId: string;
+  name: string;
+  site: string;
+  permission: string;
+  canWrite: boolean;
+  createdGoals: string[];
+  warning: string | null;
 }
 
 export function useAnalyticsOAuthStatus() {
@@ -328,7 +347,15 @@ export function useAnalyticsOAuthStatus() {
     queryKey: ["analytics", "oauthStatus"],
     queryFn: async (): Promise<AnalyticsOAuthStatusDTO> => {
       const res = await apiClient.get<AnalyticsOAuthStatusDTO>("/api/v1/analytics/oauth/status");
-      return res.data ?? { googleConfigured: false, yandexConfigured: false };
+      return (
+        res.data ?? {
+          googleConfigured: false,
+          yandexConfigured: false,
+          yandexAgencyConnected: false,
+          yandexAgencyLogin: null,
+          yandexAgencyUpdatedAt: null,
+        }
+      );
     },
     staleTime: 60_000,
   });
@@ -392,6 +419,92 @@ export function useGoogleAdsFeedUrl(conversionName = "GetVoxly Lead") {
         `/api/v1/analytics/google-ads-feed-url?conversionName=${encodeURIComponent(conversionName)}`,
       );
       return res.data;
+    },
+    staleTime: 60_000,
+  });
+}
+
+export function useVerifyYandexAgencyCounter() {
+  return useMutation({
+    mutationFn: async (params: {
+      counterId: string;
+      createGoals?: boolean;
+    }): Promise<VerifyYandexAgencyCounterResult> => {
+      const res = await apiClient.post<VerifyYandexAgencyCounterResult>(
+        "/api/v1/analytics/oauth/yandex/agency/verify-counter",
+        params,
+      );
+      return res.data;
+    },
+  });
+}
+
+export function useStartYandexAgencyOAuth() {
+  return useMutation({
+    mutationFn: async (params: { returnUrl?: string }): Promise<{ url: string }> => {
+      const res = await apiClient.post<{ url: string }>(
+        "/api/v1/analytics/oauth/yandex/agency/start",
+        { returnUrl: params.returnUrl },
+      );
+      return res.data;
+    },
+  });
+}
+
+export function useSaveYandexAgencyToken() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: {
+      oauthToken: string;
+      accountLogin?: string | null;
+    }): Promise<{
+      connected: boolean;
+      accountLogin: string | null;
+      accountName: string | null;
+      updatedAt: string | null;
+      countersTotal: number;
+    }> => {
+      const res = await apiClient.post<{
+        connected: boolean;
+        accountLogin: string | null;
+        accountName: string | null;
+        updatedAt: string | null;
+        countersTotal: number;
+      }>("/api/v1/analytics/oauth/yandex/agency/token", params);
+      return res.data;
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["analytics", "oauthStatus"] });
+      void queryClient.invalidateQueries({ queryKey: ["analytics", "agencyYandexCounters"] });
+    },
+  });
+}
+
+export function useDisconnectYandexAgency() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (): Promise<{ disconnected: boolean }> => {
+      const res = await apiClient.delete<{ disconnected: boolean }>(
+        "/api/v1/analytics/oauth/yandex/agency",
+      );
+      return res.data;
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["analytics", "oauthStatus"] });
+      void queryClient.invalidateQueries({ queryKey: ["analytics", "agencyYandexCounters"] });
+    },
+  });
+}
+
+export function useYandexAgencyCounters(enabled: boolean) {
+  return useQuery({
+    queryKey: ["analytics", "agencyYandexCounters"],
+    enabled,
+    queryFn: async (): Promise<YandexCounterOptionDTO[]> => {
+      const res = await apiClient.get<YandexCounterOptionDTO[]>(
+        "/api/v1/analytics/oauth/yandex/agency/counters",
+      );
+      return res.data ?? [];
     },
     staleTime: 60_000,
   });

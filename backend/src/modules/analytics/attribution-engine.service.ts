@@ -5,6 +5,7 @@ import {
   conversionDispatcher,
 } from "./conversion-dispatcher.service.js";
 import { yandexChatUploadService } from "./yandex-chat-upload.service.js";
+import { getAgencyYandexToken } from "./platform-oauth.store.js";
 import type {
   CreateAnalyticsClickPayload,
   CreateAnalyticsClickResult,
@@ -277,9 +278,14 @@ export class AttributionEngineService {
     const tenantId = session.tenant_id;
 
     // 1. Яндекс.Метрика: ищем подходящий счётчик
-    const yandexIntegrations = await query<{ id: string; counter_id: string; config: Record<string, unknown> }>(
-      `SELECT id, counter_id, config FROM analytics_integrations
-       WHERE tenant_id = $1 AND provider = 'yandex' AND is_active = true
+    const yandexIntegrations = await query<{
+      id: string;
+      counter_id: string;
+      auth_mode?: string | null;
+      config: Record<string, unknown>;
+    }>(
+      `SELECT id, counter_id, auth_mode, config FROM analytics_integrations
+       WHERE tenant_id = $1 AND provider IN ('yandex', 'yandex_metrika') AND is_active = true
        ORDER BY is_default DESC`,
       [tenantId],
     );
@@ -288,7 +294,10 @@ export class AttributionEngineService {
       const yandex = yandexIntegrations[0];
       if (yandex) {
         const counterId = yandex.counter_id || String(yandex.config?.counterId || "");
-        const token = String(yandex.config?.oauthToken || "");
+        const token =
+          yandex.auth_mode === "platform_agency"
+            ? (await getAgencyYandexToken()) || ""
+            : String(yandex.config?.oauthToken || "");
 
         if (counterId && token) {
           const initialDateTime = Math.floor(Date.now() / 1000);

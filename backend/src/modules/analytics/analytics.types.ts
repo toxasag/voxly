@@ -61,6 +61,7 @@ export const ANALYTICS_PROVIDERS = [
 export type AnalyticsProvider = (typeof ANALYTICS_PROVIDERS)[number];
 
 export type CanonicalAnalyticsProvider = "yandex" | "ga4" | "google_ads" | "meta" | "vk";
+export type AnalyticsAuthMode = "platform_agency" | "custom_token";
 
 export function normalizeAnalyticsProvider(provider: string): CanonicalAnalyticsProvider {
   switch (provider) {
@@ -99,6 +100,7 @@ export interface AnalyticsIntegrationRow {
   counter_id: string | null;
   channel_account_id: string | null;
   is_default: boolean;
+  auth_mode?: AnalyticsAuthMode | null;
   config: Record<string, unknown>;
   event_rules?: AnalyticsEventRules | null;
   is_active: boolean;
@@ -116,6 +118,7 @@ export interface AnalyticsIntegrationDTO {
   counterId: string | null;
   channelAccountId: string | null;
   isDefault: boolean;
+  authMode: AnalyticsAuthMode;
   config: Record<string, unknown>;
   credentials: Record<string, unknown>;
   eventRules: AnalyticsEventRules;
@@ -132,6 +135,7 @@ export interface CreateAnalyticsIntegrationPayload {
   counterId?: string | null;
   channelAccountId?: string | null;
   isDefault?: boolean;
+  authMode?: AnalyticsAuthMode;
   isActive?: boolean;
   config?: Record<string, unknown>;
   credentials?: Record<string, unknown>;
@@ -145,6 +149,7 @@ export interface UpdateAnalyticsIntegrationPayload {
   counterId?: string | null;
   channelAccountId?: string | null;
   isDefault?: boolean;
+  authMode?: AnalyticsAuthMode;
   isActive?: boolean;
   config?: Record<string, unknown>;
   credentials?: Record<string, unknown>;

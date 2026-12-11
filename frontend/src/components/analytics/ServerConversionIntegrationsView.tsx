@@ -1,7 +1,9 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import {
+  AlertTriangle,
   BarChart3,
   Check,
   CheckCircle2,
@@ -38,17 +40,23 @@ import {
   useAnalyticsOAuthResources,
   useConnectAnalyticsOAuth,
   useGoogleAdsFeedUrl,
+  useVerifyYandexAgencyCounter,
+  useYandexAgencyCounters,
+  type AnalyticsAuthMode,
   type AnalyticsIntegrationDTO,
   type AnalyticsOAuthProvider,
   type AnalyticsProvider,
   type CanonicalAnalyticsProvider,
   type GoogleGa4StreamOptionDTO,
+  type VerifyYandexAgencyCounterResult,
   type YandexCounterOptionDTO,
   normalizeAnalyticsProvider,
 } from "@/lib/api/use-analytics-integrations";
+import { useAuth } from "@/lib/auth/use-auth";
 import { TagPill } from "@/components/ui/tag";
 import { Skeleton } from "@/components/shared/Skeleton";
 import { Sheet, SheetHeader, SheetContent } from "@/components/ui/sheet";
+import { YandexAgencyAccountCard } from "@/components/analytics/YandexAgencyAccountCard";
 import { toast } from "sonner";
 
 interface ProviderMeta {
@@ -164,6 +172,10 @@ const YANDEX_GOALS: YandexGoalGuide[] = [
 ];
 
 export function ServerConversionIntegrationsView() {
+  const { user } = useAuth();
+  const isPlatformOwner = user?.platform_role === "platform_owner";
+  const queryClient = useQueryClient();
+
   const { data: integrations = [], isLoading, refetch } = useAnalyticsIntegrations();
   const createMutation = useCreateAnalyticsIntegration();
   const updateMutation = useUpdateAnalyticsIntegration();
@@ -174,6 +186,7 @@ export function ServerConversionIntegrationsView() {
   const { data: oauthStatus } = useAnalyticsOAuthStatus();
   const startOAuthMutation = useStartAnalyticsOAuth();
   const connectOAuthMutation = useConnectAnalyticsOAuth();
+  const verifyAgencyCounterMutation = useVerifyYandexAgencyCounter();
   const { data: googleAdsFeed } = useGoogleAdsFeedUrl("GetVoxly Lead");
 
   const [oauthProvider, setOauthProvider] = useState<AnalyticsOAuthProvider | null>(null);
@@ -202,6 +215,21 @@ export function ServerConversionIntegrationsView() {
       params.delete("oauth_error");
       params.delete("oauth_provider");
       window.history.replaceState({}, "", `${window.location.pathname}?${params.toString()}`);
+      return;
+    }
+
+    const agencyConnected = params.get("oauth_agency_connected");
+    if (agencyConnected === "yandex") {
+      toast.success("Агентский аккаунт Яндекс Метрики подключён!");
+      void queryClient.invalidateQueries({ queryKey: ["analytics", "oauthStatus"] });
+      void queryClient.invalidateQueries({ queryKey: ["analytics", "agencyYandexCounters"] });
+      params.delete("oauth_agency_connected");
+      const nextSearch = params.toString();
+      window.history.replaceState(
+        {},
+        "",
+        nextSearch ? `${window.location.pathname}?${nextSearch}` : window.location.pathname,
+      );
       return;
     }
 
@@ -338,6 +366,7 @@ export function ServerConversionIntegrationsView() {
 
   // Форма в Sheet
   const [sheetProvider, setSheetProvider] = useState<CanonicalAnalyticsProvider>("yandex");
+  const [sheetAuthMode, setSheetAuthMode] = useState<AnalyticsAuthMode>("custom_token");
   const [sheetName, setSheetName] = useState("");
   const [sheetSiteUrl, setSheetSiteUrl] = useState("");
   const [sheetCounterId, setSheetCounterId] = useState("");
@@ -353,6 +382,30 @@ export function ServerConversionIntegrationsView() {
     onFirstMessage: true,
   });
   const [copiedGoal, setCopiedGoal] = useState<string | null>(null);
+  const [agencyVerifyCreateGoals, setAgencyVerifyCreateGoals] = useState(true);
+  const [agencyVerifyResult, setAgencyVerifyResult] =
+    useState<VerifyYandexAgencyCounterResult | null>(null);
+  const [agencyCounterSearch, setAgencyCounterSearch] = useState("");
+
+  const { data: agencyCounters = [], isLoading: isLoadingAgencyCounters } =
+    useYandexAgencyCounters(
+      isSheetOpen &&
+        sheetProvider === "yandex" &&
+        sheetAuthMode === "platform_agency" &&
+        isPlatformOwner &&
+        Boolean(oauthStatus?.yandexAgencyConnected),
+    );
+
+  const filteredAgencyCounters = useMemo(() => {
+    const q = agencyCounterSearch.trim().toLowerCase();
+    if (!q) return agencyCounters;
+    return agencyCounters.filter(
+      (c) =>
+        c.counterId.toLowerCase().includes(q) ||
+        c.name.toLowerCase().includes(q) ||
+        c.site.toLowerCase().includes(q),
+    );
+  }, [agencyCounters, agencyCounterSearch]);
 
   // Уникальные сайты для фильтра в тулбаре
   const uniqueSites = useMemo(() => {
@@ -403,6 +456,11 @@ export function ServerConversionIntegrationsView() {
   const openCreateSheet = (providerPrefill: CanonicalAnalyticsProvider = "yandex") => {
     setEditingItem(null);
     setSheetProvider(providerPrefill);
+    setSheetAuthMode(
+      providerPrefill === "yandex" && oauthStatus?.yandexAgencyConnected
+        ? "platform_agency"
+        : "custom_token",
+    );
     setSheetName("");
     setSheetSiteUrl("");
     setSheetCounterId("");
@@ -412,6 +470,8 @@ export function ServerConversionIntegrationsView() {
     setSheetGa4ApiSecret("");
     setSheetTestEventCode("");
     setSheetIsActive(true);
+    setAgencyVerifyResult(null);
+    setAgencyCounterSearch("");
     setSheetEventRules({
       onLeadCreated: true,
       onDealWon: true,
@@ -424,9 +484,16 @@ export function ServerConversionIntegrationsView() {
     const canonical = normalizeAnalyticsProvider(item.provider);
     setEditingItem(item);
     setSheetProvider(canonical);
+    setSheetAuthMode(
+      canonical === "yandex" && item.authMode === "platform_agency"
+        ? "platform_agency"
+        : "custom_token",
+    );
     setSheetName(item.name || item.siteName || "");
     setSheetSiteUrl(item.siteUrl || "");
     setSheetCounterId(item.counterId || "");
+    setAgencyVerifyResult(null);
+    setAgencyCounterSearch("");
 
     const cfg = item.config || item.credentials || {};
     const meta = PROVIDERS_CATALOG.find((p) => p.provider === canonical);
@@ -463,7 +530,9 @@ export function ServerConversionIntegrationsView() {
 
     if (sheetProvider === "yandex") {
       credentials.counterId = sheetCounterId.trim();
-      credentials.oauthToken = sheetToken.trim();
+      if (sheetAuthMode === "custom_token") {
+        credentials.oauthToken = sheetToken.trim();
+      }
     } else if (sheetProvider === "ga4") {
       credentials.measurementId = sheetCounterId.trim();
       credentials.apiSecret = sheetToken.trim();
@@ -494,6 +563,9 @@ export function ServerConversionIntegrationsView() {
     }
 
     try {
+      const effectiveAuthMode: AnalyticsAuthMode =
+        sheetProvider === "yandex" ? sheetAuthMode : "custom_token";
+
       if (editingItem?.id) {
         await updateMutation.mutateAsync({
           id: editingItem.id,
@@ -502,6 +574,7 @@ export function ServerConversionIntegrationsView() {
             siteName: sheetName.trim(),
             siteUrl: sheetSiteUrl.trim() || null,
             counterId: sheetCounterId.trim(),
+            authMode: effectiveAuthMode,
             isActive: sheetIsActive,
             credentials,
             config: credentials,
@@ -516,6 +589,7 @@ export function ServerConversionIntegrationsView() {
           siteName: sheetName.trim(),
           siteUrl: sheetSiteUrl.trim() || null,
           counterId: sheetCounterId.trim(),
+          authMode: effectiveAuthMode,
           isActive: sheetIsActive,
           credentials,
           config: credentials,
@@ -614,10 +688,44 @@ export function ServerConversionIntegrationsView() {
     );
   }
 
+  const handleVerifyAgencyCounter = async () => {
+    if (!sheetCounterId.trim()) {
+      toast.error("Сначала укажите номер счётчика (Counter ID)");
+      return;
+    }
+    try {
+      const res = await verifyAgencyCounterMutation.mutateAsync({
+        counterId: sheetCounterId.trim(),
+        createGoals: agencyVerifyCreateGoals,
+      });
+      setAgencyVerifyResult(res);
+      if (!sheetName.trim() && res.name) {
+        setSheetName(res.name);
+      }
+      if (!sheetSiteUrl.trim() && res.site) {
+        setSheetSiteUrl(res.site.startsWith("http") ? res.site : `https://${res.site}`);
+      }
+      if (res.warning) {
+        toast.warning(res.warning);
+      } else {
+        toast.success(
+          res.createdGoals.length > 0
+            ? `Доступ подтверждён (${res.permission}), создано целей: ${res.createdGoals.length}`
+            : `Доступ к счётчику «${res.name}» подтверждён (${res.permission})`,
+        );
+      }
+    } catch (err) {
+      setAgencyVerifyResult(null);
+      toast.error(err instanceof Error ? err.message : "Не удалось проверить доступ к счётчику");
+    }
+  };
+
   const activeCount = integrations.filter((i) => i.isActive).length;
 
   return (
     <div className="space-y-6">
+      {isPlatformOwner && <YandexAgencyAccountCard oauthStatus={oauthStatus} />}
+
       {/* Быстрое подключение аналитики в 1 клик (OAuth + Google Ads Feed) */}
       <div className="rounded-[8px] border border-[#e5e5e5] bg-white p-4">
         <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
@@ -810,13 +918,18 @@ export function ServerConversionIntegrationsView() {
                         {canonical === "vk" && <Share2 className="h-4 w-4 text-blue-500" />}
                       </div>
                       <div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <h4 className="text-[13px] font-semibold text-[#111111]">
                             {item.name || item.siteName || "Сайт"}
                           </h4>
                           <span className="rounded-[4px] bg-[#f5f5f5] px-1.5 py-0.5 text-[10px] font-medium text-[#666666]">
                             {meta?.name || canonical}
                           </span>
+                          {canonical === "yandex" && item.authMode === "platform_agency" && (
+                            <span className="rounded-[4px] border border-[#4a38f5]/20 bg-[#4a38f5]/8 px-1.5 py-0.5 text-[10px] font-medium text-[#4a38f5]">
+                              Агентский доступ
+                            </span>
+                          )}
                         </div>
                         {item.siteUrl && (
                           <a
@@ -1100,7 +1213,17 @@ export function ServerConversionIntegrationsView() {
                   <button
                     key={p.provider}
                     type="button"
-                    onClick={() => setSheetProvider(p.provider)}
+                    onClick={() => {
+                      setSheetProvider(p.provider);
+                      if (!editingItem) {
+                        setSheetAuthMode(
+                          p.provider === "yandex" && oauthStatus?.yandexAgencyConnected
+                            ? "platform_agency"
+                            : "custom_token",
+                        );
+                        setAgencyVerifyResult(null);
+                      }
+                    }}
                     className={`flex flex-col items-start gap-1 rounded-[8px] border p-2.5 text-left transition-colors cursor-pointer ${
                       isSelected
                         ? "border-[#4a38f5] bg-indigo-50/40 text-[#111111]"
@@ -1157,36 +1280,254 @@ export function ServerConversionIntegrationsView() {
                   <p className="text-[11px] text-[#666666]">{meta.description}</p>
                 </div>
 
+                {sheetProvider === "yandex" && (
+                  <div className="space-y-2">
+                    <label className="text-xs font-medium text-[#111111]">
+                      Способ авторизации в Яндекс.Метрике
+                    </label>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSheetAuthMode("platform_agency");
+                          setAgencyVerifyResult(null);
+                        }}
+                        className={`rounded-[8px] border px-3 py-2 text-left text-xs transition-colors cursor-pointer ${
+                          sheetAuthMode === "platform_agency"
+                            ? "border-[#4a38f5] bg-[#4a38f5]/5 text-[#111111]"
+                            : "border-[#e5e5e5] bg-white text-[#666666] hover:bg-[#fafafa]"
+                        }`}
+                      >
+                        <div className="font-semibold">Агентский доступ GETVOXLY</div>
+                        <div className="mt-0.5 text-[10px] text-[#888888]">
+                          Без ввода токена, по гостевому доступу
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSheetAuthMode("custom_token");
+                          setAgencyVerifyResult(null);
+                        }}
+                        className={`rounded-[8px] border px-3 py-2 text-left text-xs transition-colors cursor-pointer ${
+                          sheetAuthMode === "custom_token"
+                            ? "border-[#4a38f5] bg-[#4a38f5]/5 text-[#111111]"
+                            : "border-[#e5e5e5] bg-white text-[#666666] hover:bg-[#fafafa]"
+                        }`}
+                      >
+                        <div className="font-semibold">Свой OAuth-токен</div>
+                        <div className="mt-0.5 text-[10px] text-[#888888]">
+                          Токен приложения владельца счётчика
+                        </div>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {sheetProvider === "yandex" &&
+                  sheetAuthMode === "platform_agency" &&
+                  isPlatformOwner &&
+                  oauthStatus?.yandexAgencyConnected && (
+                    <div className="space-y-2 rounded-[8px] border border-[#e5e5e5] bg-[#fbfbfb] p-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-[#111111]">
+                          Выбор из доступных счётчиков агентского аккаунта
+                        </span>
+                        <span className="text-[10px] text-[#888888]">
+                          {isLoadingAgencyCounters ? "Загрузка..." : `${agencyCounters.length} шт.`}
+                        </span>
+                      </div>
+                      <input
+                        type="text"
+                        value={agencyCounterSearch}
+                        onChange={(e) => setAgencyCounterSearch(e.target.value)}
+                        placeholder="Фильтр по ID, названию или домену..."
+                        className="h-7 w-full rounded-[6px] border border-[#e5e5e5] bg-white px-2.5 text-[11px] text-[#111111] placeholder:text-[#888888] focus:border-[#4a38f5] focus:outline-hidden"
+                      />
+                      {isLoadingAgencyCounters ? (
+                        <div className="flex items-center gap-2 py-3 text-[11px] text-[#666666]">
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-[#4a38f5]" />
+                          <span>Загружаем счётчики Метрики...</span>
+                        </div>
+                      ) : filteredAgencyCounters.length === 0 ? (
+                        <div className="py-2 text-[11px] text-[#888888]">
+                          Счётчики не найдены. Введите Counter ID вручную ниже.
+                        </div>
+                      ) : (
+                        <div className="max-h-40 space-y-1 overflow-y-auto pr-1">
+                          {filteredAgencyCounters.map((counter) => (
+                            <button
+                              key={counter.counterId}
+                              type="button"
+                              onClick={() => {
+                                setSheetCounterId(counter.counterId);
+                                if (!sheetName.trim()) setSheetName(counter.name);
+                                if (!sheetSiteUrl.trim() && counter.site) {
+                                  setSheetSiteUrl(
+                                    counter.site.startsWith("http")
+                                      ? counter.site
+                                      : `https://${counter.site}`,
+                                  );
+                                }
+                                setAgencyVerifyResult(null);
+                              }}
+                              className={`flex w-full items-center justify-between gap-2 rounded-[6px] border px-2.5 py-1.5 text-left text-[11px] transition-colors cursor-pointer ${
+                                sheetCounterId.trim() === counter.counterId
+                                  ? "border-[#4a38f5] bg-[#4a38f5]/5"
+                                  : "border-[#e5e5e5] bg-white hover:bg-[#fafafa]"
+                              }`}
+                            >
+                              <div className="min-w-0">
+                                <div className="truncate font-medium text-[#111111]">{counter.name}</div>
+                                <div className="truncate font-mono text-[10px] text-[#666666]">
+                                  ID: {counter.counterId}
+                                  {counter.site ? ` · ${counter.site}` : ""}
+                                </div>
+                              </div>
+                              <span
+                                className={`shrink-0 rounded-[4px] px-1.5 py-0.5 text-[10px] font-medium ${
+                                  counter.canWrite
+                                    ? "bg-emerald-50 text-emerald-700"
+                                    : "bg-amber-50 text-amber-700"
+                                }`}
+                              >
+                                {counter.permission || "view"}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                 <div className="space-y-1.5">
                   <label className="text-xs font-medium text-[#111111]">
                     {meta.counterLabel} <span className="text-rose-500">*</span>
                   </label>
-                  <input
-                    type="text"
-                    value={sheetCounterId}
-                    onChange={(e) => setSheetCounterId(e.target.value)}
-                    placeholder={meta.counterPlaceholder}
-                    className="h-8 w-full rounded-[8px] border border-[#e5e5e5] bg-white px-3 text-xs font-mono text-[#111111] placeholder:text-[#888888] focus:border-[#4a38f5] focus:outline-hidden focus:ring-1 focus:ring-[#4a38f5]/20"
-                  />
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={sheetCounterId}
+                      onChange={(e) => {
+                        setSheetCounterId(e.target.value);
+                        setAgencyVerifyResult(null);
+                      }}
+                      placeholder={meta.counterPlaceholder}
+                      className="h-8 w-full rounded-[8px] border border-[#e5e5e5] bg-white px-3 text-xs font-mono text-[#111111] placeholder:text-[#888888] focus:border-[#4a38f5] focus:outline-hidden focus:ring-1 focus:ring-[#4a38f5]/20"
+                    />
+                    {sheetProvider === "yandex" && sheetAuthMode === "platform_agency" && (
+                      <button
+                        type="button"
+                        disabled={
+                          verifyAgencyCounterMutation.isPending ||
+                          !oauthStatus?.yandexAgencyConnected ||
+                          !sheetCounterId.trim()
+                        }
+                        onClick={() => void handleVerifyAgencyCounter()}
+                        className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-[8px] border border-[#e5e5e5] bg-white px-3 text-xs font-medium text-[#111111] transition-colors hover:border-[#4a38f5] hover:text-[#4a38f5] disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
+                      >
+                        {verifyAgencyCounterMutation.isPending && (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-[#4a38f5]" />
+                        )}
+                        <span>Проверить доступ</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
 
-                <div className="space-y-1.5">
-                  <label className="text-xs font-medium text-[#111111]">{meta.tokenLabel}</label>
-                  <input
-                    type="password"
-                    value={sheetToken}
-                    onChange={(e) => setSheetToken(e.target.value)}
-                    placeholder={meta.tokenPlaceholder}
-                    className="h-8 w-full rounded-[8px] border border-[#e5e5e5] bg-white px-3 text-xs font-mono text-[#111111] placeholder:text-[#888888] focus:border-[#4a38f5] focus:outline-hidden focus:ring-1 focus:ring-[#4a38f5]/20"
-                  />
-                  <p className="text-[10px] text-[#888888]">
-                    {editingItem && sheetToken.includes("***")
-                      ? "Токен сохранён в зашифрованном виде. Оставьте как есть, чтобы не менять."
-                      : "Токен надёжно шифруется и используется только для серверных вызовов."}
-                  </p>
-                </div>
+                {sheetProvider === "yandex" && sheetAuthMode === "platform_agency" ? (
+                  <div className="space-y-3">
+                    {!oauthStatus?.yandexAgencyConnected ? (
+                      <div className="flex items-start gap-2 rounded-[8px] border border-amber-200 bg-amber-50/70 p-3 text-[11px] text-amber-800">
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                        <span>
+                          Агентский аккаунт Яндекс.Метрики ещё не подключён администратором платформы. Вы можете переключиться на «Свой OAuth-токен».
+                        </span>
+                      </div>
+                    ) : (
+                      <>
+                        <label className="flex cursor-pointer items-center gap-2 text-[11px] text-[#111111]">
+                          <input
+                            type="checkbox"
+                            checked={agencyVerifyCreateGoals}
+                            onChange={(e) => setAgencyVerifyCreateGoals(e.target.checked)}
+                            className="rounded-[4px] border-[#e5e5e5] text-[#4a38f5] focus:ring-[#4a38f5]"
+                          />
+                          <span>
+                            При проверке автоматически создать цели в Метрике (lead, purchase, chat и др.)
+                          </span>
+                        </label>
 
-                {sheetProvider === "yandex" && (
+                        {agencyVerifyResult && (
+                          <div
+                            className={`rounded-[8px] border p-3 text-[11px] space-y-1 ${
+                              agencyVerifyResult.canWrite
+                                ? "border-emerald-200 bg-emerald-50/60 text-emerald-800"
+                                : "border-amber-200 bg-amber-50/70 text-amber-800"
+                            }`}
+                          >
+                            <div className="font-semibold">
+                              {agencyVerifyResult.name} (ID: {agencyVerifyResult.counterId}) · права: {agencyVerifyResult.permission}
+                            </div>
+                            {agencyVerifyResult.site && (
+                              <div className="text-[10px]">Домен: {agencyVerifyResult.site}</div>
+                            )}
+                            {agencyVerifyResult.createdGoals.length > 0 && (
+                              <div className="text-[10px]">
+                                Созданы цели: {agencyVerifyResult.createdGoals.join(", ")}
+                              </div>
+                            )}
+                            {agencyVerifyResult.warning && (
+                              <div className="text-[11px] font-medium">{agencyVerifyResult.warning}</div>
+                            )}
+                          </div>
+                        )}
+
+                        <div className="rounded-[8px] border border-[#e5e5e5] bg-[#fbfbfb] p-3.5 space-y-2">
+                          <div className="flex items-center gap-1.5 text-xs font-semibold text-[#111111]">
+                            <ShieldCheck className="h-3.5 w-3.5 text-[#4a38f5]" />
+                            <span>Как выдать доступ без OAuth-токена</span>
+                          </div>
+                          <ol className="list-decimal list-inside space-y-1 text-[11px] text-[#666666] leading-relaxed">
+                            <li>
+                              Откройте настройки вашего счётчика в Яндекс.Метрике → раздел{" "}
+                              <span className="font-medium text-[#111111]">«Доступ»</span>.
+                            </li>
+                            <li>
+                              Нажмите <span className="font-medium text-[#111111]">«Добавить пользователя»</span> и укажите логин{" "}
+                              <code className="rounded bg-black/[0.04] px-1.5 py-0.5 font-mono text-[11px] font-semibold text-[#111111]">
+                                {oauthStatus.yandexAgencyLogin || "агентский аккаунт GETVOXLY"}
+                              </code>
+                              .
+                            </li>
+                            <li>
+                              Выберите уровень прав{" "}
+                              <span className="font-medium text-[#111111]">«Редактирование»</span> (права «Только просмотр» недостаточно для загрузки конверсий) и нажмите «Проверить доступ».
+                            </li>
+                          </ol>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-medium text-[#111111]">{meta.tokenLabel}</label>
+                    <input
+                      type="password"
+                      value={sheetToken}
+                      onChange={(e) => setSheetToken(e.target.value)}
+                      placeholder={meta.tokenPlaceholder}
+                      className="h-8 w-full rounded-[8px] border border-[#e5e5e5] bg-white px-3 text-xs font-mono text-[#111111] placeholder:text-[#888888] focus:border-[#4a38f5] focus:outline-hidden focus:ring-1 focus:ring-[#4a38f5]/20"
+                    />
+                    <p className="text-[10px] text-[#888888]">
+                      {editingItem && sheetToken.includes("***")
+                        ? "Токен сохранён в зашифрованном виде. Оставьте как есть, чтобы не менять."
+                        : "Токен надёжно шифруется и используется только для серверных вызовов."}
+                    </p>
+                  </div>
+                )}
+
+                {sheetProvider === "yandex" && sheetAuthMode === "custom_token" && (
                   <div className="rounded-[8px] border border-[#e5e5e5] bg-[#fbfbfb] p-3.5 space-y-2.5">
                     <div className="flex items-center justify-between">
                       <div className="flex items-center gap-1.5 text-xs font-semibold text-[#111111]">

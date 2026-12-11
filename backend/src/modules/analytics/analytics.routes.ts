@@ -39,6 +39,7 @@ const updateIntegrationSchema = z.object({
   counterId: z.string().nullable().optional(),
   channelAccountId: z.string().uuid().nullable().optional(),
   isDefault: z.boolean().optional(),
+  authMode: z.enum(["platform_agency", "custom_token"]).optional(),
   isActive: z.boolean().optional(),
   config: z.record(z.unknown()).optional(),
   credentials: z.record(z.unknown()).optional(),
@@ -53,6 +54,7 @@ const createIntegrationSchema = z.object({
   counterId: z.string().nullable().optional(),
   channelAccountId: z.string().uuid().nullable().optional(),
   isDefault: z.boolean().optional(),
+  authMode: z.enum(["platform_agency", "custom_token"]).optional(),
   isActive: z.boolean().optional(),
   config: z.record(z.unknown()).optional(),
   credentials: z.record(z.unknown()).optional(),
@@ -256,6 +258,7 @@ export const analyticsRoutes: FastifyPluginAsync = async (app) => {
 
   const canRead = app.requirePermission("deals:read");
   const canAdmin = app.requirePermission("tenant:admin");
+  const platformOwner = app.requirePlatformOwner();
 
   /**
    * Сводные показатели аналитики (KPI, PnL, воронка сделок, загрузка мастеров, топ ремонтов)
@@ -434,11 +437,95 @@ export const analyticsRoutes: FastifyPluginAsync = async (app) => {
   });
 
   /**
-   * Статус доступности OAuth-провайдеров (Google / Yandex) в env сервера
+   * Статус доступности OAuth-провайдеров (Google / Yandex) и агентского аккаунта платформы
    */
   app.get("/oauth/status", { onRequest: canRead }, async (_request, reply) => {
-    return reply.send({ data: analyticsOAuthService.getStatus() });
+    const data = await analyticsOAuthService.getStatus();
+    return reply.send({ data });
   });
+
+  /**
+   * Проверка гостевого доступа агентского аккаунта к счётчику клиента (и опциональное создание целей)
+   */
+  app.post(
+    "/oauth/yandex/agency/verify-counter",
+    { onRequest: canAdmin },
+    async (request, reply) => {
+      const body = z
+        .object({
+          counterId: z.string().min(1),
+          createGoals: z.boolean().optional(),
+        })
+        .parse(request.body ?? {});
+
+      const data = await analyticsOAuthService.verifyAgencyCounterAccess(
+        body.counterId,
+        Boolean(body.createGoals),
+      );
+      return reply.send({ data });
+    },
+  );
+
+  /**
+   * Генерация OAuth-ссылки для подключения единого агентского Яндекс-аккаунта платформы
+   */
+  app.post(
+    "/oauth/yandex/agency/start",
+    { onRequest: platformOwner },
+    async (request, reply) => {
+      const { returnUrl } = z
+        .object({ returnUrl: z.string().optional() })
+        .parse(request.body ?? {});
+      const url = analyticsOAuthService.getAgencyAuthUrl(
+        request.authUser.id,
+        "yandex",
+        returnUrl,
+      );
+      return reply.send({ data: { url } });
+    },
+  );
+
+  /**
+   * Ручное сохранение/обновление OAuth-токена агентского Яндекс-аккаунта платформы
+   */
+  app.post(
+    "/oauth/yandex/agency/token",
+    { onRequest: platformOwner },
+    async (request, reply) => {
+      const body = z
+        .object({
+          oauthToken: z.string().min(5),
+          accountLogin: z.string().nullable().optional(),
+        })
+        .parse(request.body ?? {});
+      const data = await analyticsOAuthService.saveAgencyYandexToken({
+        oauthToken: body.oauthToken,
+        accountLogin: body.accountLogin ?? null,
+        userId: request.authUser.id,
+      });
+      return reply.send({ data });
+    },
+  );
+
+  /**
+   * Отключение агентского Яндекс-аккаунта платформы
+   */
+  app.delete("/oauth/yandex/agency", { onRequest: platformOwner }, async (_request, reply) => {
+    await analyticsOAuthService.disconnectAgencyYandex();
+    return reply.send({ data: { disconnected: true } });
+  });
+
+  /**
+   * Полный список счётчиков, доступных агентскому Яндекс-аккаунту (строго для platform_owner)
+   */
+  app.get(
+    "/oauth/yandex/agency/counters",
+    { onRequest: platformOwner },
+    async (_request, reply) => {
+      const data = await analyticsOAuthService.listAgencyYandexCounters();
+      return reply.send({ data });
+    },
+  );
 
   /**
    * Генерация ссылки OAuth-авторизации для подключения GA4 или Яндекс Метрики в 1 клик
