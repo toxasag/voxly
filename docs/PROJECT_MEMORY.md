@@ -2573,3 +2573,12 @@
 - **Верификация и что осталось на проде:**
   - Локально пройдены: `backend` `tsc --noEmit` (exit 0), `frontend` `tsc --noEmit` (exit 0), `npm run audit:rls:test` (6/6), Vitest (`yandex-agency-oauth.test.ts`, `yandex-conversion-provider.test.ts`, `analytics-conversion.test.ts`, `rbac-routes-coverage.test.ts` — 20/20).
   - При выкладке на прод: применить миграцию `0150`, добавить `https://api.getvoxly.ru/api/v1/analytics/oauth/yandex/callback` в Redirect URI приложения на `oauth.yandex.ru` (или задать `YANDEX_OAUTH_CLIENT_ID`/`SECRET` в `/opt/getvoxly/.env`), подключить `nosova-e2024@yandex.ru` в панели `/analytics` (или вставить токен через карточку платформенного аккаунта) и перевести счётчик `114652174` в режим «Агентский доступ GETVOXLY».
+
+### 2026-12-11 — Фикс обрыва входящих сообщений webchat в Node 22 (`webchat.routes.ts`)
+- **Root Cause (по расследованию `remtoua` / бота `66150148-ccd0-4998-910c-1524601c998e` и канала `d7c40823-d5fc-45d4-9121-4f1f7ce98731`):**
+  1. После деплоя `20261210T144446Z-webchat-enrich` (`d25572df`) обработчик `POST /api/v1/public/chat/message/:channelAccountId` в `backend/src/modules/channels/webchat.routes.ts` вешал `AbortController` на `request.raw.on("close", onClose)`.
+  2. В Node.js `v22.23.3` поток `request.raw` (`IncomingMessage`) эмитит `close` сразу после того, как Fastify дочитывает тело запроса, пока `reply.raw.writableEnded` ещё `false`. Из-за этого `abortController.abort()` срабатывал мгновенно, и `WebchatService.processIncomingMessage` возвращал `{ dealId: "", contactId: "", replies: [], status: "queued" }` за `2ms`, не сохраняя сообщения в БД и не вызывая AI-агента.
+- **Что изменено:**
+  - `backend/src/modules/channels/webchat.routes.ts`: подписка на `close` переведена с `request.raw` на `reply.raw` (`reply.raw.on("close", onClose)` / `reply.raw.off("close", onClose)`).
+- **Где ещё используется:** `webchatRoutes` (`backend/src/app.ts`, все виджеты `/api/v1/public/chat/message/:channelAccountId`).
+- **Верификация:** `git diff --check`, strict TypeScript grep по `webchat.routes.ts` чистые; `tsc --noEmit` и `vitest` не запускались в worktree из-за отсутствия `node_modules`; деплой на прод не выполнялся.
