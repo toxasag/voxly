@@ -88,6 +88,8 @@ export interface Bitrix24SyncLogDTO {
   stage_name?: string | null;
   source_id?: string | null;
   channel_domain?: string | null;
+  /** Для строк-ошибок: ID лида, с которым эта же сделка была отправлена позже. */
+  resolved_lead_id?: string | null;
   bitrix_lead_id: string | null;
   response_status: number | null;
   error_message: string | null;

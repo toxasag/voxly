@@ -180,6 +180,8 @@ export interface Bitrix24SyncLogDTO {
   stage_name?: string | null;
   source_id?: string | null;
   channel_domain?: string | null;
+  /** Для строк-ошибок: ID лида, с которым та же сделка была отправлена позже (ошибка уже устранена). */
+  resolved_lead_id?: string | null;
   request_payload: Record<string, unknown> | null;
   response_body: Record<string, unknown> | null;
   created_at: string;

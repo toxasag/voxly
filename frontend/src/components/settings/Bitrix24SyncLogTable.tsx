@@ -274,6 +274,7 @@ export function Bitrix24SyncLogTable({
           <div className={`mt-1 font-mono text-lg font-semibold ${summary.failed > 0 ? "text-rose-700" : "text-[#111111]"}`}>
             {summary.failed}
           </div>
+          <div className="mt-0.5 text-[10px] text-[#888888]">сделок, которые так и не ушли</div>
         </button>
 
         <button
@@ -304,7 +305,7 @@ export function Bitrix24SyncLogTable({
           }`}
         >
           <div className="flex items-center justify-between">
-            <span className="text-[11px] font-medium text-[#666666]">Всего попыток</span>
+            <span className="text-[11px] font-medium text-[#666666]">Всего сделок</span>
             {channelLabel && (
               <span className="font-mono text-[10px] text-[#666666] truncate max-w-[110px]">
                 {channelLabel}
@@ -312,6 +313,7 @@ export function Bitrix24SyncLogTable({
             )}
           </div>
           <div className="mt-1 font-mono text-lg font-semibold text-[#111111]">{summary.total}</div>
+          <div className="mt-0.5 text-[10px] text-[#888888]">в таблице ниже видны все попытки</div>
         </button>
       </div>
 
@@ -559,7 +561,30 @@ export function Bitrix24SyncLogTable({
                           </div>
                         )}
 
-                        {deliveryStatus === "failed" && (
+                        {deliveryStatus === "failed" && log.resolved_lead_id && (
+                          <div className="space-y-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="inline-flex items-center gap-1 rounded-[4px] border border-[#e5e5e5] bg-[#f5f5f5] px-2 py-0.5 text-[11px] font-medium text-[#555555]">
+                                <AlertCircle className="h-3 w-3 text-[#888888] shrink-0" />
+                                <span>Попытка не удалась</span>
+                              </span>
+                              <span className="inline-flex items-center gap-1 rounded-[4px] border border-emerald-200 bg-emerald-50/60 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-emerald-900">
+                                <CheckCircle2 className="h-3 w-3 text-emerald-600" />
+                                <span>позже отправлено, Лид #{log.resolved_lead_id}</span>
+                              </span>
+                            </div>
+                            {log.error_message && (
+                              <p
+                                className="text-[11px] text-[#777777] leading-snug line-clamp-2 max-w-[360px]"
+                                title={log.error_message}
+                              >
+                                {log.error_message}
+                              </p>
+                            )}
+                          </div>
+                        )}
+
+                        {deliveryStatus === "failed" && !log.resolved_lead_id && (
                           <div className="space-y-1">
                             <div className="flex items-center gap-1.5 flex-wrap">
                               <span className="inline-flex items-center gap-1 rounded-[4px] bg-rose-50 px-2 py-0.5 text-[11px] font-medium text-rose-800 border border-rose-200">
@@ -630,7 +655,7 @@ export function Bitrix24SyncLogTable({
                               disabled={isRetrying}
                               onClick={() => handleRetry(log)}
                               className={`h-7 px-2.5 rounded-[6px] text-[11px] font-medium transition-colors inline-flex items-center gap-1 disabled:opacity-40 ${
-                                deliveryStatus === "failed" || deliveryStatus === "pending"
+                                (deliveryStatus === "failed" && !log.resolved_lead_id) || deliveryStatus === "pending"
                                   ? "bg-[#4a38f5] text-white hover:bg-[#3d2ee0]"
                                   : "border border-[#e5e5e5] bg-white text-[#111111] hover:bg-[#f5f5f5] hover:border-[#cccccc]"
                               }`}

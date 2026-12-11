@@ -85,6 +85,40 @@ describe("Bitrix24 Sync Logs and Retry Service", () => {
       expect(second?.error_message).toBe("Таймаут соединения с Битрикс24 (60 с)");
     });
 
+    it("exposes resolved_lead_id for error rows whose deal was sent later", async () => {
+      vi.spyOn(dbClient, "queryOne")
+        .mockResolvedValueOnce({ sent_count: "1", failed_count: "0", pending_count: "0", skipped_count: "0" })
+        .mockResolvedValueOnce({ count: "2" });
+      vi.spyOn(dbClient, "query").mockResolvedValueOnce([
+        {
+          id: "log-err",
+          deal_id: "deal-1",
+          deal_title: "Заявка",
+          contact_name: null,
+          contact_phone: null,
+          stage_name: null,
+          status: "error",
+          bitrix_lead_id: null,
+          response_status: null,
+          error_message: "Таймаут соединения с Битрикс24 (60 с)",
+          lead_source: "site_widget",
+          widget_name: null,
+          source_id: "UC_VWN1ZK",
+          webhook_url: null,
+          request_payload: null,
+          response_body: null,
+          created_at: new Date("2026-12-11T14:46:01.000Z"),
+          resolved_lead_id: "1018597",
+        },
+      ]);
+
+      const result = await bitrix24Service.getSyncLogs("t1", 25, 0);
+
+      expect(result.summary.failed).toBe(0);
+      expect(result.logs[0]?.delivery_status).toBe("failed");
+      expect(result.logs[0]?.resolved_lead_id).toBe("1018597");
+    });
+
     it("enforces safe boundary limits and passes status/search/sourceId SQL filters", async () => {
       vi.spyOn(dbClient, "queryOne")
         .mockResolvedValueOnce({

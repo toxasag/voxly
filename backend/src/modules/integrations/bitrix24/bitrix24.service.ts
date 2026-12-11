@@ -1408,7 +1408,12 @@ export class Bitrix24Service {
          l.webhook_url,
          l.request_payload,
          l.response_body,
-         l.created_at`;
+         l.created_at,
+         CASE WHEN l.status = 'error' THEN (
+           SELECT ok.bitrix_lead_id FROM bitrix24_sync_logs ok
+           WHERE ok.tenant_id = l.tenant_id AND ok.deal_id = l.deal_id AND ok.status = 'success'
+           ORDER BY ok.created_at DESC LIMIT 1
+         ) END AS resolved_lead_id`;
 
     const logsJoins = `
        FROM bitrix24_sync_logs l
@@ -1435,7 +1440,8 @@ export class Bitrix24Service {
          NULL::text AS webhook_url,
          NULL::jsonb AS request_payload,
          NULL::jsonb AS response_body,
-         nd.created_at
+         nd.created_at,
+         NULL::varchar(64) AS resolved_lead_id
        FROM lead_notification_deliveries nd
        LEFT JOIN deals d ON d.id = nd.deal_id AND d.tenant_id = nd.tenant_id
        LEFT JOIN contacts c ON c.id = d.contact_id AND c.tenant_id = nd.tenant_id
@@ -1531,6 +1537,7 @@ export class Bitrix24Service {
       request_payload: Record<string, unknown> | null;
       response_body: Record<string, unknown> | null;
       created_at: Date | string;
+      resolved_lead_id: string | null;
     }>(
       `WITH entries AS (${baseSql})
        SELECT * FROM entries
@@ -1565,6 +1572,7 @@ export class Bitrix24Service {
         stage_name: r.stage_name ?? null,
         source_id: r.source_id ?? fallbackSourceId,
         channel_domain: extractWebhookDomain(r.webhook_url),
+        resolved_lead_id: r.resolved_lead_id ?? null,
         bitrix_lead_id: r.bitrix_lead_id,
         response_status: r.response_status,
         error_message: r.error_message,
