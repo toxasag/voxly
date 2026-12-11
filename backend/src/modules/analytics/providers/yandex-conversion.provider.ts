@@ -260,8 +260,16 @@ export class YandexConversionProvider implements IConversionProvider {
       target = "lead";
     } else if (rawTarget === "Chat") {
       target = "chat";
-    } else {
+    } else if (
+      rawTarget === "Telegram" ||
+      rawTarget === "WhatsApp" ||
+      rawTarget === "VK" ||
+      rawTarget === "MAX"
+    ) {
       target = rawTarget.toLowerCase();
+    } else {
+      // Кастомные имена целей из channelGoals/stageEvents сохраняют точный регистр
+      target = rawTarget;
     }
 
     // Определение типа идентификатора: ClientId или Yclid

@@ -29,6 +29,7 @@ const editChannelAccountSchema = z.object({
     .max(120, "Название не может быть длиннее 120 символов"),
   agent_id: z.string().nullable().optional(),
   token: z.string().trim().optional(),
+  maxLink: z.string().trim().max(300, "Ссылка слишком длинная").optional(),
 });
 
 type EditChannelAccountValues = z.infer<typeof editChannelAccountSchema>;
@@ -71,6 +72,7 @@ export function EditChannelAccountModal({
       label: account?.label ?? "",
       agent_id: account?.boundAgentId ?? null,
       token: "",
+      maxLink: account?.maxLink ?? "",
     },
   });
 
@@ -80,6 +82,7 @@ export function EditChannelAccountModal({
         label: account.label,
         agent_id: account.boundAgentId ?? null,
         token: "",
+        maxLink: account.maxLink ?? "",
       });
     }
   }, [open, account, form]);
@@ -108,18 +111,25 @@ export function EditChannelAccountModal({
       const labelChanged = trimmed !== account.label;
       const trimmedToken = values.token?.trim();
       const tokenChanged = Boolean(trimmedToken && trimmedToken.length > 5);
+      const trimmedMaxLink = values.maxLink?.trim() ?? "";
+      const maxLinkChanged =
+        channel === "max" && trimmedMaxLink !== (account.maxLink ?? "");
 
-      if (!labelChanged && !agentChanged && !tokenChanged) {
+      if (!labelChanged && !agentChanged && !tokenChanged && !maxLinkChanged) {
         onClose();
         return;
       }
+
+      const nextCredentials: Record<string, unknown> = {};
+      if (tokenChanged && trimmedToken) nextCredentials.token = trimmedToken;
+      if (maxLinkChanged) nextCredentials.maxLink = trimmedMaxLink;
 
       try {
         await update.mutateAsync({
           id: account.id,
           label: trimmed,
           ...(showAgentField && { agent_id: values.agent_id ?? null }),
-          ...(tokenChanged && { credentials: { token: trimmedToken } }),
+          ...(Object.keys(nextCredentials).length > 0 && { credentials: nextCredentials }),
         });
         toast.success(`Настройки подключения «${trimmed}» сохранены`);
         onClose();
@@ -278,6 +288,34 @@ export function EditChannelAccountModal({
               ) : (
                 <p className="text-[11px] text-[#888888]">
                   Оставьте пустым, если токен не менялся
+                </p>
+              )}
+            </div>
+          )}
+
+          {/* Поле ссылки на профиль MAX */}
+          {channel === "max" && (
+            <div className="space-y-1.5">
+              <label htmlFor="edit_account_max_link" className="block text-xs font-medium text-[#666666]">
+                Ссылка на профиль MAX
+              </label>
+              <input
+                id="edit_account_max_link"
+                type="text"
+                placeholder="https://max.ru/u/..."
+                {...form.register("maxLink")}
+                disabled={isSubmitting}
+                className={cn(
+                  "h-8 w-full rounded-[4px] border bg-white px-2.5 text-xs font-mono text-[#111111] placeholder:text-[#888888]",
+                  "focus:border-[#4a38f5] focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/20",
+                  errors.maxLink !== undefined ? "border-rose-500" : "border-[#e5e5e5]",
+                )}
+              />
+              {errors.maxLink ? (
+                <p className="text-xs text-rose-500">{errors.maxLink.message}</p>
+              ) : (
+                <p className="text-[11px] text-[#888888]">
+                  Откройте профиль в приложении MAX → «Поделиться профилем» → скопируйте ссылку. Используется для кнопки в веб-виджете и умных ссылок.
                 </p>
               )}
             </div>

@@ -40,12 +40,14 @@ export const FIRST_MESSAGE_CHANNEL_EVENTS: ReadonlySet<string> = new Set([
 export function channelToFirstMessageEvent(channel?: string | null): string {
   switch ((channel || "").toLowerCase()) {
     case "telegram":
+    case "telegram_bot":
       return "Telegram";
     case "whatsapp":
       return "WhatsApp";
     case "vk":
       return "VK";
     case "max":
+    case "max_bot":
       return "MAX";
     case "webchat":
     default:
@@ -755,10 +757,18 @@ export class ConversionDispatcherService {
 
         const rawConfig = integration.config || {};
         const stageEvents = (rawConfig.stageEvents as Record<string, string>) || {};
+        const channelGoals = (rawConfig.channelGoals as Record<string, string>) || {};
+
+        const baseEventName = payload.isWon ? "Purchase" : payload.eventName || "Lead";
+        const channelGoalOverride =
+          !payload.isWon && payload.eventName
+            ? channelGoals[payload.eventName.toLowerCase()] || channelGoals[payload.eventName]
+            : undefined;
 
         const mappedEventName =
           stageEvents[payload.stageId || ""] ||
-          (payload.isWon ? "Purchase" : payload.eventName || "Lead");
+          channelGoalOverride ||
+          baseEventName;
 
         const { decryptedConfig, missingAgencyTokenError } = await this.buildDecryptedConfig(
           integration,

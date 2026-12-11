@@ -299,7 +299,11 @@ export class AttributionEngineService {
             ? (await getAgencyYandexToken()) || ""
             : String(yandex.config?.oauthToken || "");
 
-        if (counterId && token) {
+        if (
+          counterId &&
+          token &&
+          (session.messenger_type === "whatsapp" || session.messenger_type === "telegram")
+        ) {
           const initialDateTime = Math.floor(Date.now() / 1000);
           await yandexChatUploadService.uploadChat({
             tenantId,

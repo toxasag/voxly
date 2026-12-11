@@ -5,7 +5,7 @@ process.env.NODE_ENV = "test";
 process.env.DATABASE_URL = "postgresql://test:test@127.0.0.1:5432/test";
 process.env.JWT_SECRET = "channel-links-test-jwt-secret-123456789";
 
-import { ChannelLinksService } from "../modules/channels/channel-links.service.js";
+import { ChannelLinksService, normalizeMaxUrl } from "../modules/channels/channel-links.service.js";
 
 describe("ChannelLinksService", () => {
   const service = new ChannelLinksService();
@@ -111,5 +111,63 @@ describe("ChannelLinksService", () => {
     );
     assert.ok(waDeep.includes("https://wa.me/79990001122?text="));
     assert.ok(decodeURIComponent(waDeep).includes("Добрый день! (код: vx-7a9f)"));
+  });
+
+  it("normalizes MAX profile URLs and rejects bare numeric user IDs", () => {
+    assert.equal(normalizeMaxUrl("https://max.ru/u/test_hash"), "https://max.ru/u/test_hash");
+    assert.equal(normalizeMaxUrl("max.ru/u/test_hash"), "https://max.ru/u/test_hash");
+    assert.equal(normalizeMaxUrl("u/test_hash"), "https://max.ru/u/test_hash");
+    assert.equal(normalizeMaxUrl("@company_max"), "https://max.ru/company_max");
+    assert.equal(normalizeMaxUrl("254468389"), null);
+    assert.equal(normalizeMaxUrl("id505030516451_bot"), null);
+    assert.equal(normalizeMaxUrl(""), null);
+  });
+
+  it("resolves MAX directUrl from cred_max_link and returns empty directUrl for bare numeric external_id", () => {
+    const withCredLink = service.resolveAccountLinks({
+      id: "55555555-5555-5555-5555-555555555555",
+      channel: "max",
+      external_id: "254468389",
+      cred_max_link: "https://max.ru/u/test_hash",
+      label: "MAX Personal",
+    });
+    assert.equal(withCredLink.accountType, "max");
+    assert.equal(withCredLink.directUrl, "https://max.ru/u/test_hash");
+
+    const numericOnly = service.resolveAccountLinks({
+      id: "66666666-6666-6666-6666-666666666666",
+      channel: "max",
+      external_id: "254468389",
+      label: "MAX Without Link",
+    });
+    assert.equal(numericOnly.accountType, "max");
+    assert.equal(numericOnly.directUrl, "");
+  });
+
+  it("builds MAX destination deep link without ?start= for personal max.ru/u/ and with ?start= for max_bot", () => {
+    const personalDeep = service.buildDestinationDeepLink(
+      {
+        channel: "max",
+        external_id: "254468389",
+        cred_max_link: "https://max.ru/u/test_hash",
+      },
+      {
+        sessionToken: "ref_123456abcdef",
+        prechatLeadCode: "vx-7a9f",
+      },
+    );
+    assert.equal(personalDeep, "https://max.ru/u/test_hash");
+
+    const botDeep = service.buildDestinationDeepLink(
+      {
+        channel: "max_bot",
+        external_id: "company_max_bot",
+      },
+      {
+        sessionToken: "ref_123456abcdef",
+        prechatLeadCode: "vx-7a9f",
+      },
+    );
+    assert.equal(botDeep, "https://max.ru/company_max_bot?start=ref_123456abcdef");
   });
 });

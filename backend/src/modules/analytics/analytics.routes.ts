@@ -8,7 +8,7 @@ import { preChatModalService } from "./prechat-modal.service.js";
 import { authenticatePlugin } from "../../plugins/authenticate.js";
 import { ANALYTICS_PROVIDERS } from "./analytics.types.js";
 import { NotFoundError, ValidationError } from "../../plugins/errorHandler.js";
-import { queryOne } from "../../db/client.js";
+import { queryOne, runWithPlatformScope, runWithTenantContext } from "../../db/client.js";
 
 const providerParamSchema = z.object({
   provider: z.enum(ANALYTICS_PROVIDERS),
@@ -85,16 +85,25 @@ const clickSchema = z.object({
 });
 
 const preChatLeadSchema = z.object({
-  name: z.string().default("Посетитель"),
+  name: z.string().max(120).default("Посетитель"),
+  phone: z.string().max(40).nullable().optional(),
+  message: z.string().max(1500).nullable().optional(),
   messenger: z.enum(["telegram", "whatsapp", "vk", "max", "webchat"]),
   channelAccountId: z.string().uuid().nullable().optional(),
-  sessionId: z.string().nullable().optional(),
+  targetAccountId: z.string().uuid().nullable().optional(),
+  sessionId: z.string().max(100).nullable().optional(),
+  zwToken: z.string().max(32).nullable().optional(),
   abVariant: z.enum(["modal", "direct"]).optional(),
-  customNote: z.string().max(500).optional(),
+  customNote: z.string().max(1500).nullable().optional(),
+  isPasted: z.boolean().optional(),
+  hasUrl: z.boolean().optional(),
+  typingMs: z.number().int().min(0).max(3600000).nullable().optional(),
   gaClientId: z.string().nullable().optional(),
   ymClientId: z.string().nullable().optional(),
   yandexuid: z.string().nullable().optional(),
   gclid: z.string().nullable().optional(),
+  gbraid: z.string().nullable().optional(),
+  wbraid: z.string().nullable().optional(),
   yclid: z.string().nullable().optional(),
   fbclid: z.string().nullable().optional(),
   vkclid: z.string().nullable().optional(),
@@ -142,9 +151,12 @@ export const analyticsRoutes: FastifyPluginAsync = async (app) => {
 
     let tenantId = (request as { tenant_id?: string }).tenant_id;
     if (!tenantId && payload.channelAccountId) {
-      const channel = await queryOne<{ tenant_id: string }>(
-        `SELECT tenant_id FROM channel_accounts WHERE id = $1 AND deleted_at IS NULL`,
-        [payload.channelAccountId],
+      const lookupChannelId = payload.channelAccountId;
+      const channel = await runWithPlatformScope(() =>
+        queryOne<{ tenant_id: string }>(
+          `SELECT tenant_id FROM channel_accounts WHERE id = $1 AND deleted_at IS NULL`,
+          [lookupChannelId],
+        ),
       );
       if (channel) {
         tenantId = channel.tenant_id;
@@ -155,22 +167,27 @@ export const analyticsRoutes: FastifyPluginAsync = async (app) => {
       throw new ValidationError("Не указан tenantId или валидный channelAccountId");
     }
 
-    const result = await attributionEngineService.registerClick(tenantId, payload);
+    const result = await runWithTenantContext(tenantId, () =>
+      attributionEngineService.registerClick(tenantId, payload),
+    );
     return reply.status(201).send({ data: result });
   });
 
   /**
-   * Публичный эндпоинт регистрации лида из двухшагового пре-чат модала ("Написать в WhatsApp/Telegram").
-   * Генерирует компактный код vx-xxxx, форматирует персонализированный текст и deep link.
+   * Публичный эндпоинт регистрации лида из окна пред-чата ("Написать в WhatsApp/Telegram/MAX").
+   * Работает в tenant-контексте после безопасного разрешения tenantId через platform scope.
    */
   app.post("/pre-chat-lead", async (request, reply) => {
     const payload = preChatLeadSchema.parse(request.body);
 
     let tenantId = (request as { tenant_id?: string }).tenant_id;
-    if (!tenantId && payload.channelAccountId) {
-      const channel = await queryOne<{ tenant_id: string }>(
-        `SELECT tenant_id FROM channel_accounts WHERE id = $1 AND deleted_at IS NULL`,
-        [payload.channelAccountId],
+    const accountLookupId = payload.channelAccountId || payload.targetAccountId;
+    if (!tenantId && accountLookupId) {
+      const channel = await runWithPlatformScope(() =>
+        queryOne<{ tenant_id: string }>(
+          `SELECT tenant_id FROM channel_accounts WHERE id = $1 AND deleted_at IS NULL`,
+          [accountLookupId],
+        ),
       );
       if (channel) {
         tenantId = channel.tenant_id;
@@ -178,8 +195,10 @@ export const analyticsRoutes: FastifyPluginAsync = async (app) => {
     }
 
     if (!tenantId) {
-      const defaultTenant = await queryOne<{ id: string }>(
-        `SELECT id FROM tenants WHERE deleted_at IS NULL ORDER BY created_at ASC LIMIT 1`,
+      const defaultTenant = await runWithPlatformScope(() =>
+        queryOne<{ id: string }>(
+          `SELECT id FROM tenants ORDER BY created_at ASC LIMIT 1`,
+        ),
       );
       tenantId = defaultTenant?.id;
     }
@@ -188,7 +207,9 @@ export const analyticsRoutes: FastifyPluginAsync = async (app) => {
       throw new ValidationError("Не указан арендатор или канал");
     }
 
-    const result = await preChatModalService.registerPreChatLead(tenantId, payload);
+    const result = await runWithTenantContext(tenantId, () =>
+      preChatModalService.registerPreChatLead(tenantId, payload),
+    );
     return reply.status(201).send({ data: result });
   });
 
@@ -200,9 +221,12 @@ export const analyticsRoutes: FastifyPluginAsync = async (app) => {
 
     let tenantId = (request as { tenant_id?: string }).tenant_id;
     if (!tenantId && payload.channelAccountId) {
-      const channel = await queryOne<{ tenant_id: string }>(
-        `SELECT tenant_id FROM channel_accounts WHERE id = $1 AND deleted_at IS NULL`,
-        [payload.channelAccountId],
+      const lookupChannelId = payload.channelAccountId;
+      const channel = await runWithPlatformScope(() =>
+        queryOne<{ tenant_id: string }>(
+          `SELECT tenant_id FROM channel_accounts WHERE id = $1 AND deleted_at IS NULL`,
+          [lookupChannelId],
+        ),
       );
       if (channel) {
         tenantId = channel.tenant_id;
@@ -210,14 +234,18 @@ export const analyticsRoutes: FastifyPluginAsync = async (app) => {
     }
 
     if (!tenantId) {
-      const defaultTenant = await queryOne<{ id: string }>(
-        `SELECT id FROM tenants WHERE deleted_at IS NULL ORDER BY created_at ASC LIMIT 1`,
+      const defaultTenant = await runWithPlatformScope(() =>
+        queryOne<{ id: string }>(
+          `SELECT id FROM tenants ORDER BY created_at ASC LIMIT 1`,
+        ),
       );
       tenantId = defaultTenant?.id;
     }
 
     if (tenantId) {
-      await preChatModalService.logTelemetry(tenantId, payload);
+      await runWithTenantContext(tenantId, () =>
+        preChatModalService.logTelemetry(tenantId, payload),
+      );
     }
     return reply.status(200).send({ ok: true });
   });
