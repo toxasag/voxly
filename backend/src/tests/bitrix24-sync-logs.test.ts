@@ -193,4 +193,86 @@ describe("Bitrix24 Sync Logs and Retry Service", () => {
       ).rejects.toThrow("Сделка не найдена для повторной отправки в Битрикс24");
     });
   });
+  describe("sorting, channel stats and automatic retry selection", () => {
+    it("sorts by whitelisted column and direction, ignoring unknown keys", async () => {
+      const sqlStatements: string[] = [];
+      vi.spyOn(dbClient, "queryOne").mockResolvedValue({
+        sent_count: "0",
+        failed_count: "0",
+        pending_count: "0",
+        skipped_count: "0",
+        count: "0",
+      });
+      vi.spyOn(dbClient, "query").mockImplementation(async (sql: string) => {
+        sqlStatements.push(sql);
+        return [];
+      });
+
+      await bitrix24Service.getSyncLogs("t1", 25, 0, { sortBy: "deal", sortDir: "asc" });
+      await bitrix24Service.getSyncLogs("t1", 25, 0, { sortBy: "status", sortDir: "desc" });
+      await bitrix24Service.getSyncLogs("t1", 25, 0, {
+        sortBy: "created_at; DROP TABLE deals" as unknown as "created_at",
+      });
+
+      expect(sqlStatements[0]).toContain("ORDER BY LOWER(COALESCE(deal_title, '')) ASC");
+      expect(sqlStatements[1]).toContain("CASE status WHEN 'error' THEN 0");
+      expect(sqlStatements[1]).toContain("DESC NULLS LAST");
+      expect(sqlStatements[2]).toContain("ORDER BY created_at DESC");
+      expect(sqlStatements[2]).not.toContain("DROP TABLE");
+    });
+
+    it("aggregates sent and failed counters per SOURCE_ID", async () => {
+      vi.spyOn(dbClient, "query")
+        .mockResolvedValueOnce([
+          { source_id: "UC_VWN1ZK", sent: "21", last_sent_at: new Date("2026-12-11T14:49:51.000Z") },
+          { source_id: "UC_NKDZFM", sent: "7", last_sent_at: null },
+        ])
+        .mockResolvedValueOnce([
+          { source_id: "UC_VWN1ZK", failed: "3", last_error_at: new Date("2026-12-11T14:46:01.000Z") },
+        ]);
+
+      const stats = await bitrix24Service.getChannelStats("t1");
+      const main = stats.find((s) => s.source_id === "UC_VWN1ZK");
+      const second = stats.find((s) => s.source_id === "UC_NKDZFM");
+
+      expect(main).toMatchObject({ sent: 21, failed: 3, last_sent_at: "2026-12-11T14:49:51.000Z" });
+      expect(second).toMatchObject({ sent: 7, failed: 0, last_error_at: null });
+    });
+
+    it("selects failed deals for retry with growing intervals and skips abandoned ones", async () => {
+      const now = new Date("2026-12-11T15:00:00.000Z");
+      const minutesAgo = (m: number) => new Date(now.getTime() - m * 60_000);
+      vi.spyOn(dbClient, "query").mockResolvedValueOnce([
+        { tenant_id: "t1", deal_id: "due-first", attempts: "1", last_error_at: minutesAgo(6), last_skipped_at: null },
+        { tenant_id: "t1", deal_id: "too-early", attempts: "1", last_error_at: minutesAgo(2), last_skipped_at: null },
+        { tenant_id: "t1", deal_id: "second-not-yet", attempts: "2", last_error_at: minutesAgo(8), last_skipped_at: null },
+        { tenant_id: "t1", deal_id: "second-due", attempts: "2", last_error_at: minutesAgo(11), last_skipped_at: null },
+        { tenant_id: "t2", deal_id: "capped-hourly", attempts: "9", last_error_at: minutesAgo(61), last_skipped_at: null },
+        {
+          tenant_id: "t1",
+          deal_id: "abandoned",
+          attempts: "1",
+          last_error_at: minutesAgo(120),
+          last_skipped_at: minutesAgo(60),
+        },
+        {
+          tenant_id: "t1",
+          deal_id: "same-burst-skip",
+          attempts: "1",
+          last_error_at: minutesAgo(30),
+          last_skipped_at: new Date(minutesAgo(30).getTime() + 40),
+        },
+      ]);
+
+      const due = await bitrix24Service.findDueFailedLeads(10, now);
+
+      expect(due.map((d) => d.dealId)).toEqual([
+        "due-first",
+        "second-due",
+        "capped-hourly",
+        "same-burst-skip",
+      ]);
+      expect(due.find((d) => d.dealId === "capped-hourly")?.tenantId).toBe("t2");
+    });
+  });
 });

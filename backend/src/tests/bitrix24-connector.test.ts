@@ -433,6 +433,32 @@ describe("Bitrix24 Lead Connector", () => {
       }
     });
 
+    it("sweeper retries every due failed deal until Bitrix24 accepts it and keeps failing ones for the next pass", async () => {
+      const queue = LeadNotificationQueueService.getInstance();
+      const findSpy = vi.spyOn(bitrix24Service, "findDueFailedLeads").mockResolvedValueOnce([
+        { tenantId: "t1", dealId: "deal-a", attempts: 1 },
+        { tenantId: "t1", dealId: "deal-b", attempts: 3 },
+        { tenantId: "t2", dealId: "deal-c", attempts: 2 },
+      ]);
+      const retrySpy = vi
+        .spyOn(bitrix24Service, "retryLeadSync")
+        .mockResolvedValueOnce({ success: true, leadId: 1018700 })
+        .mockResolvedValueOnce({ success: false, error: "Таймаут соединения с Битрикс24 (60 с)" })
+        .mockResolvedValueOnce({ success: false, skipped: true });
+
+      try {
+        const result = await queue.sweepFailedBitrix24Leads();
+
+        expect(result).toEqual({ processed: 3, sent: 1, failed: 1 });
+        expect(retrySpy).toHaveBeenCalledTimes(3);
+        expect(retrySpy).toHaveBeenNthCalledWith(2, "t1", "deal-b");
+        expect(retrySpy).toHaveBeenNthCalledWith(3, "t2", "deal-c");
+      } finally {
+        findSpy.mockRestore();
+        retrySpy.mockRestore();
+      }
+    });
+
     it("throws inside processBitrix24Retry on Bitrix24 failure and resolves on success or skip", async () => {
       const queue = LeadNotificationQueueService.getInstance();
       const retrySpy = vi.spyOn(bitrix24Service, "retryLeadSync");

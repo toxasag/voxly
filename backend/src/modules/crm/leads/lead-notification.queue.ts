@@ -54,6 +54,13 @@ export interface LeadNotificationData {
 
 export const LEAD_NOTIFICATIONS_QUEUE_NAME = "lead-notifications";
 
+const BITRIX24_SWEEP_JOB_NAME = "sweepBitrix24FailedLeads";
+const BITRIX24_SWEEP_SCHEDULER_ID = "bitrix24-failed-leads-sweeper";
+/** Как часто проверяем неотправленные в Битрикс24 сделки. */
+const BITRIX24_SWEEP_INTERVAL_MS = 3 * 60_000;
+/** Сколько сделок повторяем за один проход (каждый повтор может длиться до 60 с). */
+const BITRIX24_SWEEP_BATCH = 6;
+
 /**
  * Проверка этапа «Первый контакт».
  */
@@ -170,6 +177,7 @@ export class LeadNotificationQueueService {
     data: LeadNotificationJobData;
   }> = [];
   private isProcessingInMemory = false;
+  private isSweepingBitrix24 = false;
 
   private constructor() {
     this.initBullMQ();
@@ -218,6 +226,10 @@ export class LeadNotificationQueueService {
             await this.processBitrix24Retry(job.data);
             return;
           }
+          if (job.name === BITRIX24_SWEEP_JOB_NAME) {
+            await this.sweepFailedBitrix24Leads();
+            return;
+          }
           await this.processLeadNotification(job.data);
         },
         {
@@ -225,6 +237,21 @@ export class LeadNotificationQueueService {
           concurrency: 2,
         },
       );
+
+      void this.bullQueue
+        .upsertJobScheduler(
+          BITRIX24_SWEEP_SCHEDULER_ID,
+          { every: BITRIX24_SWEEP_INTERVAL_MS },
+          {
+            name: BITRIX24_SWEEP_JOB_NAME,
+            data: { tenantId: "platform", leadId: "sweep" },
+            opts: { removeOnComplete: true, removeOnFail: { count: 20 }, attempts: 1 },
+          },
+        )
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn(`[LeadNotificationQueue] Failed to register Bitrix24 sweeper: ${msg}`);
+        });
 
       this.bullWorker.on("error", (err: unknown) => {
         const msg = err instanceof Error ? err.message : String(err);
@@ -719,6 +746,48 @@ export class LeadNotificationQueueService {
     } catch (err) {
       console.warn(`[LeadNotification] Failed to schedule Bitrix24 retry for lead ${leadId}:`, err);
     }
+  }
+
+  /**
+   * Фоновый проход: повторно отправляет в Битрикс24 все сделки, которые не удалось выгрузить,
+   * пока они не уйдут (интервал между попытками растёт от 5 до 60 минут).
+   */
+  async sweepFailedBitrix24Leads(): Promise<{ processed: number; sent: number; failed: number }> {
+    if (this.isSweepingBitrix24) {
+      return { processed: 0, sent: 0, failed: 0 };
+    }
+    this.isSweepingBitrix24 = true;
+    const result = { processed: 0, sent: 0, failed: 0 };
+    try {
+      const due = await bitrix24Service.findDueFailedLeads(BITRIX24_SWEEP_BATCH);
+      for (const item of due) {
+        result.processed += 1;
+        try {
+          const res = await runWithTenantContext(item.tenantId, () =>
+            bitrix24Service.retryLeadSync(item.tenantId, item.dealId),
+          );
+          if (res.success) {
+            result.sent += 1;
+            console.log(
+              `[Bitrix24Sweeper] Deal ${item.dealId} sent to Bitrix24 (lead ${res.leadId}) after ${item.attempts} failed attempt(s)`,
+            );
+          } else if (!res.skipped) {
+            result.failed += 1;
+            console.warn(
+              `[Bitrix24Sweeper] Deal ${item.dealId} still not sent (attempt ${item.attempts + 1}): ${res.error ?? "unknown error"}`,
+            );
+          }
+        } catch (err) {
+          result.failed += 1;
+          console.warn(`[Bitrix24Sweeper] Deal ${item.dealId} retry threw:`, err);
+        }
+      }
+    } catch (err) {
+      console.warn("[Bitrix24Sweeper] Sweep failed:", err);
+    } finally {
+      this.isSweepingBitrix24 = false;
+    }
+    return result;
   }
 
   /**

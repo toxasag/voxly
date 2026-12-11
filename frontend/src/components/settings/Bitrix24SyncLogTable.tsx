@@ -4,6 +4,9 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import {
   AlertCircle,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
@@ -22,8 +25,10 @@ import {
   useReplayFailedBitrixSync,
   useRetryBitrix24Sync,
   type Bitrix24DeliveryStatus,
+  type Bitrix24SortDirection,
   type Bitrix24SyncLogDTO,
   type Bitrix24SyncLogFilter,
+  type Bitrix24SyncLogSortKey,
   type Bitrix24SyncLogsSummary,
 } from "@/lib/api/use-bitrix24";
 import { useOverlay } from "@/lib/utils/use-scroll-lock";
@@ -78,6 +83,8 @@ export function Bitrix24SyncLogTable({
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [onlyChannelSource, setOnlyChannelSource] = useState(false);
   const [page, setPage] = useState(1);
+  const [sortBy, setSortBy] = useState<Bitrix24SyncLogSortKey>("created_at");
+  const [sortDir, setSortDir] = useState<Bitrix24SortDirection>("desc");
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -97,6 +104,8 @@ export function Bitrix24SyncLogTable({
     status: statusFilter,
     search: debouncedSearch || undefined,
     sourceId: activeSourceId,
+    sortBy,
+    sortDir,
   });
   const retryMutation = useRetryBitrix24Sync();
   const replayMutation = useReplayFailedBitrixSync();
@@ -120,6 +129,43 @@ export function Bitrix24SyncLogTable({
   };
 
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+
+  const handleSort = (key: Bitrix24SyncLogSortKey) => {
+    if (sortBy === key) {
+      setSortDir((prev) => (prev === "asc" ? "desc" : "asc"));
+    } else {
+      setSortBy(key);
+      setSortDir(key === "created_at" ? "desc" : "asc");
+    }
+    setPage(1);
+  };
+
+  const renderSortableHeader = (
+    key: Bitrix24SyncLogSortKey,
+    label: string,
+    align: "left" | "right" = "left",
+  ) => {
+    const isActive = sortBy === key;
+    const Icon = !isActive ? ArrowUpDown : sortDir === "asc" ? ArrowUp : ArrowDown;
+    return (
+      <th
+        className={`py-2.5 px-3 whitespace-nowrap ${align === "right" ? "text-right" : ""}`}
+        aria-sort={isActive ? (sortDir === "asc" ? "ascending" : "descending") : "none"}
+      >
+        <button
+          type="button"
+          onClick={() => handleSort(key)}
+          className={`inline-flex items-center gap-1 rounded-[4px] -mx-1 px-1 py-0.5 transition-colors hover:text-[#111111] ${
+            isActive ? "text-[#111111]" : "text-[#666666]"
+          }`}
+          title={`Сортировать по столбцу «${label}»`}
+        >
+          <span>{label}</span>
+          <Icon className={`h-3 w-3 ${isActive ? "text-[#4a38f5]" : "text-[#aaaaaa]"}`} />
+        </button>
+      </th>
+    );
+  };
 
   const handleFilterChange = (nextStatus: Bitrix24SyncLogFilter) => {
     setStatusFilter(nextStatus);
@@ -383,10 +429,10 @@ export function Bitrix24SyncLogTable({
           <table className="w-full text-left text-xs border-collapse">
             <thead>
               <tr className="border-b border-[#e5e5e5] bg-[#fbfbfb] text-[11px] font-semibold text-[#666666]">
-                <th className="py-2.5 px-3 whitespace-nowrap">Время попытки</th>
-                <th className="py-2.5 px-3">Сделка и клиент</th>
-                <th className="py-2.5 px-3 whitespace-nowrap">Канал / Источник</th>
-                <th className="py-2.5 px-3">Статус в Битрикс24</th>
+                {renderSortableHeader("created_at", "Время попытки")}
+                {renderSortableHeader("deal", "Сделка и клиент")}
+                {renderSortableHeader("source", "Канал / Источник")}
+                {renderSortableHeader("status", "Статус в Битрикс24")}
                 <th className="py-2.5 px-3 text-right whitespace-nowrap">Действия</th>
               </tr>
             </thead>

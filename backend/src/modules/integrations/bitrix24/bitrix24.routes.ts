@@ -6,7 +6,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { authenticatePlugin } from "../../../plugins/authenticate.js";
 import { bitrix24Service } from "./bitrix24.service.js";
-import type { Bitrix24SyncLogFilter } from "./bitrix24.types.js";
+import type { Bitrix24SyncLogFilter, Bitrix24SyncLogSortKey } from "./bitrix24.types.js";
 
 const updateConfigBody = z.object({
   webhook_url: z.string().trim().max(500).optional(),
@@ -105,6 +105,8 @@ export default async function bitrix24Routes(app: FastifyInstance): Promise<void
       status?: string;
       search?: string;
       sourceId?: string;
+      sortBy?: string;
+      sortDir?: string;
     };
     const limit = query.limit ? parseInt(query.limit, 10) : 50;
     const page = query.page ? parseInt(query.page, 10) : 1;
@@ -123,10 +125,24 @@ export default async function bitrix24Routes(app: FastifyInstance): Promise<void
     const search = query.search?.trim() || undefined;
     const sourceId = query.sourceId?.trim() || undefined;
 
+    const allowedSortKeys: ReadonlySet<Bitrix24SyncLogSortKey> = new Set([
+      "created_at",
+      "deal",
+      "client",
+      "source",
+      "status",
+    ]);
+    const rawSortBy = query.sortBy?.trim() as Bitrix24SyncLogSortKey | undefined;
+    const sortBy: Bitrix24SyncLogSortKey =
+      rawSortBy && allowedSortKeys.has(rawSortBy) ? rawSortBy : "created_at";
+    const sortDir = query.sortDir?.trim().toLowerCase() === "asc" ? "asc" : "desc";
+
     const result = await bitrix24Service.getSyncLogs(request.tenant_id, limit, offset, {
       status,
       search,
       sourceId,
+      sortBy,
+      sortDir,
     });
     return reply.send({
       data: result.logs,
@@ -137,6 +153,15 @@ export default async function bitrix24Routes(app: FastifyInstance): Promise<void
       limit,
       offset,
     });
+  });
+
+  /**
+   * GET /channel-stats
+   * Статистика доставки (отправлено / не отправлено) по каналам Битрикс24 (SOURCE_ID).
+   */
+  app.get("/channel-stats", { onRequest: admin }, async (request, reply) => {
+    const stats = await bitrix24Service.getChannelStats(request.tenant_id);
+    return reply.send({ data: stats });
   });
 
   /**
