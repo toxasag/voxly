@@ -821,6 +821,22 @@ export interface ExistingContactDTO {
   matchedBy?: "phone" | "name" | null;
 }
 
+export interface ClientLookupCandidateDTO {
+  id: string;
+  firstName: string;
+  lastName: string;
+  middleName: string;
+  fullName: string;
+  phone: string;
+  additionalPhones: string[];
+  matchedPhone: string;
+  email: string | null;
+  companyId: string | null;
+  companyName: string | null;
+  matchKind: "exact" | "substring" | "subsequence" | "unordered";
+  score: number;
+}
+
 export interface ClientLookupResultDTO {
   found: boolean;
   client: {
@@ -843,6 +859,7 @@ export interface ClientLookupResultDTO {
     legalAddress: string;
   } | null;
   activeDeals: ClientLookupDealDTO[];
+  candidates?: ClientLookupCandidateDTO[];
   suggestedName?: string | null;
   suggestedSource?: "telegram" | "whatsapp" | "max" | "crm" | null;
   sources?: ClientMessengerSourceDTO[];

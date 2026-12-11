@@ -66,11 +66,16 @@ let currentInnLookupResponse: {
   isFetching: false,
 };
 
+const lookupSpy = vi.fn();
+
 vi.mock("@/lib/api/use-repairs", async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>();
   return {
     ...actual,
-    useRepairClientLookup: () => currentLookupResponse,
+    useRepairClientLookup: (params: unknown) => {
+      lookupSpy(params);
+      return currentLookupResponse;
+    },
     useCompanyInnLookup: () => currentInnLookupResponse,
   };
 });
@@ -393,6 +398,106 @@ describe("RepairClientSection Component (Unified Reactive Flow)", () => {
     await waitFor(() => {
       expect(phoneInput.value).toBe("");
       expect(screen.getByTestId("form-customer-phone").textContent).toBe("");
+    });
+  });
+
+  it("triggers lookup on 4-digit fragment, preserves manual input, and displays additional_phones candidate dropdown", async () => {
+    currentLookupResponse = {
+      data: {
+        found: false,
+        client: null,
+        company: null,
+        activeDeals: [],
+        candidates: [
+          {
+            id: "contact-pavel",
+            firstName: "Павел",
+            lastName: "Кузнецов",
+            middleName: "",
+            fullName: "Кузнецов Павел",
+            phone: "+7 900 000-00-00",
+            additionalPhones: ["+7 917 512-89-55"],
+            matchedPhone: "+7 917 512-89-55",
+            email: "pavel@megastroy.ru",
+            companyId: "comp-mega",
+            companyName: 'ООО "Мега-Строй"',
+            matchKind: "substring",
+            score: 85,
+          },
+        ],
+      },
+      isLoading: false,
+      isFetching: false,
+    };
+
+    render(<TestWrapper />);
+
+    const phoneInput = screen.getByPlaceholderText("+7 (999) 000-00-00") as HTMLInputElement;
+    fireEvent.change(phoneInput, { target: { value: "5128" } });
+
+    expect(phoneInput.value).toBe("5128");
+    expect(screen.getByTestId("form-customer-name").textContent).toBe("");
+
+    await waitFor(() => {
+      expect(lookupSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ phone: "5128", enabled: true }),
+      );
+      expect(screen.getByRole("listbox", { name: "Подходящие контакты" })).toBeDefined();
+      expect(screen.getByText("Кузнецов Павел")).toBeDefined();
+      expect(screen.getByText("Доп. номер")).toBeDefined();
+      expect(screen.getByText("Фрагмент")).toBeDefined();
+      expect(screen.getByText('ООО "Мега-Строй"')).toBeDefined();
+    });
+  });
+
+  it("shows unordered digit suggestion and populates customer/company on candidate click", async () => {
+    currentLookupResponse = {
+      data: {
+        found: false,
+        client: null,
+        company: null,
+        activeDeals: [],
+        candidates: [
+          {
+            id: "contact-pavel",
+            firstName: "Павел",
+            lastName: "Кузнецов",
+            middleName: "",
+            fullName: "Кузнецов Павел",
+            phone: "+79175128955",
+            additionalPhones: [],
+            matchedPhone: "+79175128955",
+            email: "pavel@megastroy.ru",
+            companyId: "comp-mega",
+            companyName: 'ООО "Мега-Строй"',
+            matchKind: "unordered",
+            score: 43,
+          },
+        ],
+      },
+      isLoading: false,
+      isFetching: false,
+    };
+
+    render(<TestWrapper />);
+
+    const phoneInput = screen.getByPlaceholderText("+7 (999) 000-00-00") as HTMLInputElement;
+    fireEvent.change(phoneInput, { target: { value: "5598" } });
+
+    expect(phoneInput.value).toBe("5598");
+
+    const option = await screen.findByRole("option");
+    expect(screen.getByText("Похожий")).toBeDefined();
+
+    fireEvent.mouseDown(option);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("form-customer-id").textContent).toBe("contact-pavel");
+      expect(screen.getByTestId("form-customer-name").textContent).toBe("Кузнецов Павел");
+      expect(screen.getByTestId("form-customer-phone").textContent).toContain("917");
+      expect(screen.getByTestId("form-customer-email").textContent).toBe("pavel@megastroy.ru");
+      expect(screen.getByTestId("form-company-id").textContent).toBe("comp-mega");
+      expect(screen.getByTestId("form-company-name").textContent).toBe('ООО "Мега-Строй"');
     });
   });
 });
