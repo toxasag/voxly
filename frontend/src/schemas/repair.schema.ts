@@ -53,6 +53,8 @@ export const createRepairSchema = z.object({
   estimated_cost: z
     .number({ invalid_type_error: "Cost must be a number" })
     .min(0, "Cost must be positive"),
+  warranty_days: z.coerce.number().int().min(0).max(3650).optional(),
+  is_warranty_repair: z.boolean().optional(),
   notes: z.string().max(1000).optional(),
 }).superRefine((data, ctx) => {
   const hasMalfunction =
@@ -102,6 +104,8 @@ export const updateRepairSchema = z.object({
   payment_status: repairPaymentStatusSchema.optional(),
   estimated_cost: z.number().min(0).optional(),
   final_cost: z.number().min(0).optional(),
+  warranty_days: z.coerce.number().int().min(0).max(3650).optional(),
+  is_warranty_repair: z.boolean().optional(),
   master_id: z.string().uuid().optional().or(z.literal("")),
   master_name: z.string().max(200).optional().or(z.literal("")),
   notes: z.string().max(1000).optional(),
