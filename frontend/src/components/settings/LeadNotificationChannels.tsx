@@ -11,7 +11,9 @@ import {
   Layers,
   Loader2,
   Mail,
+  Maximize2,
   MessageSquare,
+  Minimize2,
   Plus,
   RefreshCw,
   Send,
@@ -23,9 +25,9 @@ import {
 } from "lucide-react";
 import { ConfirmDialog } from "@/components/shared/ConfirmDialog";
 import { Skeleton } from "@/components/shared/Skeleton";
+import { Sheet } from "@/components/ui/sheet";
 import { Switch } from "@/components/ui/switch";
 import { TagPill } from "@/components/ui/tag";
-import { useOverlay } from "@/lib/utils/use-scroll-lock";
 import {
   useCreateNotificationChannel,
   useDeleteNotificationChannel,
@@ -117,6 +119,7 @@ function AddChannelModal({
 }: AddChannelModalProps) {
   const [channelType, setChannelType] = useState<ExtendedChannelType>(initialType);
   const [activeTab, setActiveTab] = useState<"settings" | "logs">(initialTab);
+  const [isLogsMaximized, setIsLogsMaximized] = useState(false);
   const [destination, setDestination] = useState("");
   const createMutation = useCreateNotificationChannel();
   const updateChannelMutation = useUpdateNotificationChannel();
@@ -129,13 +132,17 @@ function AddChannelModal({
   const updateBitrixMutation = useUpdateBitrix24Config();
   const testBitrixMutation = useTestBitrix24Connection();
 
-  const logsTotalCount = typeof logsData?.total === "number"
-    ? logsData.total
-    : Array.isArray(logsData)
-      ? logsData.length
-      : Array.isArray(logsData?.logs)
-        ? logsData.logs.length
-        : 0;
+  const logsSummary = logsData?.summary;
+  const logsFailedCount = logsSummary?.failed ?? 0;
+  const logsTotalCount = typeof logsSummary?.total === "number"
+    ? logsSummary.total
+    : typeof logsData?.total === "number"
+      ? logsData.total
+      : Array.isArray(logsData)
+        ? logsData.length
+        : Array.isArray(logsData?.logs)
+          ? logsData.logs.length
+          : 0;
 
   const [bitrixUrl, setBitrixUrl] = useState("");
   const [bitrixEnabled, setBitrixEnabled] = useState(true);
@@ -194,9 +201,14 @@ function AddChannelModal({
     }
   }, [open, initialType, initialTab, editingChannel, bitrixConfig]);
 
-  useOverlay(open, { onEscape: onClose });
-
   if (!open) return null;
+
+  const isLogsView = channelType === "bitrix24" && activeTab === "logs";
+  const channelCustomSourceId =
+    editingChannel?.channel_type === "bitrix24" &&
+    typeof editingChannel.extra_meta?.custom_source_id === "string"
+      ? editingChannel.extra_meta.custom_source_id
+      : null;
 
   const botUsername = bindLinkData?.bot_username || "GetVoxlybot";
   const deepLink =
@@ -320,81 +332,109 @@ function AddChannelModal({
   const isSaving = createMutation.isPending || updateBitrixMutation.isPending || updateChannelMutation.isPending;
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-xs p-3 sm:p-6"
-      onClick={onClose}
+    <Sheet
+      open={open}
+      onClose={onClose}
+      side="right"
+      width={isLogsView ? "w-[min(96vw,1220px)]" : "w-[min(94vw,680px)]"}
+      isMaximized={isLogsView && isLogsMaximized}
     >
-      <div
-        className="w-full max-w-2xl max-h-[92vh] md:max-h-[88vh] rounded-[16px] border border-[#e5e5e5] bg-white shadow-2xl flex flex-col overflow-hidden"
-        onClick={(e) => e.stopPropagation()}
-      >
-        {/* Шапка модального окна — фиксированная */}
-        <div className="flex items-center justify-between border-b border-[#e5e5e5] px-6 py-3.5 bg-white flex-shrink-0">
-          <div>
-            <h2 className="text-base font-semibold text-[#111111]">
-              {editingChannel
-                ? editingChannel.channel_type === "bitrix24"
-                  ? "Настройки канала Битрикс24"
-                  : `Редактировать канал: ${CHANNEL_CONFIG[editingChannel.channel_type]?.label || editingChannel.channel_type}`
-                : channelType === "bitrix24"
-                ? "Добавить канал Битрикс24"
-                : "Добавить канал передачи заявок"}
-            </h2>
-            <p className="mt-0.5 text-xs text-[#666666]">
-              {channelType === "bitrix24"
-                ? "Автоматический экспорт лидов через вебхук CRM и журнал синхронизаций"
-                : "Получайте мгновенные оповещения о новых заявках в мессенджеры или передавайте лиды в CRM"}
-            </p>
-          </div>
+      {/* Шапка панели — фиксированная */}
+      <div className="flex items-center justify-between border-b border-[#e5e5e5] px-6 py-3.5 bg-white flex-shrink-0">
+        <div className="min-w-0">
+          <h2 className="text-base font-semibold text-[#111111] truncate">
+            {editingChannel
+              ? editingChannel.channel_type === "bitrix24"
+                ? isLogsView
+                  ? "Журнал отправок в Битрикс24"
+                  : "Настройки канала Битрикс24"
+                : `Редактировать канал: ${CHANNEL_CONFIG[editingChannel.channel_type]?.label || editingChannel.channel_type}`
+              : channelType === "bitrix24"
+              ? isLogsView
+                ? "Журнал отправок в Битрикс24"
+                : "Добавить канал Битрикс24"
+              : "Добавить канал передачи заявок"}
+          </h2>
+          <p className="mt-0.5 text-xs text-[#666666] truncate">
+            {channelType === "bitrix24"
+              ? "Автоматический экспорт лидов через вебхук CRM и журнал синхронизаций"
+              : "Получайте мгновенные оповещения о новых заявках в мессенджеры или передавайте лиды в CRM"}
+          </p>
+        </div>
+        <div className="flex items-center gap-1.5 flex-shrink-0">
+          {isLogsView && (
+            <button
+              type="button"
+              onClick={() => setIsLogsMaximized((prev) => !prev)}
+              className="hidden md:inline-flex items-center gap-1 rounded-[6px] border border-[#e5e5e5] bg-white px-2 py-1 text-[11px] font-medium text-[#555555] hover:bg-[#fafafa] hover:text-[#111111] transition-colors"
+              title={isLogsMaximized ? "Свернуть до стандартной ширины" : "Развернуть на весь экран"}
+            >
+              {isLogsMaximized ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+              <span>{isLogsMaximized ? "Обычная ширина" : "Шире"}</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={onClose}
             className="rounded-[6px] p-1.5 text-[#888888] hover:bg-[#fafafa] hover:text-[#111111] transition-colors"
+            title="Закрыть"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
+      </div>
 
-        {/* Табы режима только для Битрикс24 */}
-        {channelType === "bitrix24" && (
-          <div className="flex items-center gap-1 border-b border-[#e5e5e5] px-6 bg-[#fbfbfb] flex-shrink-0">
-            <button
-              type="button"
-              onClick={() => setActiveTab("settings")}
-              className={`py-2 px-3 text-xs font-medium border-b-2 transition-all ${
-                activeTab === "settings"
-                  ? "border-[#4a38f5] text-[#4a38f5] font-semibold"
-                  : "border-transparent text-[#666666] hover:text-[#111111]"
-              }`}
-            >
-              Настройки экспорта
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab("logs")}
-              className={`py-2 px-3 text-xs font-medium border-b-2 transition-all flex items-center gap-1.5 ${
-                activeTab === "logs"
-                  ? "border-[#4a38f5] text-[#4a38f5] font-semibold"
-                  : "border-transparent text-[#666666] hover:text-[#111111]"
-              }`}
-            >
-              <FileText className="h-3.5 w-3.5" />
-              <span>Журнал отправок</span>
-              {logsTotalCount > 0 && (
-                <span className="text-[10px] bg-[#4a38f5]/10 text-[#4a38f5] px-1.5 py-0.2 rounded-full font-mono font-semibold">
-                  {logsTotalCount}
-                </span>
-              )}
-            </button>
-          </div>
-        )}
+      {/* Табы режима только для Битрикс24 */}
+      {channelType === "bitrix24" && (
+        <div className="flex items-center gap-1 border-b border-[#e5e5e5] px-6 bg-[#fbfbfb] flex-shrink-0">
+          <button
+            type="button"
+            onClick={() => setActiveTab("settings")}
+            className={`py-2 px-3 text-xs font-medium border-b-2 transition-all ${
+              activeTab === "settings"
+                ? "border-[#4a38f5] text-[#4a38f5] font-semibold"
+                : "border-transparent text-[#666666] hover:text-[#111111]"
+            }`}
+          >
+            Настройки экспорта
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab("logs")}
+            className={`py-2 px-3 text-xs font-medium border-b-2 transition-all flex items-center gap-1.5 ${
+              activeTab === "logs"
+                ? "border-[#4a38f5] text-[#4a38f5] font-semibold"
+                : "border-transparent text-[#666666] hover:text-[#111111]"
+            }`}
+          >
+            <FileText className="h-3.5 w-3.5" />
+            <span>Журнал отправок</span>
+            {logsFailedCount > 0 ? (
+              <span
+                className="text-[10px] bg-rose-100 text-rose-800 px-1.5 py-0.5 rounded-full font-mono font-semibold"
+                title={`Не отправлено сделок: ${logsFailedCount}`}
+              >
+                {logsFailedCount} ош.
+              </span>
+            ) : logsTotalCount > 0 ? (
+              <span className="text-[10px] bg-[#4a38f5]/10 text-[#4a38f5] px-1.5 py-0.5 rounded-full font-mono font-semibold">
+                {logsTotalCount}
+              </span>
+            ) : null}
+          </button>
+        </div>
+      )}
 
-        {/* Скроллируемая область контента */}
-        <div className="flex-1 overflow-y-auto px-6 py-5 space-y-5">
-          {channelType === "bitrix24" && activeTab === "logs" ? (
-            <Bitrix24SyncLogTable onSelectDeal={onSelectDeal} />
-          ) : (
-            <form id="add-channel-form" onSubmit={handleSubmit} className="space-y-5">
+      {/* Скроллируемая область контента */}
+      <div className="flex-1 overflow-y-auto px-6 py-5 space-y-5">
+        {channelType === "bitrix24" && activeTab === "logs" ? (
+          <Bitrix24SyncLogTable
+            onSelectDeal={onSelectDeal}
+            defaultSourceId={channelCustomSourceId}
+            channelLabel={editingChannel ? getBitrixDomain(editingChannel.destination) : null}
+          />
+        ) : (
+          <form id="add-channel-form" onSubmit={handleSubmit} className="space-y-5">
           {/* Выбор типа канала — 4 провайдера (скрываем при редактировании существующего канала) */}
           {!editingChannel && (
             <div>
@@ -760,8 +800,7 @@ function AddChannelModal({
             )}
           </div>
         </div>
-      </div>
-    </div>
+      </Sheet>
   );
 }
 
@@ -1501,9 +1540,9 @@ export function LeadNotificationChannels() {
         )}
       </div>
 
-      {/* Модальное окно добавления/настройки канала с поддержкой Битрикс24 */}
+      {/* Панель добавления/настройки канала и журнала Битрикс24 */}
       <AddChannelModal
-        key={editingChannel ? `edit-${editingChannel.id}` : `new-${modalInitialType}-${modalInitialTab}`}
+        key={editingChannel ? `edit-${editingChannel.id}-${modalInitialTab}` : `new-${modalInitialType}-${modalInitialTab}`}
         open={addModalOpen}
         onClose={() => {
           setAddModalOpen(false);

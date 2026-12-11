@@ -126,6 +126,16 @@ export interface Bitrix24TestResult {
 }
 
 export type Bitrix24SyncStatus = "success" | "error" | "skipped" | "pending";
+export type Bitrix24SyncLogFilter = "all" | "sent" | "failed" | "pending" | "skipped";
+export type Bitrix24DeliveryStatus = "sent" | "failed" | "pending" | "skipped";
+
+export interface Bitrix24SyncLogsSummary {
+  total: number;
+  sent: number;
+  failed: number;
+  pending: number;
+  skipped: number;
+}
 
 export interface Bitrix24SyncLogRow {
   id: string;
@@ -157,6 +167,10 @@ export interface Bitrix24SyncLogDTO {
   error_message: string | null;
   lead_source: string | null;
   widget_name: string | null;
+  delivery_status?: Bitrix24DeliveryStatus;
+  stage_name?: string | null;
+  source_id?: string | null;
+  channel_domain?: string | null;
   request_payload: Record<string, unknown> | null;
   response_body: Record<string, unknown> | null;
   created_at: string;
