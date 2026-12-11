@@ -1,7 +1,7 @@
 "use client";
 
 import { useMutation, useQuery, useQueryClient, type UseMutationResult, type UseQueryResult } from "@tanstack/react-query";
-import { apiClient, type ApiClientError, type ApiMeta } from "@/lib/api/apiClient";
+import { apiClient, triggerBrowserDownload, type ApiClientError, type ApiMeta } from "@/lib/api/apiClient";
 import type { RepairStatus, RepairFilterStatus, RepairPriority, RepairPaymentStatus } from "@/lib/repairs/repairs.types";
 
 // ---------------------------------------------------------------------------
@@ -245,10 +245,24 @@ export interface EquipmentHistoryItemDTO {
   deliveredAt: string | null;
   status: string;
   paymentStatus?: RepairPaymentStatus | string;
+  warrantyDays?: number;
+  isWarrantyRepair?: boolean;
   defectDescription: string;
   malfunctions: string[];
   estimatedCost: number;
   finalCost: number | null;
+  worksTotal?: number;
+  partsRetailTotal?: number;
+  effectiveTotal?: number;
+  paidAmount?: number;
+  unpaidAmount?: number;
+  partsCostTotal?: number;
+  margin?: number;
+  marginPercent?: number;
+  visitNumber?: number;
+  daysSincePreviousDelivery?: number | null;
+  isRepeatWithinWarranty?: boolean;
+  repairDurationDays?: number | null;
   masterName: string;
   dealId?: string | null;
   dealTitle?: string | null;
@@ -256,11 +270,163 @@ export interface EquipmentHistoryItemDTO {
   customerName?: string;
   customerPhone?: string;
   customerCompanyName?: string | null;
+  equipmentType?: string;
+  equipmentBrand?: string;
+  equipmentModel?: string;
+  equipmentSerial?: string;
   orderNotes?: string;
   diagnostics?: DiagnosticsDTO | null;
   works?: EquipmentHistoryWorkDTO[];
   parts?: EquipmentHistoryPartDTO[];
   notes?: EquipmentHistoryNoteDTO[];
+}
+
+export type EquipmentGroupKind = "serial" | "client_model";
+
+export interface EquipmentRegistryUnitDTO {
+  equipmentKey: string;
+  groupKind: EquipmentGroupKind;
+  equipmentType: string;
+  equipmentBrand: string;
+  equipmentModel: string;
+  equipmentSerial: string;
+  visitsCount: number;
+  issuedVisitsCount: number;
+  activeVisitsCount: number;
+  rejectedVisitsCount: number;
+  warrantyRepairsCount: number;
+  repeatWithinWarrantyCount: number;
+  firstReceivedAt: string;
+  lastReceivedAt: string;
+  lastDeliveredAt: string | null;
+  lastOrderId: string;
+  lastTicketNumber: string;
+  lastStatus: string;
+  lastPaymentStatus: string;
+  lastDefectDescription: string;
+  lastMalfunctions: string[];
+  lastWorksSummary: string;
+  lastMasterName: string;
+  daysSincePreviousDelivery: number | null;
+  activeWarrantyUntil: string | null;
+  isUnderWarranty: boolean;
+  customerId: string | null;
+  customerName: string;
+  customerPhone: string;
+  customerCompanyName: string | null;
+  ownersCount: number;
+  previousOwners: string[];
+  worksTotal: number;
+  partsRetailTotal: number;
+  ltvTotal: number;
+  paidTotal: number;
+  unpaidTotal: number;
+  avgRepairDays: number | null;
+  partsCostTotal?: number;
+  margin?: number;
+  marginPercent?: number;
+}
+
+export interface EquipmentHistoryLogItemDTO extends EquipmentHistoryItemDTO {
+  equipmentKey: string;
+  groupKind: EquipmentGroupKind;
+  equipmentType: string;
+  equipmentBrand: string;
+  equipmentModel: string;
+  equipmentSerial: string;
+  worksCount: number;
+  partsCount: number;
+  worksSummary: string;
+  partsSummary: string;
+}
+
+export interface EquipmentHistoryKpiMetaDTO {
+  total: number;
+  limit: number;
+  offset: number;
+  uniqueUnitsCount: number;
+  unitsWithRepeatsCount: number;
+  totalRepairsCount: number;
+  issuedRepairsCount: number;
+  activeRepairsCount: number;
+  repeatWarrantyCount: number;
+  totalLtv: number;
+  totalWorks: number;
+  totalPartsRetail: number;
+  totalPaid: number;
+  totalUnpaid: number;
+  avgRepairDays: number | null;
+  avgCheck: number;
+  canViewMargin: boolean;
+}
+
+export interface EquipmentUnitHistorySummaryDTO {
+  visitsCount: number;
+  repeatWarrantyCount: number;
+  warrantyRepairsCount: number;
+  ltvTotal: number;
+  worksTotal: number;
+  partsRetailTotal: number;
+  paidTotal: number;
+  unpaidTotal: number;
+  avgRepairDays: number | null;
+  activeWarrantyUntil: string | null;
+  isUnderWarranty: boolean;
+  partsCostTotal?: number;
+  margin?: number;
+  marginPercent?: number;
+}
+
+export interface EquipmentUnitHistoryResultDTO {
+  found: boolean;
+  equipmentKey: string;
+  groupKind: EquipmentGroupKind;
+  equipment: {
+    type: string;
+    brand: string;
+    model: string;
+    serial: string;
+    packageContents: string[];
+  } | null;
+  customer: {
+    id: string;
+    name: string;
+    phone: string;
+    email?: string | null;
+    company?: {
+      id: string;
+      name: string;
+      inn: string;
+      ogrn: string;
+      bik: string;
+      accountNumber: string;
+      legalAddress: string;
+    } | null;
+  } | null;
+  ownersCount: number;
+  previousOwners: string[];
+  summary: EquipmentUnitHistorySummaryDTO;
+  historyCount: number;
+  history: EquipmentHistoryItemDTO[];
+}
+
+export interface EquipmentHistoryQueryParams {
+  search?: string;
+  dateFrom?: string;
+  dateTo?: string;
+  status?: string;
+  paymentStatus?: RepairPaymentStatus;
+  equipmentType?: string;
+  equipmentBrand?: string;
+  masterId?: string;
+  serialMode?: "all" | "with_serial" | "without_serial";
+  onlyRepeat?: boolean;
+  onlyWarranty?: boolean;
+  onlyDebt?: boolean;
+  limit?: number;
+  offset?: number;
+  sortBy?: string;
+  sortDir?: "asc" | "desc";
 }
 
 export interface EquipmentSearchSerialResultDTO {
@@ -323,6 +489,8 @@ export interface RepairOrderDTO {
   masterName: string;
   estimatedCost: number;
   finalCost: number | null;
+  warrantyDays?: number;
+  isWarrantyRepair?: boolean;
   notes: string;
   diagnostics: DiagnosticsDTO | null;
   receivedAt: string;
@@ -379,6 +547,8 @@ export interface EquipmentIntakeItem {
   malfunctions?: string[];
   defect_photos?: string[];
   estimated_cost?: number;
+  warranty_days?: number;
+  is_warranty_repair?: boolean;
 }
 
 export interface CreateBatchRepairPayload {
@@ -400,6 +570,8 @@ export interface CreateBatchRepairPayload {
   master_id?: string;
   master_name?: string;
   estimated_cost?: number;
+  warranty_days?: number;
+  is_warranty_repair?: boolean;
   notes?: string;
   equipments: EquipmentIntakeItem[];
 }
@@ -433,6 +605,8 @@ export interface CreateRepairPayload {
   master_id?: string;
   master_name?: string;
   estimated_cost?: number;
+  warranty_days?: number;
+  is_warranty_repair?: boolean;
   notes?: string;
 }
 
@@ -473,6 +647,8 @@ export interface UpdateRepairPayload {
   master_name?: string;
   estimated_cost?: number;
   final_cost?: number;
+  warranty_days?: number;
+  is_warranty_repair?: boolean;
   notes?: string;
 }
 
@@ -569,6 +745,12 @@ export const repairKeys = {
   servicesCatalog: ["repairs", "services-catalog"] as const,
   equipmentHistoryAll: ["repairs", "equipment", "history"] as const,
   equipmentHistory: (serial: string) => ["repairs", "equipment", "history", serial] as const,
+  equipmentRegistry: (params: EquipmentHistoryQueryParams) =>
+    ["repairs", "equipment", "history", "registry", params] as const,
+  equipmentLog: (params: EquipmentHistoryQueryParams) =>
+    ["repairs", "equipment", "history", "log", params] as const,
+  equipmentUnit: (equipmentKey: string) =>
+    ["repairs", "equipment", "history", "unit", equipmentKey] as const,
 };
 
 // ---------------------------------------------------------------------------
@@ -877,6 +1059,138 @@ export function useSearchEquipmentBySerial(serial: string): UseQueryResult<Equip
     enabled: isEnabled,
     staleTime: 30_000,
   });
+}
+
+function buildEquipmentHistoryApiQuery(
+  params: EquipmentHistoryQueryParams,
+): Record<string, string | number | boolean | undefined> {
+  return {
+    search: params.search || undefined,
+    date_from: params.dateFrom || undefined,
+    date_to: params.dateTo || undefined,
+    status: params.status && params.status !== "all" ? params.status : undefined,
+    payment_status: params.paymentStatus || undefined,
+    equipment_type: params.equipmentType || undefined,
+    equipment_brand: params.equipmentBrand || undefined,
+    master_id: params.masterId || undefined,
+    serial_mode: params.serialMode && params.serialMode !== "all" ? params.serialMode : undefined,
+    only_repeat: params.onlyRepeat ? true : undefined,
+    only_warranty: params.onlyWarranty ? true : undefined,
+    only_debt: params.onlyDebt ? true : undefined,
+    limit: params.limit ?? DEFAULT_PAGE_SIZE,
+    offset: params.offset ?? 0,
+    sort_by: params.sortBy || undefined,
+    sort_dir: params.sortDir || undefined,
+  };
+}
+
+export function useEquipmentRegistry(
+  params: EquipmentHistoryQueryParams,
+  options?: { enabled?: boolean },
+): UseQueryResult<{ items: EquipmentRegistryUnitDTO[]; meta: EquipmentHistoryKpiMetaDTO }, ApiClientError> {
+  return useQuery<{ items: EquipmentRegistryUnitDTO[]; meta: EquipmentHistoryKpiMetaDTO }, ApiClientError>({
+    queryKey: repairKeys.equipmentRegistry(params),
+    queryFn: async () => {
+      const res = await apiClient.get<EquipmentRegistryUnitDTO[]>(`${BASE_PATH}/equipment/registry`, {
+        query: buildEquipmentHistoryApiQuery(params),
+      });
+      const rawMeta = (res.meta ?? {}) as Partial<EquipmentHistoryKpiMetaDTO>;
+      return {
+        items: res.data,
+        meta: {
+          total: rawMeta.total ?? res.data.length,
+          limit: rawMeta.limit ?? (params.limit ?? DEFAULT_PAGE_SIZE),
+          offset: rawMeta.offset ?? (params.offset ?? 0),
+          uniqueUnitsCount: rawMeta.uniqueUnitsCount ?? 0,
+          unitsWithRepeatsCount: rawMeta.unitsWithRepeatsCount ?? 0,
+          totalRepairsCount: rawMeta.totalRepairsCount ?? 0,
+          issuedRepairsCount: rawMeta.issuedRepairsCount ?? 0,
+          activeRepairsCount: rawMeta.activeRepairsCount ?? 0,
+          repeatWarrantyCount: rawMeta.repeatWarrantyCount ?? 0,
+          totalLtv: rawMeta.totalLtv ?? 0,
+          totalWorks: rawMeta.totalWorks ?? 0,
+          totalPartsRetail: rawMeta.totalPartsRetail ?? 0,
+          totalPaid: rawMeta.totalPaid ?? 0,
+          totalUnpaid: rawMeta.totalUnpaid ?? 0,
+          avgRepairDays: rawMeta.avgRepairDays ?? null,
+          avgCheck: rawMeta.avgCheck ?? 0,
+          canViewMargin: Boolean(rawMeta.canViewMargin),
+        },
+      };
+    },
+    enabled: options?.enabled ?? true,
+    staleTime: 30_000,
+  });
+}
+
+export function useEquipmentHistoryLog(
+  params: EquipmentHistoryQueryParams,
+  options?: { enabled?: boolean },
+): UseQueryResult<{ items: EquipmentHistoryLogItemDTO[]; meta: EquipmentHistoryKpiMetaDTO }, ApiClientError> {
+  return useQuery<{ items: EquipmentHistoryLogItemDTO[]; meta: EquipmentHistoryKpiMetaDTO }, ApiClientError>({
+    queryKey: repairKeys.equipmentLog(params),
+    queryFn: async () => {
+      const res = await apiClient.get<EquipmentHistoryLogItemDTO[]>(`${BASE_PATH}/equipment/log`, {
+        query: buildEquipmentHistoryApiQuery(params),
+      });
+      const rawMeta = (res.meta ?? {}) as Partial<EquipmentHistoryKpiMetaDTO>;
+      return {
+        items: res.data,
+        meta: {
+          total: rawMeta.total ?? res.data.length,
+          limit: rawMeta.limit ?? (params.limit ?? DEFAULT_PAGE_SIZE),
+          offset: rawMeta.offset ?? (params.offset ?? 0),
+          uniqueUnitsCount: rawMeta.uniqueUnitsCount ?? 0,
+          unitsWithRepeatsCount: rawMeta.unitsWithRepeatsCount ?? 0,
+          totalRepairsCount: rawMeta.totalRepairsCount ?? 0,
+          issuedRepairsCount: rawMeta.issuedRepairsCount ?? 0,
+          activeRepairsCount: rawMeta.activeRepairsCount ?? 0,
+          repeatWarrantyCount: rawMeta.repeatWarrantyCount ?? 0,
+          totalLtv: rawMeta.totalLtv ?? 0,
+          totalWorks: rawMeta.totalWorks ?? 0,
+          totalPartsRetail: rawMeta.totalPartsRetail ?? 0,
+          totalPaid: rawMeta.totalPaid ?? 0,
+          totalUnpaid: rawMeta.totalUnpaid ?? 0,
+          avgRepairDays: rawMeta.avgRepairDays ?? null,
+          avgCheck: rawMeta.avgCheck ?? 0,
+          canViewMargin: Boolean(rawMeta.canViewMargin),
+        },
+      };
+    },
+    enabled: options?.enabled ?? true,
+    staleTime: 30_000,
+  });
+}
+
+export function useEquipmentUnitHistory(
+  equipmentKey: string | null,
+): UseQueryResult<EquipmentUnitHistoryResultDTO, ApiClientError> {
+  const trimmed = (equipmentKey ?? "").trim();
+  return useQuery<EquipmentUnitHistoryResultDTO, ApiClientError>({
+    queryKey: repairKeys.equipmentUnit(trimmed),
+    queryFn: async () => {
+      const res = await apiClient.get<EquipmentUnitHistoryResultDTO>(`${BASE_PATH}/equipment/unit-history`, {
+        query: { equipment_key: trimmed },
+      });
+      return res.data;
+    },
+    enabled: trimmed.length > 0,
+    staleTime: 30_000,
+  });
+}
+
+export async function downloadEquipmentHistoryCsv(
+  mode: "units" | "log",
+  params: EquipmentHistoryQueryParams,
+): Promise<void> {
+  const { blob, filename } = await apiClient.downloadBlob(`${BASE_PATH}/equipment/export`, {
+    query: {
+      ...buildEquipmentHistoryApiQuery(params),
+      mode,
+    },
+  });
+  const dateStamp = new Date().toISOString().slice(0, 10);
+  triggerBrowserDownload(blob, filename ?? `equipment-history-${mode}-${dateStamp}.csv`);
 }
 
 // ---------------------------------------------------------------------------

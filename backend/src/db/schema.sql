@@ -613,6 +613,8 @@ CREATE TABLE IF NOT EXISTS repair_orders (
   master_name TEXT NOT NULL,
   estimated_cost NUMERIC NOT NULL DEFAULT 0,
   final_cost NUMERIC,
+  warranty_days INT NOT NULL DEFAULT 30 CHECK (warranty_days >= 0 AND warranty_days <= 3650),
+  is_warranty_repair BOOLEAN NOT NULL DEFAULT false,
   notes TEXT NOT NULL DEFAULT '',
   diagnostics JSONB,
   received_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -657,6 +659,15 @@ ALTER TABLE repair_parts ADD COLUMN IF NOT EXISTS tenant_id UUID REFERENCES tena
 ALTER TABLE repair_orders ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
 ALTER TABLE repair_orders ADD COLUMN IF NOT EXISTS deal_id UUID REFERENCES deals(id) ON DELETE SET NULL;
 CREATE INDEX IF NOT EXISTS idx_repair_orders_deal_id ON repair_orders(tenant_id, deal_id) WHERE deal_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_repair_orders_tenant_serial_norm
+  ON repair_orders (tenant_id, lower(btrim(equipment_serial)), received_at DESC)
+  WHERE deleted_at IS NULL AND btrim(equipment_serial) <> '';
+CREATE INDEX IF NOT EXISTS idx_repair_orders_tenant_customer_model
+  ON repair_orders (tenant_id, customer_id, lower(btrim(equipment_brand)), lower(btrim(equipment_model)), received_at DESC)
+  WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_repair_orders_tenant_warranty
+  ON repair_orders (tenant_id, is_warranty_repair)
+  WHERE deleted_at IS NULL AND is_warranty_repair = true;
 
 -- Technician notes and status-change log for a repair order
 CREATE TABLE IF NOT EXISTS repair_notes (
