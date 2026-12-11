@@ -5,7 +5,13 @@ import {
 } from "../finance/invoice-allocations.service.js";
 import {
   appendExcludedIdsCondition,
+  buildDigitMultisetPatterns,
+  buildPhoneQueryVariants,
   buildSortOrderBy,
+  buildSubsequenceLikePattern,
+  extractAdditionalPhoneNumbers,
+  matchBestContactPhone,
+  normalizePhoneDigits,
   nullableTextExpr,
   resolveBulkTargetIds,
   type BulkActionPayload,
@@ -13,6 +19,7 @@ import {
 } from "../../lib/table-query.js";
 import type {
   ChangeStatusPayload,
+  ClientLookupCandidateDTO,
   ClientLookupDealDTO,
   ClientLookupResultDTO,
   ClientMessengerSourceDTO,
@@ -25,7 +32,11 @@ import type {
   CreateRepairServiceCatalogPayload,
   CreateWorkPayload,
   DealActDTO,
+  DiagnosticsData,
   EquipmentHistoryItemDTO,
+  EquipmentHistoryNoteDTO,
+  EquipmentHistoryPartDTO,
+  EquipmentHistoryWorkDTO,
   EquipmentSearchSerialResultDTO,
   RepairMasterDTO,
   RepairNoteRow,
@@ -84,6 +95,7 @@ const ORDER_COLUMNS = `
   equipment_type, equipment_brand, equipment_model, equipment_serial,
   package_contents, package_contents_items, appearance, defect_description, malfunctions, defect_photos,
   additional_contacts, status, payment_status, priority, master_id, master_name, estimated_cost, final_cost,
+  warranty_days, is_warranty_repair,
   notes, diagnostics, received_at, completed_at, delivered_at, created_at, updated_at
 `;
 
@@ -580,6 +592,7 @@ export class RepairsService {
            ro.estimated_cost
          ) AS estimated_cost,
          ro.final_cost,
+         ro.warranty_days, ro.is_warranty_repair,
          ro.notes, ro.diagnostics, ro.received_at, ro.completed_at, ro.delivered_at, ro.created_at, ro.updated_at,
          d.title AS deal_title,
          d.budget AS deal_budget,
@@ -706,6 +719,7 @@ export class RepairsService {
            ro.estimated_cost
          ) AS estimated_cost,
          ro.final_cost,
+         ro.warranty_days, ro.is_warranty_repair,
          ro.notes, ro.diagnostics, ro.received_at, ro.completed_at, ro.delivered_at, ro.created_at, ro.updated_at,
          d.title AS deal_title,
          d.budget AS deal_budget,
@@ -1150,9 +1164,9 @@ export class RepairsService {
            (tenant_id, ticket_number, deal_id, customer_id, customer_name, customer_phone,
             equipment_type, equipment_brand, equipment_model, equipment_serial,
             package_contents, package_contents_items, appearance, defect_description, malfunctions, defect_photos,
-            additional_contacts, status, payment_status, priority, master_id, master_name, estimated_cost, notes)
+            additional_contacts, status, payment_status, priority, master_id, master_name, estimated_cost, warranty_days, is_warranty_repair, notes)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
-                 $17, 'intake', $18, $19, $20, $21, $22, $23)
+                 $17, 'intake', $18, $19, $20, $21, $22, $23, $24, $25)
          RETURNING ${ORDER_COLUMNS}`,
         [
           tenantId,
@@ -1177,6 +1191,8 @@ export class RepairsService {
           masterId,
           masterName,
           payload.estimated_cost,
+          payload.warranty_days ?? 30,
+          payload.is_warranty_repair ?? false,
           payload.notes ?? "",
         ],
       );
@@ -1478,13 +1494,13 @@ export class RepairsService {
              tenant_id, ticket_number, deal_id, customer_id, customer_name, customer_phone,
              equipment_type, equipment_brand, equipment_model, equipment_serial,
              package_contents, package_contents_items, appearance, defect_description, malfunctions,
-             defect_photos, status, payment_status, priority, master_id, master_name, estimated_cost, notes, additional_contacts, received_at
+             defect_photos, status, payment_status, priority, master_id, master_name, estimated_cost, warranty_days, is_warranty_repair, notes, additional_contacts, received_at
            )
            VALUES (
              $1, $2, $3, $4, $5, $6,
              $7, $8, $9, $10,
              $11, $12, $13, $14, $15,
-             $16, 'intake', $17, $18, $19, $20, $21, $22, $23, now()
+             $16, 'intake', $17, $18, $19, $20, $21, $22, $23, $24, $25, now()
            )
            RETURNING ${ORDER_COLUMNS}`,
           [
@@ -1509,6 +1525,8 @@ export class RepairsService {
             itemMasterId,
             itemMasterName,
             eq.estimated_cost ?? 0,
+            eq.warranty_days ?? 30,
+            eq.is_warranty_repair ?? false,
             payload.notes ?? "",
             additionalContactsJson,
           ],
@@ -1718,6 +1736,8 @@ export class RepairsService {
     }
     if (payload.estimated_cost !== undefined) push("estimated_cost", payload.estimated_cost);
     if (payload.final_cost !== undefined) push("final_cost", payload.final_cost);
+    if (payload.warranty_days !== undefined) push("warranty_days", payload.warranty_days);
+    if (payload.is_warranty_repair !== undefined) push("is_warranty_repair", payload.is_warranty_repair);
     if (payload.payment_status !== undefined) push("payment_status", payload.payment_status);
     if (payload.notes !== undefined) push("notes", payload.notes);
 
@@ -1895,7 +1915,7 @@ export class RepairsService {
     }
     if (updated?.dealId) {
       void this.syncDealBudgetFromRepairs(tenantId, updated.dealId);
-      if (updated.status !== "rejected") {
+      if (updated.status !== "rejected" && updated.status !== "issued") {
         void dealsService.syncDealProgressFromRepairs(tenantId, updated.dealId);
       }
       void dealsService.syncDealCompletionFromRepairs(tenantId, updated.dealId);
@@ -1918,7 +1938,7 @@ export class RepairsService {
     author: { id: string; name: string },
     payload: ChangeStatusPayload,
   ): Promise<RepairOrderDTO | null> {
-    return withTenant(tenantId, async (tx) => {
+    const result = await withTenant(tenantId, async (tx) => {
       const current = await tx.queryOne<RepairOrderRow>(
         `SELECT ${ORDER_COLUMNS}
          FROM repair_orders
@@ -1933,7 +1953,7 @@ export class RepairsService {
       const to = payload.status;
 
       if (from === to) {
-        return toRepairOrderDTO(current);
+        return { dto: toRepairOrderDTO(current), changed: false, to };
       }
 
       if (!canTransition(from, to)) {
@@ -1991,16 +2011,20 @@ export class RepairsService {
         [tenantId, id, author.id, author.name, comment, from, to],
       );
 
-      const dto = toRepairOrderDTO(row);
-      if (dto.dealId) {
-        void this.syncDealBudgetFromRepairs(tenantId, dto.dealId);
-        if (to !== "rejected") {
-          void dealsService.syncDealProgressFromRepairs(tenantId, dto.dealId, author.id);
-        }
-        void dealsService.syncDealCompletionFromRepairs(tenantId, dto.dealId, author.id);
-      }
-      return dto;
+      return { dto: toRepairOrderDTO(row), changed: true, to };
     });
+
+    if (!result) return null;
+
+    if (result.changed && result.dto.dealId) {
+      void this.syncDealBudgetFromRepairs(tenantId, result.dto.dealId);
+      if (result.to !== "rejected" && result.to !== "issued") {
+        void dealsService.syncDealProgressFromRepairs(tenantId, result.dto.dealId, author.id);
+      }
+      void dealsService.syncDealCompletionFromRepairs(tenantId, result.dto.dealId, author.id);
+    }
+
+    return result.dto;
   }
 
   /** Totals computed inside an open transaction (used when issuing). */
@@ -2947,6 +2971,7 @@ export class RepairsService {
         client: null,
         company: null,
         activeDeals: [],
+        candidates: [],
         suggestedName: null,
         suggestedSource: null,
         sources: [],
@@ -2958,7 +2983,7 @@ export class RepairsService {
       };
     }
 
-    const phoneDigits = rawPhone.replace(/\D/g, "");
+    const phoneDigits = normalizePhoneDigits(rawPhone);
     const shouldResearchMessengers = phoneDigits.length >= 10 && phoneDigits.length <= 15;
 
     // Параллельный запуск поиска по мессенджерам вне длительной блокировки DB-соединения
@@ -2968,60 +2993,114 @@ export class RepairsService {
       : Promise.resolve(null);
 
     const dbResult = await withTenant(tenantId, async (tx) => {
-      let contact: {
+      type ContactLookupRow = {
         id: string;
         first_name: string;
         last_name: string | null;
         middle_name: string | null;
         phone: string | null;
+        additional_phones?: unknown;
         email: string | null;
         company_id: string | null;
         company_name: string | null;
-      } | null = null;
-      let matchedBy: "phone" | "name" | null = null;
+      };
 
-      // 1. Try search by phone digits if phone is provided
-      if (phoneDigits.length >= 6) {
-        const searchSuffix = phoneDigits.length >= 10 ? phoneDigits.slice(-10) : phoneDigits;
-        contact = await tx.queryOne<{
-          id: string;
-          first_name: string;
-          last_name: string | null;
-          middle_name: string | null;
-          phone: string | null;
-          email: string | null;
-          company_id: string | null;
-          company_name: string | null;
-        }>(
-          `SELECT id, first_name, last_name, middle_name, phone, email, company_id, company_name
-           FROM contacts
-           WHERE tenant_id = $1 AND deleted_at IS NULL
-             AND (
-               regexp_replace(phone, '[^0-9]', '', 'g') LIKE '%' || $2
-               OR additional_phones::text LIKE '%' || $2 || '%'
-             )
-           ORDER BY updated_at DESC
-           LIMIT 1`,
-          [tenantId, searchSuffix],
-        );
-        if (contact) {
-          matchedBy = "phone";
+      let contact: ContactLookupRow | null = null;
+      let matchedBy: "phone" | "name" | null = null;
+      const candidates: ClientLookupCandidateDTO[] = [];
+      const seenContactIds = new Set<string>();
+      const seenGuestPhones = new Set<string>();
+
+      const buildFullName = (row: Pick<ContactLookupRow, "first_name" | "last_name" | "middle_name">) =>
+        [row.last_name, row.first_name, row.middle_name].filter(Boolean).join(" ").trim() || row.first_name;
+
+      // 1. Поиск кандидатов по цифрам телефона (от 3 цифр: подстрока, подпоследовательность, неупорядоченные цифры)
+      if (phoneDigits.length >= 3) {
+        const variants = buildPhoneQueryVariants(rawPhone);
+        const primaryDigits = variants[0] ?? phoneDigits;
+        const phoneParams: SqlParam[] = [tenantId];
+        const phoneExpr = `regexp_replace(COALESCE(phone, ''), '[^0-9]', '', 'g')`;
+        const extraExpr = `regexp_replace(COALESCE(extra ->> 'number', ''), '[^0-9]', '', 'g')`;
+
+        const phoneVariantGroups: string[] = [];
+        const extraVariantGroups: string[] = [];
+
+        for (const variant of variants) {
+          const multisetPatterns = buildDigitMultisetPatterns(variant);
+          if (multisetPatterns.length === 0) continue;
+          const pConds: string[] = [];
+          const eConds: string[] = [];
+          for (const pat of multisetPatterns) {
+            phoneParams.push(pat);
+            const ph = `$${phoneParams.length}`;
+            pConds.push(`${phoneExpr} LIKE ${ph}`);
+            eConds.push(`${extraExpr} LIKE ${ph}`);
+          }
+          phoneVariantGroups.push(`(${pConds.join(" AND ")})`);
+          extraVariantGroups.push(`(${eConds.join(" AND ")})`);
+        }
+
+        if (phoneVariantGroups.length > 0) {
+          phoneParams.push(`%${primaryDigits}%`);
+          const substrPh = `$${phoneParams.length}`;
+          phoneParams.push(buildSubsequenceLikePattern(primaryDigits));
+          const subseqPh = `$${phoneParams.length}`;
+
+          const contactRows = await tx.query<ContactLookupRow>(
+            `SELECT id, first_name, last_name, middle_name, phone, additional_phones, email, company_id, company_name
+             FROM contacts
+             WHERE tenant_id = $1 AND deleted_at IS NULL
+               AND (
+                 (${phoneVariantGroups.join(" OR ")})
+                 OR EXISTS (
+                   SELECT 1
+                   FROM jsonb_array_elements(
+                     CASE WHEN jsonb_typeof(additional_phones) = 'array' THEN additional_phones ELSE '[]'::jsonb END
+                   ) AS extra
+                   WHERE (${extraVariantGroups.join(" OR ")})
+                 )
+               )
+             ORDER BY
+               CASE
+                 WHEN ${phoneExpr} LIKE ${substrPh} THEN 0
+                 WHEN ${phoneExpr} LIKE ${subseqPh} THEN 1
+                 ELSE 2
+               END,
+               updated_at DESC
+             LIMIT 100`,
+            phoneParams,
+          );
+
+          for (const row of contactRows) {
+            const additionalPhones = extractAdditionalPhoneNumbers(row.additional_phones);
+            const match = matchBestContactPhone([row.phone, ...additionalPhones], rawPhone);
+            if (!match.matched || !match.kind) continue;
+
+            seenContactIds.add(row.id);
+            candidates.push({
+              id: row.id,
+              firstName: row.first_name,
+              lastName: row.last_name ?? "",
+              middleName: row.middle_name ?? "",
+              fullName: buildFullName(row),
+              phone: row.phone ?? "",
+              additionalPhones,
+              matchedPhone: match.matchedPhone,
+              email: row.email ?? null,
+              companyId: row.company_id ?? null,
+              companyName: row.company_name ?? null,
+              matchKind: match.kind,
+              score: match.score,
+            });
+          }
+
+          candidates.sort((a, b) => b.score - a.score);
         }
       }
 
-      // 2. Search by name ONLY if phone is not provided (phoneDigits.length < 6).
-      // If a valid phone was entered, never fallback to loose name search (prevents false matches like "Рязанский Дмитрий").
-      if (!contact && phoneDigits.length < 6 && rawQuery.length >= 2) {
-        contact = await tx.queryOne<{
-          id: string;
-          first_name: string;
-          last_name: string | null;
-          middle_name: string | null;
-          phone: string | null;
-          email: string | null;
-          company_id: string | null;
-          company_name: string | null;
-        }>(
+      // 2. Поиск по имени ТОЛЬКО если не введены цифры телефона (phoneDigits.length < 3).
+      if (candidates.length === 0 && phoneDigits.length < 3 && rawQuery.length >= 2) {
+        contact = await tx.queryOne<ContactLookupRow>(
           `SELECT id, first_name, last_name, middle_name, phone, email, company_id, company_name
            FROM contacts
            WHERE tenant_id = $1 AND deleted_at IS NULL
@@ -3037,57 +3116,144 @@ export class RepairsService {
         );
         if (contact) {
           matchedBy = "name";
+          seenContactIds.add(contact.id);
+          candidates.push({
+            id: contact.id,
+            firstName: contact.first_name,
+            lastName: contact.last_name ?? "",
+            middleName: contact.middle_name ?? "",
+            fullName: buildFullName(contact),
+            phone: contact.phone ?? "",
+            additionalPhones: [],
+            matchedPhone: contact.phone ?? "",
+            email: contact.email ?? null,
+            companyId: contact.company_id ?? null,
+            companyName: contact.company_name ?? null,
+            matchKind: "substring",
+            score: 85,
+          });
         }
       }
 
-      // 3. If not found in contacts, check previous repair_orders by phone
+      // 3. Дополнение кандидатов из прошлых нарядов repair_orders, если в contacts найдено меньше 10
+      if (phoneDigits.length >= 3 && candidates.length < 10) {
+        const variants = buildPhoneQueryVariants(rawPhone);
+        const roParams: SqlParam[] = [tenantId];
+        const roPhoneExpr = `regexp_replace(COALESCE(customer_phone, ''), '[^0-9]', '', 'g')`;
+        const roVariantGroups: string[] = [];
+
+        for (const variant of variants) {
+          const multisetPatterns = buildDigitMultisetPatterns(variant);
+          if (multisetPatterns.length === 0) continue;
+          const conds: string[] = [];
+          for (const pat of multisetPatterns) {
+            roParams.push(pat);
+            conds.push(`${roPhoneExpr} LIKE $${roParams.length}`);
+          }
+          roVariantGroups.push(`(${conds.join(" AND ")})`);
+        }
+
+        if (roVariantGroups.length > 0) {
+          const roRows = await tx.query<{
+            customer_id: string | null;
+            customer_name: string;
+            customer_phone: string;
+          }>(
+            `SELECT customer_id, customer_name, customer_phone
+             FROM repair_orders
+             WHERE tenant_id = $1 AND deleted_at IS NULL
+               AND (${roVariantGroups.join(" OR ")})
+             ORDER BY created_at DESC
+             LIMIT 30`,
+            roParams,
+          );
+
+          for (const ro of roRows) {
+            const match = matchBestContactPhone([ro.customer_phone], rawPhone);
+            if (!match.matched || !match.kind) continue;
+            if (ro.customer_id && seenContactIds.has(ro.customer_id)) continue;
+
+            const roDigits = normalizePhoneDigits(ro.customer_phone);
+            if (!ro.customer_id && roDigits && seenGuestPhones.has(roDigits)) continue;
+
+            let linkedContact: ContactLookupRow | null = null;
+            if (ro.customer_id) {
+              linkedContact = await tx.queryOne<ContactLookupRow>(
+                `SELECT id, first_name, last_name, middle_name, phone, additional_phones, email, company_id, company_name
+                 FROM contacts
+                 WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL`,
+                [tenantId, ro.customer_id],
+              );
+            }
+
+            if (linkedContact) {
+              seenContactIds.add(linkedContact.id);
+              const additionalPhones = extractAdditionalPhoneNumbers(linkedContact.additional_phones);
+              const bestMatch = matchBestContactPhone(
+                [linkedContact.phone, ...additionalPhones, ro.customer_phone],
+                rawPhone,
+              );
+              candidates.push({
+                id: linkedContact.id,
+                firstName: linkedContact.first_name,
+                lastName: linkedContact.last_name ?? "",
+                middleName: linkedContact.middle_name ?? "",
+                fullName: buildFullName(linkedContact),
+                phone: linkedContact.phone ?? ro.customer_phone,
+                additionalPhones,
+                matchedPhone: bestMatch.matched ? bestMatch.matchedPhone : ro.customer_phone,
+                email: linkedContact.email ?? null,
+                companyId: linkedContact.company_id ?? null,
+                companyName: linkedContact.company_name ?? null,
+                matchKind: bestMatch.kind ?? match.kind,
+                score: bestMatch.matched ? bestMatch.score : match.score,
+              });
+            } else if (ro.customer_name) {
+              if (roDigits) seenGuestPhones.add(roDigits);
+              const parts = ro.customer_name.trim().split(/\s+/);
+              const firstName = parts[0] || ro.customer_name;
+              const lastName = parts.slice(1).join(" ");
+              candidates.push({
+                id: ro.customer_id ?? "",
+                firstName,
+                lastName,
+                middleName: "",
+                fullName: ro.customer_name.trim(),
+                phone: ro.customer_phone,
+                additionalPhones: [],
+                matchedPhone: ro.customer_phone,
+                email: null,
+                companyId: null,
+                companyName: null,
+                matchKind: match.kind,
+                score: match.score,
+              });
+            }
+          }
+
+          candidates.sort((a, b) => b.score - a.score);
+        }
+      }
+
+      const topCandidates = candidates.slice(0, 10);
+
+      // Автопривязка контакта — только при длине >= 6 и точном/подстрочном совпадении (не перезаписывать на фрагменте/не по порядку)
       if (!contact && phoneDigits.length >= 6) {
-        const searchSuffix = phoneDigits.length >= 10 ? phoneDigits.slice(-10) : phoneDigits;
-        const ro = await tx.queryOne<{
-          customer_id: string | null;
-          customer_name: string;
-          customer_phone: string;
-        }>(
-          `SELECT customer_id, customer_name, customer_phone
-           FROM repair_orders
-           WHERE tenant_id = $1
-             AND regexp_replace(customer_phone, '[^0-9]', '', 'g') LIKE '%' || $2
-           ORDER BY created_at DESC
-           LIMIT 1`,
-          [tenantId, searchSuffix],
+        const directMatch = topCandidates.find(
+          (c) => c.matchKind === "exact" || c.matchKind === "substring",
         );
-        if (ro) {
+        if (directMatch) {
           matchedBy = "phone";
-          if (ro.customer_id) {
-            contact = await tx.queryOne<{
-              id: string;
-              first_name: string;
-              last_name: string | null;
-              middle_name: string | null;
-              phone: string | null;
-              email: string | null;
-              company_id: string | null;
-              company_name: string | null;
-            }>(
-              `SELECT id, first_name, last_name, middle_name, phone, email, company_id, company_name
-               FROM contacts
-               WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL`,
-              [tenantId, ro.customer_id],
-            );
-          }
-          if (!contact && ro.customer_name) {
-            const parts = ro.customer_name.trim().split(/\s+/);
-            contact = {
-              id: ro.customer_id ?? "",
-              first_name: parts[0] || ro.customer_name,
-              last_name: parts.slice(1).join(" ") || null,
-              middle_name: null,
-              phone: ro.customer_phone,
-              email: null,
-              company_id: null,
-              company_name: null,
-            };
-          }
+          contact = {
+            id: directMatch.id,
+            first_name: directMatch.firstName,
+            last_name: directMatch.lastName || null,
+            middle_name: directMatch.middleName || null,
+            phone: directMatch.phone || directMatch.matchedPhone,
+            email: directMatch.email,
+            company_id: directMatch.companyId,
+            company_name: directMatch.companyName,
+          };
         }
       }
 
@@ -3157,8 +3323,27 @@ export class RepairsService {
            LEFT JOIN users u ON u.id = d.owner_id
            WHERE d.tenant_id = $1
              AND d.deleted_at IS NULL
+             AND d.closed_at IS NULL
+             AND COALESCE(d.status, 'active') NOT IN ('won', 'lost', 'closed')
              AND s.is_won = false
              AND s.is_lost = false
+             AND NOT (
+               EXISTS (
+                 SELECT 1
+                 FROM repair_orders ro_any
+                 WHERE ro_any.tenant_id = d.tenant_id
+                   AND ro_any.deal_id = d.id
+                   AND ro_any.deleted_at IS NULL
+               )
+               AND NOT EXISTS (
+                 SELECT 1
+                 FROM repair_orders ro_open
+                 WHERE ro_open.tenant_id = d.tenant_id
+                   AND ro_open.deal_id = d.id
+                   AND ro_open.deleted_at IS NULL
+                   AND ro_open.status NOT IN ('issued', 'delivered', 'cancelled', 'rejected')
+               )
+             )
              AND (
                d.contact_id = $2
                ${contact.company_id ? "OR d.company_id = $3" : ""}
@@ -3207,10 +3392,10 @@ export class RepairsService {
       }
 
       if (!contact && repairsCount === 0) {
-        return { contact: null, company: null, activeDeals: [], repairsCount: 0, matchedBy: null };
+        return { contact: null, company: null, activeDeals: [], candidates: topCandidates, repairsCount: 0, matchedBy: null };
       }
 
-      return { contact, company, activeDeals, repairsCount, matchedBy };
+      return { contact, company, activeDeals, candidates: topCandidates, repairsCount, matchedBy };
     });
 
     const messengerRes = await messengerPromise;
@@ -3218,6 +3403,7 @@ export class RepairsService {
     let contact = dbResult.contact;
     const company = dbResult.company;
     const activeDeals = dbResult.activeDeals;
+    const candidates = dbResult.candidates;
     const repairsCount = dbResult.repairsCount;
     let matchedBy = dbResult.matchedBy;
 
@@ -3279,6 +3465,7 @@ export class RepairsService {
         : null,
       company,
       activeDeals,
+      candidates,
       suggestedName,
       suggestedSource,
       sources,
@@ -4011,6 +4198,14 @@ export class RepairsService {
         customer_id: string;
         customer_name: string;
         customer_phone: string;
+        customer_email: string | null;
+        company_id: string | null;
+        company_name: string | null;
+        company_inn: string | null;
+        company_ogrn: string | null;
+        company_bik: string | null;
+        company_account_number: string | null;
+        company_legal_address: string | null;
         equipment_type: string;
         equipment_brand: string;
         equipment_model: string;
@@ -4020,34 +4215,111 @@ export class RepairsService {
         defect_description: string;
         malfunctions: string[] | null;
         status: string;
+        payment_status: string | null;
+        warranty_days?: number | null;
+        is_warranty_repair?: boolean | null;
         master_name: string;
         estimated_cost: number | string;
         final_cost: number | string | null;
+        notes: string | null;
+        diagnostics: DiagnosticsData | string | null;
         received_at: Date | string;
         completed_at: Date | string | null;
         delivered_at: Date | string | null;
-        works: { id: string; description: string; cost: number; masterName: string }[] | null;
+        works: Array<{
+          id: string;
+          description: string;
+          quantity?: number | string;
+          unitPrice?: number | string;
+          cost: number | string;
+          masterName: string;
+        }> | null;
+        parts: Array<{
+          id: string;
+          name: string;
+          article: string | null;
+          quantity: number | string;
+          retailPrice: number | string;
+          total: number | string;
+          status: string | null;
+        }> | null;
+        notes_log: Array<{
+          id: string;
+          authorName: string;
+          kind: string;
+          content: string;
+          fromStatus: string | null;
+          toStatus: string | null;
+          createdAt: Date | string;
+        }> | null;
       }>(
         `SELECT
            ro.id, ro.ticket_number, ro.deal_id, d.title AS deal_title,
-           ro.customer_id, ${liveContactFullNameSql("ct", "ro.customer_name")} AS customer_name, ro.customer_phone,
+           ro.customer_id, ${liveContactFullNameSql("ct", "ro.customer_name")} AS customer_name,
+           COALESCE(NULLIF(btrim(ct.phone), ''), ro.customer_phone) AS customer_phone,
+           ct.email AS customer_email,
+           c.id AS company_id,
+           c.name AS company_name,
+           c.inn AS company_inn,
+           c.ogrn AS company_ogrn,
+           c.bik AS company_bik,
+           c.account_number AS company_account_number,
+           c.legal_address AS company_legal_address,
            ro.equipment_type, ro.equipment_brand, ro.equipment_model, ro.equipment_serial,
            ro.package_contents, ro.package_contents_items, ro.defect_description, ro.malfunctions,
-           ro.status, ro.master_name, ro.estimated_cost, ro.final_cost,
+           ro.status, ro.payment_status, ro.warranty_days, ro.is_warranty_repair, ro.master_name, ro.estimated_cost, ro.final_cost,
+           ro.notes, ro.diagnostics,
            ro.received_at, ro.completed_at, ro.delivered_at,
            COALESCE(
-             (SELECT json_agg(json_build_object('id', rw.id, 'description', rw.description, 'cost', rw.cost, 'masterName', rw.master_name))
-              FROM repair_works rw WHERE rw.repair_order_id = ro.id),
+             (SELECT json_agg(json_build_object(
+                'id', rw.id,
+                'description', rw.description,
+                'quantity', rw.quantity,
+                'unitPrice', rw.unit_price,
+                'cost', rw.cost,
+                'masterName', rw.master_name
+              ) ORDER BY rw.created_at ASC)
+              FROM repair_works rw
+              WHERE rw.tenant_id = ro.tenant_id AND rw.repair_order_id = ro.id),
              '[]'::json
-           ) AS works
+           ) AS works,
+           COALESCE(
+             (SELECT json_agg(json_build_object(
+                'id', rp.id,
+                'name', rp.name,
+                'article', rp.article,
+                'quantity', rp.quantity,
+                'retailPrice', rp.retail_price,
+                'total', (rp.quantity * rp.retail_price),
+                'status', rp.status
+              ) ORDER BY rp.created_at ASC)
+              FROM repair_parts rp
+              WHERE rp.tenant_id = ro.tenant_id AND rp.repair_order_id = ro.id),
+             '[]'::json
+           ) AS parts,
+           COALESCE(
+             (SELECT json_agg(json_build_object(
+                'id', rn.id,
+                'authorName', rn.author_name,
+                'kind', rn.kind,
+                'content', rn.content,
+                'fromStatus', rn.from_status,
+                'toStatus', rn.to_status,
+                'createdAt', rn.created_at
+              ) ORDER BY rn.created_at ASC)
+              FROM repair_notes rn
+              WHERE rn.tenant_id = ro.tenant_id AND rn.repair_order_id = ro.id),
+             '[]'::json
+           ) AS notes_log
          FROM repair_orders ro
          LEFT JOIN contacts ct ON ct.id = ro.customer_id AND ct.tenant_id = ro.tenant_id AND ct.deleted_at IS NULL
+         LEFT JOIN companies c ON c.id = ct.company_id AND c.tenant_id = ro.tenant_id AND c.deleted_at IS NULL
          LEFT JOIN deals d ON d.id = ro.deal_id AND d.tenant_id = ro.tenant_id
          WHERE ro.tenant_id = $1
            AND lower(btrim(ro.equipment_serial)) = lower($2)
            AND ro.deleted_at IS NULL
          ORDER BY ro.received_at DESC
-         LIMIT 20`,
+         LIMIT 50`,
         [tenantId, trimmedSerial],
       );
 
@@ -4056,24 +4328,94 @@ export class RepairsService {
         return { found: false, equipment: null, customer: null, historyCount: 0, history: [] };
       }
 
-      const history: EquipmentHistoryItemDTO[] = rows.map((r) => ({
-        id: r.id,
-        ticketNumber: r.ticket_number,
-        dealId: r.deal_id ?? null,
-        dealTitle: r.deal_title ?? null,
-        customerName: r.customer_name,
-        customerPhone: r.customer_phone,
-        receivedAt: r.received_at instanceof Date ? r.received_at.toISOString() : String(r.received_at),
-        completedAt: r.completed_at ? (r.completed_at instanceof Date ? r.completed_at.toISOString() : String(r.completed_at)) : null,
-        deliveredAt: r.delivered_at ? (r.delivered_at instanceof Date ? r.delivered_at.toISOString() : String(r.delivered_at)) : null,
-        status: r.status,
-        defectDescription: r.defect_description,
-        malfunctions: Array.isArray(r.malfunctions) ? r.malfunctions : [],
-        estimatedCost: typeof r.estimated_cost === "number" ? r.estimated_cost : (parseFloat(String(r.estimated_cost || 0)) || 0),
-        finalCost: r.final_cost !== null ? (typeof r.final_cost === "number" ? r.final_cost : parseFloat(String(r.final_cost))) : null,
-        masterName: r.master_name,
-        works: Array.isArray(r.works) ? r.works : [],
-      }));
+      const history: EquipmentHistoryItemDTO[] = rows.map((r) => {
+        let parsedDiagnostics: DiagnosticsData | null = null;
+        if (r.diagnostics && typeof r.diagnostics === "object") {
+          parsedDiagnostics = r.diagnostics;
+        } else if (typeof r.diagnostics === "string" && r.diagnostics.trim()) {
+          try {
+            parsedDiagnostics = JSON.parse(r.diagnostics) as DiagnosticsData;
+          } catch {
+            parsedDiagnostics = null;
+          }
+        }
+
+        const works: EquipmentHistoryWorkDTO[] = Array.isArray(r.works)
+          ? r.works.map((w) => ({
+              id: w.id,
+              description: w.description,
+              quantity: w.quantity !== undefined ? Number(w.quantity) : undefined,
+              unitPrice: w.unitPrice !== undefined ? Number(w.unitPrice) : undefined,
+              cost: Number(w.cost || 0),
+              masterName: w.masterName ?? "",
+            }))
+          : [];
+
+        const parts: EquipmentHistoryPartDTO[] = Array.isArray(r.parts)
+          ? r.parts.map((p) => ({
+              id: p.id,
+              name: p.name,
+              article: p.article ?? "",
+              quantity: Number(p.quantity || 0),
+              retailPrice: Number(p.retailPrice || 0),
+              total: Number(p.total || 0),
+              status: p.status ?? "used",
+            }))
+          : [];
+
+        const notes: EquipmentHistoryNoteDTO[] = Array.isArray(r.notes_log)
+          ? r.notes_log.map((n) => ({
+              id: n.id,
+              authorName: n.authorName ?? "",
+              kind: n.kind ?? "note",
+              content: n.content ?? "",
+              fromStatus: n.fromStatus ?? null,
+              toStatus: n.toStatus ?? null,
+              createdAt: n.createdAt instanceof Date ? n.createdAt.toISOString() : String(n.createdAt ?? ""),
+            }))
+          : [];
+
+        return {
+          id: r.id,
+          ticketNumber: r.ticket_number,
+          dealId: r.deal_id ?? null,
+          dealTitle: r.deal_title ?? null,
+          customerId: r.customer_id ?? null,
+          customerName: r.customer_name,
+          customerPhone: r.customer_phone,
+          customerCompanyName: r.company_name ?? null,
+          receivedAt: r.received_at instanceof Date ? r.received_at.toISOString() : String(r.received_at),
+          completedAt: r.completed_at ? (r.completed_at instanceof Date ? r.completed_at.toISOString() : String(r.completed_at)) : null,
+          deliveredAt: r.delivered_at ? (r.delivered_at instanceof Date ? r.delivered_at.toISOString() : String(r.delivered_at)) : null,
+          status: r.status,
+          paymentStatus: (r.payment_status as RepairPaymentStatus) || (r.status === "issued" ? "paid" : "unpaid"),
+          warrantyDays: r.warranty_days != null ? Number(r.warranty_days) : 30,
+          isWarrantyRepair: Boolean(r.is_warranty_repair ?? false),
+          defectDescription: r.defect_description,
+          malfunctions: Array.isArray(r.malfunctions) ? r.malfunctions : [],
+          estimatedCost: typeof r.estimated_cost === "number" ? r.estimated_cost : (parseFloat(String(r.estimated_cost || 0)) || 0),
+          finalCost: r.final_cost !== null ? (typeof r.final_cost === "number" ? r.final_cost : parseFloat(String(r.final_cost))) : null,
+          masterName: r.master_name,
+          orderNotes: r.notes ?? "",
+          diagnostics: parsedDiagnostics,
+          works,
+          parts,
+          notes,
+        };
+      });
+
+      const latestCompany =
+        latest.company_id && latest.company_name
+          ? {
+              id: latest.company_id,
+              name: latest.company_name,
+              inn: latest.company_inn ?? "",
+              ogrn: latest.company_ogrn ?? "",
+              bik: latest.company_bik ?? "",
+              accountNumber: latest.company_account_number ?? "",
+              legalAddress: latest.company_legal_address ?? "",
+            }
+          : null;
 
       return {
         found: true,
@@ -4090,6 +4432,8 @@ export class RepairsService {
           id: latest.customer_id,
           name: latest.customer_name,
           phone: latest.customer_phone,
+          email: latest.customer_email ?? null,
+          company: latestCompany,
         },
         historyCount: history.length,
         history,

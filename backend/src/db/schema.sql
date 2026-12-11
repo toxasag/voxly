@@ -613,6 +613,8 @@ CREATE TABLE IF NOT EXISTS repair_orders (
   master_name TEXT NOT NULL,
   estimated_cost NUMERIC NOT NULL DEFAULT 0,
   final_cost NUMERIC,
+  warranty_days INT NOT NULL DEFAULT 30 CHECK (warranty_days >= 0 AND warranty_days <= 3650),
+  is_warranty_repair BOOLEAN NOT NULL DEFAULT false,
   notes TEXT NOT NULL DEFAULT '',
   diagnostics JSONB,
   received_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -657,6 +659,15 @@ ALTER TABLE repair_parts ADD COLUMN IF NOT EXISTS tenant_id UUID REFERENCES tena
 ALTER TABLE repair_orders ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
 ALTER TABLE repair_orders ADD COLUMN IF NOT EXISTS deal_id UUID REFERENCES deals(id) ON DELETE SET NULL;
 CREATE INDEX IF NOT EXISTS idx_repair_orders_deal_id ON repair_orders(tenant_id, deal_id) WHERE deal_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_repair_orders_tenant_serial_norm
+  ON repair_orders (tenant_id, lower(btrim(equipment_serial)), received_at DESC)
+  WHERE deleted_at IS NULL AND btrim(equipment_serial) <> '';
+CREATE INDEX IF NOT EXISTS idx_repair_orders_tenant_customer_model
+  ON repair_orders (tenant_id, customer_id, lower(btrim(equipment_brand)), lower(btrim(equipment_model)), received_at DESC)
+  WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_repair_orders_tenant_warranty
+  ON repair_orders (tenant_id, is_warranty_repair)
+  WHERE deleted_at IS NULL AND is_warranty_repair = true;
 
 -- Technician notes and status-change log for a repair order
 CREATE TABLE IF NOT EXISTS repair_notes (
@@ -1176,6 +1187,49 @@ INSERT INTO platform_integrations_config (id)
 VALUES ('default')
 ON CONFLICT (id) DO NOTHING;
 
+-- Платформенные агентские OAuth-подключения (единый аккаунт Яндекс.Метрики / Google)
+CREATE TABLE IF NOT EXISTS platform_oauth_connections (
+  provider TEXT PRIMARY KEY CHECK (provider IN ('yandex', 'google')),
+  account_login TEXT,
+  account_name TEXT,
+  access_token_enc TEXT NOT NULL,
+  refresh_token_enc TEXT,
+  scope TEXT,
+  expires_at TIMESTAMPTZ,
+  connected_by_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Интеграции серверной веб-аналитики и счётчики Метрики/GA4/пиксели арендаторов
+CREATE TABLE IF NOT EXISTS analytics_integrations (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  provider TEXT NOT NULL CHECK (provider IN (
+    'yandex', 'yandex_metrika',
+    'ga4', 'google_analytics_4',
+    'google_ads',
+    'meta', 'meta_pixel',
+    'vk', 'vk_ads'
+  )),
+  site_name TEXT,
+  name TEXT,
+  site_url TEXT,
+  counter_id TEXT,
+  channel_account_id UUID,
+  is_default BOOLEAN NOT NULL DEFAULT false,
+  auth_mode TEXT NOT NULL DEFAULT 'custom_token' CHECK (auth_mode IN ('platform_agency', 'custom_token')),
+  config JSONB NOT NULL DEFAULT '{}'::jsonb,
+  event_rules JSONB NOT NULL DEFAULT '{"onLeadCreated": true, "onDealWon": true, "onFirstMessage": true}'::jsonb,
+  is_active BOOLEAN NOT NULL DEFAULT true,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_analytics_integrations_tenant ON analytics_integrations (tenant_id);
+CREATE INDEX IF NOT EXISTS idx_analytics_integrations_tenant_active ON analytics_integrations (tenant_id, is_active);
+CREATE INDEX IF NOT EXISTS idx_analytics_integrations_tenant_site_url ON analytics_integrations (tenant_id, site_url);
+
 -- =============================================================================
 -- 4c. Подключённые аккаунты каналов связи
 -- =============================================================================
@@ -1523,7 +1577,8 @@ BEGIN
   FOREACH target_table IN ARRAY ARRAY[
      'tenants', 'users', 'contacts', 'companies', 'deals', 'crm_tasks', 'notes',
      'record_table_layouts', 'page_layout_tabs', 'repair_orders', 'cash_accounts', 'invoices',
-     'channel_accounts', 'telegram_auth_sessions', 'ai_agents', 'subscriptions', 'billing_payments'
+     'channel_accounts', 'telegram_auth_sessions', 'ai_agents', 'subscriptions', 'billing_payments',
+     'platform_oauth_connections', 'analytics_integrations'
   ]
   LOOP
     EXECUTE format('DROP TRIGGER IF EXISTS trg_%1$s_updated_at ON %1$s', target_table);
@@ -2304,3 +2359,11 @@ CREATE POLICY tenant_audit_log_tenant_isolation ON tenant_audit_log
   FOR ALL
   USING (tenant_id = current_tenant_id() OR platform_scope())
   WITH CHECK (tenant_id = current_tenant_id() OR platform_scope());
+
+ALTER TABLE analytics_integrations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE analytics_integrations FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS analytics_integrations_tenant_isolation ON analytics_integrations;
+CREATE POLICY analytics_integrations_tenant_isolation ON analytics_integrations
+  FOR ALL
+  USING (tenant_id = current_tenant_id() OR platform_scope())
+  WITH CHECK (tenant_id = current_tenant_id());

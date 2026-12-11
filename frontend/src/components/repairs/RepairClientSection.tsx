@@ -26,12 +26,14 @@ import type { CreateRepairPayload } from "@/schemas/repair.schema";
 import {
   useRepairClientLookup,
   useCompanyInnLookup,
+  type ClientLookupCandidateDTO,
   type ClientLookupDealDTO,
   type ClientLookupResultDTO,
   type ClientMessengerSourceDTO,
   type ExistingContactDTO,
 } from "@/lib/api/use-repairs";
 import { formatAsYouType, formatPhone } from "@/lib/utils/phone";
+import { useClickOutside } from "@/lib/hooks/use-click-outside";
 import { cn } from "@/lib/utils";
 
 interface RepairClientSectionProps {
@@ -66,6 +68,31 @@ function formatCurrency(amount: number, currency: string = "RUB"): string {
   }
 }
 
+function resolveStageColor(rawColor: string | null | undefined): string {
+  const token = (rawColor ?? "").trim().toLowerCase();
+  if (/^#[0-9a-f]{6}$/i.test(token)) {
+    return token;
+  }
+  switch (token) {
+    case "slate":
+      return "#64748b";
+    case "amber":
+      return "#d97706";
+    case "emerald":
+      return "#059669";
+    case "rose":
+      return "#e11d48";
+    case "sky":
+      return "#0284c7";
+    case "indigo":
+      return "#4a38f5";
+    case "violet":
+      return "#7c3aed";
+    default:
+      return "#4a38f5";
+  }
+}
+
 export function RepairClientSection({ form }: RepairClientSectionProps) {
   const customerPhone = form.watch("customer_phone") ?? "";
   const customerName = form.watch("customer_name") ?? "";
@@ -92,6 +119,9 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
     lastLocalPhoneRef.current = customerPhone;
     setPhoneInput(formatted);
     setDebouncedPhone(formatted);
+    if (formatted) {
+      setIsManuallyDetached(false);
+    }
   }, [customerPhone]);
 
   // Организация и реквизиты
@@ -125,12 +155,17 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
 
   // Флаг, был ли клиент выбран или сброшен вручную
   const [isManuallyDetached, setIsManuallyDetached] = useState<boolean>(false);
+  const [isPhoneDropdownOpen, setIsPhoneDropdownOpen] = useState<boolean>(false);
+  const [activeCandidateIndex, setActiveCandidateIndex] = useState<number>(0);
+  const phoneDropdownRef = useRef<HTMLDivElement>(null);
 
-  // Debounce телефона (300ms)
+  useClickOutside(phoneDropdownRef, () => setIsPhoneDropdownOpen(false), isPhoneDropdownOpen);
+
+  // Debounce телефона (180ms для мгновенной подсказки по фрагментам от 3 цифр)
   useEffect(() => {
     const handler = setTimeout(() => {
       setDebouncedPhone(phoneInput);
-    }, 300);
+    }, 180);
     return () => clearTimeout(handler);
   }, [phoneInput]);
 
@@ -175,12 +210,12 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
     }
   }, [innLookupQuery.data, form]);
 
-  // Реактивный поиск по номеру телефона или имени (при отсутствии полного номера)
+  // Реактивный поиск по номеру телефона (от 3 цифр) или имени (при отсутствии 3+ цифр)
   const phoneDigitsCount = debouncedPhone.replace(/\D/g, "").length;
   const lookupQuery = useRepairClientLookup({
     phone: debouncedPhone,
-    query: phoneDigitsCount < 6 ? debouncedName : "",
-    enabled: !isManuallyDetached && (phoneDigitsCount >= 6 || debouncedName.trim().length >= 2),
+    query: phoneDigitsCount < 3 ? debouncedName : "",
+    enabled: !isManuallyDetached && (phoneDigitsCount >= 3 || debouncedName.trim().length >= 2),
   });
 
   const lookupData: ClientLookupResultDTO | undefined = lookupQuery.data;
@@ -281,17 +316,68 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
 
   const handlePhoneChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const rawVal = e.target.value;
-    const formatted = formatAsYouType(rawVal, "RU");
+    const prevDigits = phoneInput.replace(/\D/g, "");
+    let nextRaw = rawVal;
+
+    // Если Backspace удалил символ маски (скобку/пробел/дефис), снимаем последнюю цифру, чтобы ввод не залипал
+    if (rawVal.length < phoneInput.length && rawVal.replace(/\D/g, "") === prevDigits && prevDigits.length > 0) {
+      const trimmedDigits = prevDigits.slice(0, -1);
+      nextRaw = trimmedDigits.length < 7 && !rawVal.trim().startsWith("+") ? trimmedDigits : rawVal.slice(0, -1);
+    }
+
+    const nextDigits = nextRaw.replace(/\D/g, "");
+    // Форматируем маской RU только при "+" или >= 7 цифр, сохраняя свободный ввод фрагментов и цифр не по порядку
+    const formatted =
+      nextRaw.trim().startsWith("+") || nextDigits.length >= 7
+        ? formatAsYouType(nextRaw, "RU")
+        : nextRaw.replace(/[^\d+\s()-]/g, "");
+
     lastLocalPhoneRef.current = formatted;
     setPhoneInput(formatted);
+    setIsPhoneDropdownOpen(nextDigits.length >= 3);
+    setActiveCandidateIndex(0);
     form.setValue("customer_phone", formatted, { shouldValidate: true, shouldDirty: true });
     if (isManuallyDetached) {
       setIsManuallyDetached(false);
     }
   };
 
+  const handleSelectCandidate = (candidate: ClientLookupCandidateDTO) => {
+    const chosenPhone = candidate.matchedPhone || candidate.phone;
+    const formatted = chosenPhone ? formatPhone(chosenPhone) : "";
+    lastLocalPhoneRef.current = formatted;
+    setPhoneInput(formatted);
+    setDebouncedPhone(formatted);
+    setIsPhoneDropdownOpen(false);
+    setIsManuallyDetached(false);
+
+    if (candidate.id) {
+      form.setValue("customer_id", candidate.id, { shouldDirty: true });
+    }
+    if (candidate.fullName) {
+      form.setValue("customer_name", candidate.fullName, { shouldValidate: true, shouldDirty: true });
+    }
+    if (formatted) {
+      form.setValue("customer_phone", formatted, { shouldValidate: true, shouldDirty: true });
+    }
+    if (candidate.email) {
+      form.setValue("customer_email", candidate.email, { shouldDirty: true });
+    }
+    if (candidate.companyName || candidate.companyId) {
+      setIsCompanyChecked(true);
+      form.setValue("is_company", true, { shouldValidate: true, shouldDirty: true });
+      if (candidate.companyId) {
+        form.setValue("company_id", candidate.companyId, { shouldDirty: true });
+      }
+      if (candidate.companyName) {
+        form.setValue("company_name", candidate.companyName, { shouldValidate: true, shouldDirty: true });
+      }
+    }
+  };
+
   const handleClearCustomer = () => {
     setIsManuallyDetached(true);
+    setIsPhoneDropdownOpen(false);
     lastLocalPhoneRef.current = "";
     form.setValue("customer_id", "");
     form.setValue("deal_id", "");
@@ -394,7 +480,32 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
   const hasClientFound = Boolean(lookupData?.found && lookupData?.client);
   const hasMessengerProfiles = Boolean(lookupData?.sources && lookupData.sources.length > 0);
   const activeDeals: ClientLookupDealDTO[] = lookupData?.activeDeals ?? [];
+  const phoneCandidates: ClientLookupCandidateDTO[] = lookupData?.candidates ?? [];
   const digitsCount = phoneInput.replace(/\D/g, "").length;
+  const showPhoneDropdown = isPhoneDropdownOpen && digitsCount >= 3 && (isLookupLoading || phoneCandidates.length > 0);
+
+  useEffect(() => {
+    if (hasClientFound && phoneCandidates.length <= 1) {
+      setIsPhoneDropdownOpen(false);
+    }
+  }, [hasClientFound, phoneCandidates.length]);
+
+  const handlePhoneKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (!showPhoneDropdown || phoneCandidates.length === 0) return;
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      setActiveCandidateIndex((prev) => (prev + 1) % phoneCandidates.length);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      setActiveCandidateIndex((prev) => (prev - 1 + phoneCandidates.length) % phoneCandidates.length);
+    } else if (e.key === "Enter") {
+      const target = phoneCandidates[activeCandidateIndex];
+      if (target) {
+        e.preventDefault();
+        handleSelectCandidate(target);
+      }
+    }
+  };
 
   return (
     <div className="space-y-4 rounded-[8px] border border-[#e5e5e5] bg-white p-4 shadow-2xs">
@@ -461,7 +572,7 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
       {/* Основные поля ввода: Телефон, ФИО, Email */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
         {/* Телефон */}
-        <div className="space-y-1">
+        <div className="space-y-1" ref={phoneDropdownRef}>
           <label className="text-[11px] font-medium text-[#666666] uppercase tracking-wider">
             Телефон *
           </label>
@@ -473,7 +584,14 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
               type="tel"
               value={phoneInput}
               onChange={handlePhoneChange}
+              onKeyDown={handlePhoneKeyDown}
+              onFocus={() => {
+                if (digitsCount >= 3 && phoneCandidates.length > 0 && !hasClientFound) {
+                  setIsPhoneDropdownOpen(true);
+                }
+              }}
               placeholder="+7 (999) 000-00-00"
+              autoComplete="off"
               className={cn(
                 "h-8 w-full rounded-[8px] border bg-white pl-8 pr-7 text-[13px] text-[#111111] placeholder:text-[#888888] transition-colors focus:border-[#4a38f5] focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/20",
                 form.formState.errors.customer_phone ? "border-rose-400" : "border-[#e5e5e5]",
@@ -482,6 +600,78 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
             {isLookupLoading && (
               <div className="absolute inset-y-0 right-0 pr-2.5 flex items-center pointer-events-none">
                 <Loader2 className="h-3.5 w-3.5 animate-spin text-[#4a38f5]" />
+              </div>
+            )}
+
+            {showPhoneDropdown && (
+              <div
+                role="listbox"
+                aria-label="Подходящие контакты"
+                className="absolute left-0 top-full z-30 mt-1 w-full min-w-[300px] max-h-60 overflow-y-auto rounded-[8px] border border-[#e5e5e5] bg-white p-1 shadow-lg"
+              >
+                {phoneCandidates.length === 0 ? (
+                  <div className="flex items-center gap-2 px-2.5 py-2 text-xs text-[#666666]">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[#4a38f5]" />
+                    <span>Поиск контактов...</span>
+                  </div>
+                ) : (
+                  phoneCandidates.map((cand, idx) => {
+                    const isExtraMatch =
+                      cand.matchedPhone.replace(/\D/g, "") !== cand.phone.replace(/\D/g, "");
+                    const matchBadge =
+                      cand.matchKind === "unordered" || cand.matchKind === "subsequence"
+                        ? "Похожий"
+                        : cand.matchKind === "substring" && digitsCount < 10
+                          ? "Фрагмент"
+                          : null;
+
+                    return (
+                      <button
+                        key={`${cand.id || "guest"}-${cand.matchedPhone}-${idx}`}
+                        type="button"
+                        role="option"
+                        aria-selected={idx === activeCandidateIndex}
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          handleSelectCandidate(cand);
+                        }}
+                        className={cn(
+                          "w-full flex flex-col gap-0.5 rounded-[6px] px-2.5 py-2 text-left transition-colors cursor-pointer",
+                          idx === activeCandidateIndex
+                            ? "bg-[#4a38f5]/[0.06] text-[#111111]"
+                            : "hover:bg-[#fafafa] text-[#111111]",
+                        )}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-medium text-[#111111] truncate">
+                            {cand.fullName}
+                          </span>
+                          <div className="flex items-center gap-1 shrink-0">
+                            {isExtraMatch && (
+                              <span className="rounded-[4px] border border-[#e5e5e5] bg-[#fafafa] px-1.5 py-0.5 text-[10px] font-medium text-[#666666]">
+                                Доп. номер
+                              </span>
+                            )}
+                            {matchBadge && (
+                              <span className="rounded-[4px] border border-[#4a38f5]/20 bg-[#4a38f5]/5 px-1.5 py-0.5 text-[10px] font-medium text-[#4a38f5]">
+                                {matchBadge}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2 text-[11px] text-[#666666]">
+                          <span className="font-mono tabular-nums text-[#111111]">
+                            {formatPhone(cand.matchedPhone || cand.phone)}
+                          </span>
+                          {cand.companyName && (
+                            <span className="truncate text-[#888888]">{cand.companyName}</span>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
               </div>
             )}
           </div>
@@ -1076,6 +1266,7 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
               {activeDeals.map((deal) => {
                 const isSelected = dealId === deal.id;
                 const isExpanded = expandedDealId === deal.id;
+                const stageHex = resolveStageColor(deal.stageColor);
 
                 return (
                   <div
@@ -1111,13 +1302,13 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
                             <span
                               className="inline-flex items-center gap-1 rounded-[4px] px-1.5 py-0.5 text-[11px] font-medium"
                               style={{
-                                backgroundColor: `${deal.stageColor}18`,
-                                color: deal.stageColor,
+                                backgroundColor: `${stageHex}18`,
+                                color: stageHex,
                               }}
                             >
                               <span
                                 className="h-1.5 w-1.5 rounded-full"
-                                style={{ backgroundColor: deal.stageColor }}
+                                style={{ backgroundColor: stageHex }}
                               />
                               {deal.stageName}
                             </span>

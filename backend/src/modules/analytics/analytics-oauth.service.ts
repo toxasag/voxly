@@ -4,6 +4,13 @@ import { getRedisClient } from "../../infrastructure/redis.js";
 import { ValidationError } from "../../plugins/errorHandler.js";
 import { analyticsIntegrationsService } from "./analytics-integrations.service.js";
 import type { AnalyticsIntegrationDTO } from "./analytics.types.js";
+import {
+  deleteAgencyYandexConnection,
+  getAgencyYandexStatus,
+  getAgencyYandexToken,
+  upsertAgencyYandexConnection,
+  type PlatformOAuthStatus,
+} from "./platform-oauth.store.js";
 
 export type AnalyticsOAuthProvider = "google" | "yandex";
 
@@ -29,6 +36,18 @@ export interface YandexCounterOption {
   name: string;
   site: string;
   codeStatus: string;
+  permission?: string;
+  canWrite?: boolean;
+}
+
+export interface YandexAgencyCounterVerifyResult {
+  counterId: string;
+  name: string;
+  site: string;
+  permission: string;
+  canWrite: boolean;
+  createdGoals: string[];
+  warning: string | null;
 }
 
 interface SignedStatePayload {
@@ -36,6 +55,8 @@ interface SignedStatePayload {
   provider: AnalyticsOAuthProvider;
   returnUrl: string;
   exp: number;
+  mode?: "tenant" | "agency";
+  userId?: string;
 }
 
 interface SignedFeedTokenPayload {
@@ -134,7 +155,14 @@ function escapeCsvCell(value: string): string {
 }
 
 export class AnalyticsOAuthService {
-  getStatus(): { googleConfigured: boolean; yandexConfigured: boolean } {
+  async getStatus(): Promise<{
+    googleConfigured: boolean;
+    yandexConfigured: boolean;
+    yandexAgencyConnected: boolean;
+    yandexAgencyLogin: string | null;
+    yandexAgencyUpdatedAt: string | null;
+  }> {
+    const agencyStatus = await getAgencyYandexStatus();
     return {
       googleConfigured: Boolean(
         process.env.GOOGLE_OAUTH_CLIENT_ID?.trim() &&
@@ -144,7 +172,18 @@ export class AnalyticsOAuthService {
         process.env.YANDEX_OAUTH_CLIENT_ID?.trim() &&
           process.env.YANDEX_OAUTH_CLIENT_SECRET?.trim(),
       ),
+      yandexAgencyConnected: agencyStatus.connected,
+      yandexAgencyLogin: agencyStatus.accountLogin,
+      yandexAgencyUpdatedAt: agencyStatus.updatedAt,
     };
+  }
+
+  async getAgencyYandexStatus(): Promise<PlatformOAuthStatus> {
+    return getAgencyYandexStatus();
+  }
+
+  async getAgencyYandexToken(): Promise<string | null> {
+    return getAgencyYandexToken();
   }
 
   private async saveOAuthSession(data: OAuthSessionData): Promise<string> {
@@ -202,6 +241,24 @@ export class AnalyticsOAuthService {
     return parsed;
   }
 
+  private buildYandexAuthorizeUrl(state: string): string {
+    const clientId = process.env.YANDEX_OAUTH_CLIENT_ID?.trim();
+    if (!clientId) {
+      throw new ValidationError(
+        "Яндекс OAuth не настроен на сервере (отсутствует YANDEX_OAUTH_CLIENT_ID).",
+      );
+    }
+    const redirectUri = `${getPublicApiBase()}/api/v1/analytics/oauth/yandex/callback`;
+    const params = new URLSearchParams({
+      response_type: "code",
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      scope: "metrika:read metrika:write",
+      state,
+    });
+    return `https://oauth.yandex.ru/authorize?${params.toString()}`;
+  }
+
   getAuthUrl(
     tenantId: string,
     provider: AnalyticsOAuthProvider,
@@ -213,6 +270,7 @@ export class AnalyticsOAuthService {
       provider,
       returnUrl: safeReturnUrl,
       exp: Date.now() + 10 * 60 * 1000,
+      mode: "tenant",
     } satisfies SignedStatePayload);
 
     if (provider === "google") {
@@ -235,21 +293,45 @@ export class AnalyticsOAuthService {
       return `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
     }
 
-    const clientId = process.env.YANDEX_OAUTH_CLIENT_ID?.trim();
-    if (!clientId) {
-      throw new ValidationError(
-        "Яндекс OAuth не настроен на сервере (отсутствует YANDEX_OAUTH_CLIENT_ID).",
-      );
+    return this.buildYandexAuthorizeUrl(state);
+  }
+
+  getAgencyAuthUrl(userId: string, provider: "yandex", returnUrl?: string): string {
+    const safeReturnUrl = sanitizeReturnUrl(returnUrl);
+    const state = signBase64Payload({
+      tenantId: "platform",
+      provider,
+      returnUrl: safeReturnUrl,
+      exp: Date.now() + 10 * 60 * 1000,
+      mode: "agency",
+      userId,
+    } satisfies SignedStatePayload);
+
+    return this.buildYandexAuthorizeUrl(state);
+  }
+
+  private async fetchYandexAccountProfile(
+    accessToken: string,
+  ): Promise<{ login: string | null; name: string | null }> {
+    try {
+      const res = await fetch("https://login.yandex.ru/info?format=json", {
+        headers: { Authorization: `OAuth ${accessToken}` },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!res.ok) return { login: null, name: null };
+      const profile = (await res.json()) as {
+        default_email?: string;
+        login?: string;
+        real_name?: string;
+        display_name?: string;
+      };
+      return {
+        login: profile.default_email || profile.login || null,
+        name: profile.real_name || profile.display_name || null,
+      };
+    } catch {
+      return { login: null, name: null };
     }
-    const redirectUri = `${getPublicApiBase()}/api/v1/analytics/oauth/yandex/callback`;
-    const params = new URLSearchParams({
-      response_type: "code",
-      client_id: clientId,
-      redirect_uri: redirectUri,
-      scope: "metrika:read metrika:write",
-      state,
-    });
-    return `https://oauth.yandex.ru/authorize?${params.toString()}`;
   }
 
   async handleCallback(
@@ -346,6 +428,9 @@ export class AnalyticsOAuthService {
 
       const tokenJson = (await tokenRes.json()) as {
         access_token?: string;
+        refresh_token?: string;
+        expires_in?: number;
+        scope?: string;
         error_description?: string;
         error?: string;
       };
@@ -357,10 +442,29 @@ export class AnalyticsOAuthService {
         });
       }
 
+      if (decodedState.mode === "agency") {
+        const profile = await this.fetchYandexAccountProfile(tokenJson.access_token);
+        const expiresAt =
+          typeof tokenJson.expires_in === "number" && tokenJson.expires_in > 0
+            ? new Date(Date.now() + tokenJson.expires_in * 1000)
+            : null;
+        await upsertAgencyYandexConnection({
+          accessToken: tokenJson.access_token,
+          refreshToken: tokenJson.refresh_token ?? null,
+          scope: tokenJson.scope ?? "metrika:read metrika:write",
+          expiresAt,
+          accountLogin: profile.login,
+          accountName: profile.name,
+          connectedByUserId: decodedState.userId ?? null,
+        });
+        return buildRedirect({ oauth_agency_connected: "yandex" });
+      }
+
       const sessionId = await this.saveOAuthSession({
         tenantId: decodedState.tenantId,
         provider: "yandex",
         accessToken: tokenJson.access_token,
+        refreshToken: tokenJson.refresh_token,
         createdAt: Date.now(),
       });
 
@@ -544,33 +648,231 @@ export class AnalyticsOAuthService {
     return { integration, createdKeyEvents };
   }
 
-  async listYandexCounters(tenantId: string, sessionId: string): Promise<YandexCounterOption[]> {
-    const session = await this.loadOAuthSession(tenantId, "yandex", sessionId);
-    const res = await fetch("https://api-metrika.yandex.net/management/v1/counters?per_page=100", {
-      headers: { Authorization: `OAuth ${session.accessToken}` },
-      signal: AbortSignal.timeout(8000),
-    });
+  private async fetchYandexCountersByToken(
+    oauthToken: string,
+    perPage = 100,
+  ): Promise<{ counters: YandexCounterOption[]; rowsTotal: number }> {
+    const res = await fetch(
+      `https://api-metrika.yandex.net/management/v1/counters?per_page=${perPage}`,
+      {
+        headers: { Authorization: `OAuth ${oauthToken}` },
+        signal: AbortSignal.timeout(8000),
+      },
+    );
 
     if (!res.ok) {
       const txt = await res.text();
+      if (res.status === 401 || res.status === 403) {
+        throw new ValidationError(
+          "Неверный OAuth-токен Яндекс Метрики или отсутствуют права metrika:read",
+        );
+      }
       throw new ValidationError(`Яндекс Метрика API: ${res.status} ${txt.slice(0, 150)}`);
     }
 
     const data = (await res.json()) as {
+      rows?: number;
       counters?: Array<{
         id: number;
         name?: string;
         site?: string;
         code_status?: string;
+        permission?: string;
       }>;
     };
 
-    return (data.counters || []).map((c) => ({
-      counterId: String(c.id),
-      name: c.name || `Счётчик ${c.id}`,
-      site: c.site || "",
-      codeStatus: c.code_status || "",
-    }));
+    const counters = (data.counters || []).map((c) => {
+      const permission = c.permission || "";
+      return {
+        counterId: String(c.id),
+        name: c.name || `Счётчик ${c.id}`,
+        site: c.site || "",
+        codeStatus: c.code_status || "",
+        permission,
+        canWrite: permission === "own" || permission === "edit",
+      };
+    });
+
+    return {
+      counters,
+      rowsTotal: typeof data.rows === "number" ? data.rows : counters.length,
+    };
+  }
+
+  private async ensureYandexDefaultGoals(
+    counterId: string,
+    oauthToken: string,
+  ): Promise<string[]> {
+    const headers = {
+      Authorization: `OAuth ${oauthToken}`,
+      "Content-Type": "application/json",
+    };
+
+    const createdGoals: string[] = [];
+    const existingIdentifiers = new Set<string>();
+    try {
+      const goalsRes = await fetch(
+        `https://api-metrika.yandex.net/management/v1/counter/${encodeURIComponent(counterId)}/goals`,
+        { headers, signal: AbortSignal.timeout(6000) },
+      );
+      if (goalsRes.ok) {
+        const goalsJson = (await goalsRes.json()) as {
+          goals?: Array<{ conditions?: Array<{ url?: string }> }>;
+        };
+        for (const g of goalsJson.goals || []) {
+          for (const cond of g.conditions || []) {
+            if (cond.url) existingIdentifiers.add(cond.url);
+          }
+        }
+      }
+    } catch {
+      // Продолжаем создание целей
+    }
+
+    for (const goal of YANDEX_DEFAULT_GOALS) {
+      if (existingIdentifiers.has(goal.identifier)) continue;
+      try {
+        const createRes = await fetch(
+          `https://api-metrika.yandex.net/management/v1/counter/${encodeURIComponent(counterId)}/goals`,
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              goal: {
+                name: goal.name,
+                type: "action",
+                conditions: [{ type: "exact", url: goal.identifier }],
+              },
+            }),
+            signal: AbortSignal.timeout(5000),
+          },
+        );
+        if (createRes.ok) {
+          createdGoals.push(goal.identifier);
+        }
+      } catch {
+        // Игнорируем ошибку отдельной цели
+      }
+    }
+
+    return createdGoals;
+  }
+
+  async saveAgencyYandexToken(input: {
+    oauthToken: string;
+    accountLogin?: string | null;
+    userId?: string | null;
+  }): Promise<PlatformOAuthStatus & { countersTotal: number }> {
+    const cleanToken = input.oauthToken.trim();
+    if (!cleanToken) {
+      throw new ValidationError("Укажите OAuth-токен Яндекс Метрики");
+    }
+
+    const { rowsTotal } = await this.fetchYandexCountersByToken(cleanToken, 1);
+    const trimmedLogin = input.accountLogin?.trim() || null;
+    const profile = await this.fetchYandexAccountProfile(cleanToken);
+
+    const status = await upsertAgencyYandexConnection({
+      accessToken: cleanToken,
+      scope: "metrika:read metrika:write",
+      accountLogin: trimmedLogin || profile.login,
+      accountName: profile.name,
+      connectedByUserId: input.userId ?? null,
+    });
+
+    return {
+      ...status,
+      countersTotal: rowsTotal,
+    };
+  }
+
+  async disconnectAgencyYandex(): Promise<void> {
+    await deleteAgencyYandexConnection();
+  }
+
+  async listAgencyYandexCounters(): Promise<YandexCounterOption[]> {
+    const token = await this.getAgencyYandexToken();
+    if (!token) {
+      throw new ValidationError("Агентский аккаунт Яндекс Метрики не подключён на уровне платформы");
+    }
+    const { counters } = await this.fetchYandexCountersByToken(token, 100);
+    return counters;
+  }
+
+  async verifyAgencyCounterAccess(
+    counterId: string,
+    createGoals = false,
+  ): Promise<YandexAgencyCounterVerifyResult> {
+    const cleanCounterId = counterId.trim();
+    if (!cleanCounterId) {
+      throw new ValidationError("Укажите номер счётчика Яндекс Метрики");
+    }
+
+    const token = await this.getAgencyYandexToken();
+    if (!token) {
+      throw new ValidationError(
+        "Агентский аккаунт Яндекс Метрики не подключён в настройках платформы",
+      );
+    }
+
+    const statusInfo = await this.getAgencyYandexStatus();
+    const loginHint = statusInfo.accountLogin
+      ? `аккаунту ${statusInfo.accountLogin}`
+      : "агентскому аккаунту GETVOXLY";
+
+    const res = await fetch(
+      `https://api-metrika.yandex.net/management/v1/counter/${encodeURIComponent(cleanCounterId)}`,
+      {
+        headers: { Authorization: `OAuth ${token}` },
+        signal: AbortSignal.timeout(8000),
+      },
+    );
+
+    if (!res.ok) {
+      if (res.status === 401 || res.status === 403 || res.status === 404) {
+        throw new ValidationError(
+          `Нет доступа к счётчику №${cleanCounterId}. Выдайте гостевой доступ с правами «Редактирование» ${loginHint} в настройках Яндекс Метрики.`,
+        );
+      }
+      const txt = await res.text();
+      throw new ValidationError(`Яндекс Метрика API (${res.status}): ${txt.slice(0, 150)}`);
+    }
+
+    const json = (await res.json()) as {
+      counter?: {
+        id?: number;
+        name?: string;
+        site?: string;
+        permission?: string;
+      };
+    };
+
+    const counter = json.counter;
+    const permission = counter?.permission || "view";
+    const canWrite = permission === "own" || permission === "edit";
+
+    let createdGoals: string[] = [];
+    if (canWrite && createGoals) {
+      createdGoals = await this.ensureYandexDefaultGoals(cleanCounterId, token);
+    }
+
+    return {
+      counterId: String(counter?.id ?? cleanCounterId),
+      name: counter?.name || `Счётчик ${cleanCounterId}`,
+      site: counter?.site || "",
+      permission,
+      canWrite,
+      createdGoals,
+      warning: canWrite
+        ? null
+        : `Выдан доступ «Только просмотр» (${permission}). Для загрузки офлайн-конверсий и создания целей нужны права «Редактирование» для ${loginHint}.`,
+    };
+  }
+
+  async listYandexCounters(tenantId: string, sessionId: string): Promise<YandexCounterOption[]> {
+    const session = await this.loadOAuthSession(tenantId, "yandex", sessionId);
+    const { counters } = await this.fetchYandexCountersByToken(session.accessToken, 100);
+    return counters;
   }
 
   async connectYandexCounter(
@@ -587,59 +889,10 @@ export class AnalyticsOAuthService {
     createdGoals: string[];
   }> {
     const session = await this.loadOAuthSession(tenantId, "yandex", sessionId);
-    const headers = {
-      Authorization: `OAuth ${session.accessToken}`,
-      "Content-Type": "application/json",
-    };
-
-    const createdGoals: string[] = [];
-    if (input.createGoals !== false) {
-      const existingIdentifiers = new Set<string>();
-      try {
-        const goalsRes = await fetch(
-          `https://api-metrika.yandex.net/management/v1/counter/${encodeURIComponent(input.counterId)}/goals`,
-          { headers, signal: AbortSignal.timeout(6000) },
-        );
-        if (goalsRes.ok) {
-          const goalsJson = (await goalsRes.json()) as {
-            goals?: Array<{ conditions?: Array<{ url?: string }> }>;
-          };
-          for (const g of goalsJson.goals || []) {
-            for (const cond of g.conditions || []) {
-              if (cond.url) existingIdentifiers.add(cond.url);
-            }
-          }
-        }
-      } catch {
-        // Продолжаем создание целей
-      }
-
-      for (const goal of YANDEX_DEFAULT_GOALS) {
-        if (existingIdentifiers.has(goal.identifier)) continue;
-        try {
-          const createRes = await fetch(
-            `https://api-metrika.yandex.net/management/v1/counter/${encodeURIComponent(input.counterId)}/goals`,
-            {
-              method: "POST",
-              headers,
-              body: JSON.stringify({
-                goal: {
-                  name: goal.name,
-                  type: "action",
-                  conditions: [{ type: "exact", url: goal.identifier }],
-                },
-              }),
-              signal: AbortSignal.timeout(5000),
-            },
-          );
-          if (createRes.ok) {
-            createdGoals.push(goal.identifier);
-          }
-        } catch {
-          // Игнорируем ошибку отдельной цели
-        }
-      }
-    }
+    const createdGoals =
+      input.createGoals !== false
+        ? await this.ensureYandexDefaultGoals(input.counterId, session.accessToken)
+        : [];
 
     const integration = await analyticsIntegrationsService.createIntegration(tenantId, {
       provider: "yandex",
@@ -647,6 +900,7 @@ export class AnalyticsOAuthService {
       siteName: input.siteName,
       siteUrl: input.siteUrl || null,
       counterId: input.counterId,
+      authMode: "custom_token",
       isActive: true,
       credentials: { oauthToken: session.accessToken },
       config: { counterId: input.counterId },

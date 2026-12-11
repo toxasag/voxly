@@ -30,12 +30,14 @@ import {
   useSearchEquipmentBySerial,
   type CreateBatchRepairPayload,
   type EquipmentIntakeItem,
+  type EquipmentSearchSerialResultDTO,
   type ServiceDictionariesDTO,
 } from "@/lib/api/use-repairs";
 import { Sheet, SheetHeader, SheetContent } from "@/components/ui/sheet";
 import { ConfirmDialog } from "@/components/shared/ConfirmDialog";
 import { toast } from "sonner";
 import type { RepairTicket } from "@/lib/repairs/repairs.types";
+import { formatPhone } from "@/lib/utils/phone";
 import { RepairClientSection } from "./RepairClientSection";
 import { DictionarySelectField } from "./DictionarySelectField";
 import { EquipmentRepairHistorySheet } from "./EquipmentRepairHistorySheet";
@@ -53,6 +55,8 @@ export interface EquipmentCardItem {
   malfunctions: string[];
   defect_description: string;
   estimated_cost: number;
+  warranty_days: number;
+  is_warranty_repair: boolean;
 }
 
 function createEmptyEquipment(): EquipmentCardItem {
@@ -71,6 +75,8 @@ function createEmptyEquipment(): EquipmentCardItem {
     malfunctions: [],
     defect_description: "",
     estimated_cost: 0,
+    warranty_days: 30,
+    is_warranty_repair: false,
   };
 }
 
@@ -107,6 +113,8 @@ function serializeIntakeSnapshot(
       malfunctions: eq.malfunctions,
       defect_description: eq.defect_description.trim(),
       estimated_cost: Number(eq.estimated_cost || 0),
+      warranty_days: Number(eq.warranty_days ?? 30),
+      is_warranty_repair: Boolean(eq.is_warranty_repair),
     })),
     photoCount,
   });
@@ -121,6 +129,7 @@ interface EquipmentCardProps {
   onChange: (updated: EquipmentCardItem) => void;
   dictionaries: ServiceDictionariesDTO;
   onOpenHistory: (serial: string) => void;
+  onCustomerFound?: (customer: NonNullable<EquipmentSearchSerialResultDTO["customer"]>, serial: string) => void;
   errors?: Record<string, string>;
 }
 
@@ -133,10 +142,12 @@ function EquipmentCard({
   onChange,
   dictionaries,
   onOpenHistory,
+  onCustomerFound,
   errors = {},
 }: EquipmentCardProps) {
   // Интеллектуальный поиск оборудования по серийному номеру с дебаунсом 300мс
   const [debouncedSerial, setDebouncedSerial] = useState(item.equipment_serial);
+  const lastAppliedCustomerSerialRef = useRef<string>("");
 
   useEffect(() => {
     const handler = setTimeout(() => {
@@ -168,13 +179,31 @@ function EquipmentCard({
     }
   }, [searchResult, item, onChange]);
 
+  // Автоподстановка последнего клиента при нахождении устройства по серийному номеру
+  useEffect(() => {
+    if (debouncedSerial.length < 3) {
+      lastAppliedCustomerSerialRef.current = "";
+      return;
+    }
+    if (
+      searchResult?.found &&
+      searchResult.customer &&
+      lastAppliedCustomerSerialRef.current !== debouncedSerial
+    ) {
+      lastAppliedCustomerSerialRef.current = debouncedSerial;
+      onCustomerFound?.(searchResult.customer, debouncedSerial);
+    }
+  }, [debouncedSerial, searchResult, onCustomerFound]);
+
   // Находим id выбранного бренда для каскадной фильтрации моделей
   const selectedBrandId = useMemo(() => {
     if (!item.equipment_brand) return undefined;
-    const found = dictionaries.brands.find(
-      (b) => b.name.toLowerCase() === item.equipment_brand.trim().toLowerCase(),
-    );
-    return found?.id;
+    const target = item.equipment_brand.trim().toLowerCase();
+    const found = dictionaries.brands.find((b) => {
+      const label = typeof b === "string" ? b : b?.name ?? "";
+      return label.trim().toLowerCase() === target;
+    });
+    return typeof found === "object" && found !== null ? found.id : undefined;
   }, [dictionaries.brands, item.equipment_brand]);
 
   return (
@@ -363,9 +392,63 @@ function EquipmentCard({
             className="w-full rounded-lg border border-[#e5e5e5] bg-white py-2 px-3 text-xs text-[#111111] placeholder:text-slate-400 resize-none focus:border-[#4a38f5] focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/20"
           />
         </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-1 border-t border-[#f0f0f0]">
+          <button
+            type="button"
+            role="switch"
+            aria-checked={item.is_warranty_repair}
+            onClick={() => onChange({ ...item, is_warranty_repair: !item.is_warranty_repair })}
+            className="inline-flex items-center gap-2 text-xs text-[#111111] cursor-pointer select-none"
+          >
+            <span
+              className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full border transition-colors duration-150 ${
+                item.is_warranty_repair
+                  ? "border-[#4a38f5] bg-[#4a38f5]"
+                  : "border-[#d0d0d0] bg-[#e5e5e5]"
+              }`}
+            >
+              <span
+                className={`inline-block h-3 w-3 rounded-full bg-white shadow-2xs transition-transform duration-150 ${
+                  item.is_warranty_repair ? "translate-x-3.5" : "translate-x-0.5"
+                }`}
+              />
+            </span>
+            <span>Гарантийный ремонт</span>
+          </button>
+
+          <div className="inline-flex items-center gap-2">
+            <label className="text-xs text-[#666666]">Гарантия, дн.:</label>
+            <input
+              type="number"
+              min={0}
+              max={3650}
+              value={item.warranty_days}
+              onChange={(e) => {
+                const parsed = parseInt(e.target.value, 10);
+                onChange({
+                  ...item,
+                  warranty_days: Number.isFinite(parsed) && parsed >= 0 ? Math.min(parsed, 3650) : 0,
+                });
+              }}
+              className="h-7 w-20 rounded-[8px] border border-[#e5e5e5] bg-white px-2 text-xs font-mono tabular-nums text-[#111111] focus:border-[#4a38f5] focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/20"
+            />
+          </div>
+        </div>
       </div>
     </fieldset>
   );
+}
+
+export interface InitialRepairEquipment {
+  type: string;
+  brand: string;
+  model: string;
+  serial: string;
+  customerId?: string;
+  customerName?: string;
+  customerPhone?: string;
+  isWarrantyRepair?: boolean;
 }
 
 export interface RepairIntakeModalProps {
@@ -375,6 +458,7 @@ export interface RepairIntakeModalProps {
   onSubmit: (payload: CreateRepairPayload & { equipments?: EquipmentIntakeItem[] }, photos: File[]) => void | Promise<void>;
   initialCustomerId?: string;
   initialDealId?: string | null;
+  initialEquipment?: InitialRepairEquipment | null;
   copyFromTicket?: RepairTicket | null;
   isSubmitting?: boolean;
 }
@@ -385,6 +469,7 @@ export function RepairIntakeModal({
   onSubmit,
   initialCustomerId,
   initialDealId,
+  initialEquipment,
   copyFromTicket,
   isSubmitting = false,
 }: RepairIntakeModalProps) {
@@ -518,7 +603,15 @@ export function RepairIntakeModal({
     if (open) {
       appliedDealIdRef.current = null;
       form.reset();
-      const initialEquipments = [createEmptyEquipment()];
+      const firstCard = createEmptyEquipment();
+      if (!copyFromTicket && initialEquipment) {
+        firstCard.equipment_type = initialEquipment.type || "";
+        firstCard.equipment_brand = initialEquipment.brand || "";
+        firstCard.equipment_model = initialEquipment.model || "";
+        firstCard.equipment_serial = initialEquipment.serial || "";
+        firstCard.is_warranty_repair = Boolean(initialEquipment.isWarrantyRepair);
+      }
+      const initialEquipments = [firstCard];
       setEquipments(initialEquipments);
       setEquipmentErrors({});
       setPhotos([]);
@@ -583,6 +676,16 @@ export function RepairIntakeModal({
         if (copyFromTicket.additional_contacts && copyFromTicket.additional_contacts.length > 0) {
           form.setValue("additional_contacts", copyFromTicket.additional_contacts, { shouldValidate: true });
         }
+      } else if (initialEquipment) {
+        if (initialEquipment.customerId) {
+          form.setValue("customer_id", initialEquipment.customerId, { shouldValidate: true });
+        }
+        if (initialEquipment.customerName) {
+          form.setValue("customer_name", initialEquipment.customerName, { shouldValidate: true });
+        }
+        if (initialEquipment.customerPhone) {
+          form.setValue("customer_phone", initialEquipment.customerPhone, { shouldValidate: true });
+        }
       }
 
       if (initialCustomerId) {
@@ -605,7 +708,7 @@ export function RepairIntakeModal({
     // teamMembers и currentUser намеренно исключены: автовыбор мастера работает в отдельном эффекте,
     // а повторный form.reset() стирал бы введённые пользователем данные.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, form, copyFromTicket, initialCustomerId, initialDealId]);
+  }, [open, form, copyFromTicket, initialCustomerId, initialDealId, initialEquipment]);
 
   // Автозаполнение клиента и компании из сделки после её загрузки (без сброса формы)
   useEffect(() => {
@@ -711,6 +814,8 @@ export function RepairIntakeModal({
         malfunctions: [...source.malfunctions],
         defect_description: source.defect_description,
         estimated_cost: source.estimated_cost,
+        warranty_days: source.warranty_days,
+        is_warranty_repair: source.is_warranty_repair,
       };
       const updated = [...prev];
       updated.splice(idx + 1, 0, copy);
@@ -760,6 +865,53 @@ export function RepairIntakeModal({
 
   const serialHistorySearch = useSearchEquipmentBySerial(historySerial);
 
+  const handleSerialCustomerFound = useCallback(
+    (customer: NonNullable<EquipmentSearchSerialResultDTO["customer"]>) => {
+      const currentId = form.getValues("customer_id")?.trim() ?? "";
+      const currentName = form.getValues("customer_name")?.trim() ?? "";
+      const currentPhoneDigits = (form.getValues("customer_phone") ?? "").replace(/\D/g, "");
+
+      // Не перезаписываем клиента, если он уже выбран или введён вручную
+      if (currentId || currentName || currentPhoneDigits.length >= 6) {
+        return;
+      }
+
+      if (customer.id) {
+        form.setValue("customer_id", customer.id, { shouldDirty: true });
+      }
+      if (customer.name?.trim()) {
+        form.setValue("customer_name", customer.name.trim(), { shouldValidate: true, shouldDirty: true });
+      }
+      if (customer.phone?.trim()) {
+        form.setValue("customer_phone", formatPhone(customer.phone), { shouldValidate: true, shouldDirty: true });
+      }
+      if (customer.email?.trim() && !form.getValues("customer_email")?.trim()) {
+        form.setValue("customer_email", customer.email.trim(), { shouldDirty: true });
+      }
+      if (customer.company && !form.getValues("company_name")?.trim()) {
+        form.setValue("is_company", true, { shouldValidate: true, shouldDirty: true });
+        form.setValue("company_id", customer.company.id, { shouldDirty: true });
+        form.setValue("company_name", customer.company.name, { shouldValidate: true, shouldDirty: true });
+        if (customer.company.inn) {
+          form.setValue("company_inn", customer.company.inn, { shouldDirty: true });
+        }
+        if (customer.company.ogrn) {
+          form.setValue("company_ogrn", customer.company.ogrn, { shouldDirty: true });
+        }
+        if (customer.company.bik) {
+          form.setValue("company_bik", customer.company.bik, { shouldDirty: true });
+        }
+        if (customer.company.accountNumber) {
+          form.setValue("company_account_number", customer.company.accountNumber, { shouldDirty: true });
+        }
+        if (customer.company.legalAddress) {
+          form.setValue("company_legal_address", customer.company.legalAddress, { shouldDirty: true });
+        }
+      }
+    },
+    [form],
+  );
+
   const handleSubmit = useCallback(
     async (e?: React.FormEvent) => {
       if (e) {
@@ -800,6 +952,8 @@ export function RepairIntakeModal({
       form.setValue("defect_description", firstEq.defect_description);
       form.setValue("appearance", firstEq.appearance);
       form.setValue("estimated_cost", firstEq.estimated_cost);
+      form.setValue("warranty_days", firstEq.warranty_days);
+      form.setValue("is_warranty_repair", firstEq.is_warranty_repair);
 
       // 3. Валидация карточек оборудования
       const newErrors: Record<string, Record<string, string>> = {};
@@ -900,6 +1054,8 @@ export function RepairIntakeModal({
         malfunctions: eq.malfunctions,
         defect_photos: photoPreviews,
         estimated_cost: eq.estimated_cost,
+        warranty_days: eq.warranty_days,
+        is_warranty_repair: eq.is_warranty_repair,
       }));
 
       const finalPayload: CreateRepairPayload & { equipments?: EquipmentIntakeItem[] } = {
@@ -916,6 +1072,8 @@ export function RepairIntakeModal({
         defect_description: firstEq.defect_description,
         malfunctions: firstEq.malfunctions,
         defect_photos: photoPreviews,
+        warranty_days: firstEq.warranty_days,
+        is_warranty_repair: firstEq.is_warranty_repair,
         equipments: batchEquipments,
       };
 
@@ -981,6 +1139,7 @@ export function RepairIntakeModal({
                       setHistorySerial(serial);
                       setIsHistorySheetOpen(true);
                     }}
+                    onCustomerFound={handleSerialCustomerFound}
                     errors={equipmentErrors[eq.id]}
                   />
                 ))}
@@ -1133,6 +1292,7 @@ export function RepairIntakeModal({
         }}
         equipment={serialHistorySearch.data?.equipment ?? null}
         history={serialHistorySearch.data?.history ?? []}
+        isLoading={serialHistorySearch.isLoading || serialHistorySearch.isFetching}
       />
 
       {/* Подтверждение выхода при несохранённых данных */}
