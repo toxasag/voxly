@@ -176,6 +176,8 @@ export function useSendTestNotification(): UseMutationResult<
   ApiClientError,
   { id?: string; channel_type?: NotificationChannelType; destination?: string }
 > {
+  const queryClient = useQueryClient();
+
   return useMutation({
     mutationFn: async (payload): Promise<{ ok: boolean; delivered: boolean; message: string }> => {
       const res = await apiClient.post<{ ok: boolean; delivered: boolean; message: string }>(
@@ -183,6 +185,10 @@ export function useSendTestNotification(): UseMutationResult<
         payload,
       );
       return res.data;
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: notificationChannelKeys.list() });
+      void queryClient.invalidateQueries({ queryKey: ["settings", "integrations", "bitrix24"] });
     },
   });
 }

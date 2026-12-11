@@ -11,6 +11,19 @@
 - Внешний домен: https://getvoxly.com / https://vibecode.team-big.ru/.
 - Интеграции: Telegram bot / user api, CRM deals & contacts pipeline.
 
+## 2026-12-11: Фикс таймаута Битрикс24 (60 с), авторетрай и сброс ошибки по кнопке Тест (`bankrotstvo`)
+- **Root Cause (установлено по БД прода и логам `bankrotstvo` / `0d288b40-422e-4b7b-a907-ebc23895d167`):**
+  1. Коробочный Битрикс24 `bankirromsk.ru` отвечает 15–23+ с, из-за чего таймаут `25_000` мс в `bitrix24.service.ts` (`sendLead`) обрывался на сделке `43e75df5` (09.12.2026, `UC_VWN1ZK`) и ряде предыдущих сделок (`2a277198`, `27bfa106` и др.), а цикл `MAX_RETRIES = 3` немедленно повторял `crm.lead.add.json` при `AbortError` (риск дублей).
+  2. В `lead-notification.queue.ts` отправка fallback-письма на email владельца выставляла `delivered = true`, из-за чего сбой Битрикс24 не триггерил повтор BullMQ: `lead_notification_deliveries` фиксировал `sent`, а `deals.lead_notified_at` блокировал повторную обработку.
+  3. Кнопка «Тест» (`notification-channels.service.ts` / `use-notification-channels.ts`) сбрасывала `last_error` только в `tenant_bitrix24_configs`, оставляя `extra_meta.last_error` в `tenant_notification_channels` и не инвалидируя кэш каналов на фронте.
+- **Что изменено:**
+  - `backend/src/modules/integrations/bitrix24/bitrix24.service.ts`: `BITRIX24_SEND_LEAD_TIMEOUT_MS = 60_000` (и `DEFAULT_TIMEOUT_MS = 30_000` для `testConnection`), немедленный `break` при `AbortError` без дублирующего ретрая в том же цикле, обновление текста ошибки на `Таймаут соединения с Битрикс24 (60 с)`, поддержка `preferredChannelId` и фиксация `extra_meta.last_error` в `retryLeadSync`.
+  - `backend/src/modules/crm/leads/lead-notification.queue.ts`: добавлены `scheduleBitrix24Retry()` (отложенная задача `retryBitrix24LeadJob` с `delay: 60_000`, `attempts: 4`, exponential backoff `120_000`) и `processBitrix24Retry()`, ретраящие только экспорт в Битрикс24 без повтора Email/Telegram/WhatsApp.
+  - `backend/src/modules/notifications/notification-channels.service.ts`: при `sendTestNotification` для `bitrix24` с `params.id` обновляется `tenant_notification_channels.extra_meta.last_error` (`null` при успехе, текст ошибки при сбое).
+  - `frontend/src/lib/api/use-notification-channels.ts`: `useSendTestNotification()` инвалидирует `notificationChannelKeys.list()` и `["settings", "integrations", "bitrix24"]`.
+  - `backend/src/tests/bitrix24-connector.test.ts`: добавлены 3 теста (60s + 1 попытка при `AbortError`, сброс `extra_meta.last_error` в `sendTestNotification`, `processBitrix24Retry`).
+- **Верификация:** `backend` `tsc --noEmit` (exit 0), `frontend` `tsc --noEmit` (exit 0), `bitrix24-connector.test.ts`: 25/25 passed, `notification-channels.test.ts`: 5/5 passed, `lead-notification.test.ts`: 15/16 passed (1 несвязанный тест `extractPhoneNumber` для `+375`), `git diff` без `: any` / `@ts-ignore` / `@ts-expect-error`, `git diff --check` чисто.
+
 ## 2026-12-11: Сквозная атрибуция мессенджеров (WA/TG/MAX), фикс кнопки MAX и серверные цели Яндекс.Метрики
 - **Root Cause (установлено по БД и коду `remtoua.getvoxly.ru`):**
   1. `webchat.service.ts` скрывал кнопку MAX при пустой `maxLink` (у `remtoua` в `channel_accounts.credentials` отсутствовал `maxLink`, а числовой `external_id` не даёт валидную веб-ссылку `max.ru/<id>`), плюс предпросмотр в `WebchatAppearanceSettings.tsx` вводил в заблуждение, показывая кнопку при пустом `maxLink`.

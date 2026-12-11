@@ -22,7 +22,8 @@ import {
 } from "./bitrix24.types.js";
 
 export const BITRIX24_SOURCE_ID = "UC_VWN1ZK";
-const DEFAULT_TIMEOUT_MS = 20_000;
+const DEFAULT_TIMEOUT_MS = 30_000;
+export const BITRIX24_SEND_LEAD_TIMEOUT_MS = 60_000;
 
 /**
  * Нормализация строкового идентификатора источника к каноническому LeadSource.
@@ -550,7 +551,7 @@ export class Bitrix24Service {
       let errorMsg: string;
       if (err instanceof Error) {
         if (err.name === "AbortError") {
-          errorMsg = "Таймаут соединения: сервер Битрикс24 не ответил за 20 секунд";
+          errorMsg = "Таймаут соединения: сервер Битрикс24 не ответил за 30 секунд";
         } else {
           const cause = (err as { cause?: { code?: string; message?: string } }).cause;
           const causeCode = cause?.code || "";
@@ -1037,7 +1038,7 @@ export class Bitrix24Service {
 
       for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 25_000);
+        const timeoutId = setTimeout(() => controller.abort(), BITRIX24_SEND_LEAD_TIMEOUT_MS);
 
         try {
           response = await fetch(targetUrl, {
@@ -1071,6 +1072,10 @@ export class Bitrix24Service {
           console.warn(
             `[Bitrix24] Attempt ${attempt}/${MAX_RETRIES} to send lead ${leadData.leadId} to ${targetUrl} failed: ${lastError.message}`,
           );
+          if (lastError.name === "AbortError") {
+            // При таймауте не повторяем crm.lead.add в том же цикле, чтобы не создать дубль лида в Битрикс24
+            break;
+          }
           if (attempt < MAX_RETRIES) {
             await new Promise((resolve) => setTimeout(resolve, attempt * 1000 + Math.floor(Math.random() * 500)));
           }
@@ -1080,7 +1085,7 @@ export class Bitrix24Service {
       if (lastError || !response || !data) {
         let errorMsg = lastError ? lastError.message : "Не удалось связаться с сервером Битрикс24";
         if (lastError && lastError.name === "AbortError") {
-          errorMsg = "Таймаут соединения с Битрикс24 (25 с)";
+          errorMsg = "Таймаут соединения с Битрикс24 (60 с)";
         } else if (errorMsg === "fetch failed") {
           const cause = (lastError as { cause?: { message?: string } })?.cause?.message;
           errorMsg = cause ? `Ошибка сетевого подключения к Битрикс24: ${cause}` : "Сбой сетевого соединения с Битрикс24";
@@ -1212,7 +1217,7 @@ export class Bitrix24Service {
       let errorMsg: string;
       if (err instanceof Error) {
         if (err.name === "AbortError") {
-          errorMsg = "Таймаут соединения (25 с)";
+          errorMsg = "Таймаут соединения с Битрикс24 (60 с)";
         } else {
           const cause = (err as { cause?: { code?: string; message?: string } }).cause;
           const causeMsg = cause?.message || "";
@@ -1353,7 +1358,8 @@ export class Bitrix24Service {
   async retryLeadSync(
     tenantId: string,
     logOrDealId: string,
-  ): Promise<{ success: boolean; leadId?: number | string; error?: string }> {
+    preferredChannelId?: string,
+  ): Promise<{ success: boolean; leadId?: number | string; error?: string; skipped?: boolean }> {
     let targetDealId = logOrDealId;
     let fallbackWidgetId: string | null = null;
     const logRow = await queryOne<{ deal_id: string; widget_id: string | null }>(
@@ -1447,13 +1453,19 @@ export class Bitrix24Service {
     );
 
     if (configuredChannels.length > 0) {
-      let targetChannel = configuredChannels.find((c) => {
-        const meta = c.extra_meta || {};
-        const wids = Array.isArray(meta.selected_widget_ids)
-          ? (meta.selected_widget_ids as string[])
-          : [];
-        return effectiveWidgetId && wids.includes(effectiveWidgetId);
-      });
+      let targetChannel = preferredChannelId
+        ? configuredChannels.find((c) => c.id === preferredChannelId)
+        : undefined;
+
+      if (!targetChannel) {
+        targetChannel = configuredChannels.find((c) => {
+          const meta = c.extra_meta || {};
+          const wids = Array.isArray(meta.selected_widget_ids)
+            ? (meta.selected_widget_ids as string[])
+            : [];
+          return effectiveWidgetId && wids.includes(effectiveWidgetId);
+        });
+      }
 
       if (!targetChannel) {
         targetChannel = configuredChannels.find((c) => {
@@ -1505,6 +1517,21 @@ export class Bitrix24Service {
                   last_lead_id: String(res.leadId),
                   last_sync_at: new Date().toISOString(),
                   last_error: null,
+                }),
+              ],
+            );
+          } catch {}
+        } else if (!res.success && !res.skipped) {
+          try {
+            await query(
+              `UPDATE tenant_notification_channels
+               SET extra_meta = extra_meta || $3::jsonb, updated_at = NOW()
+               WHERE tenant_id = $1 AND id = $2`,
+              [
+                tenantId,
+                targetChannel.id,
+                JSON.stringify({
+                  last_error: res.error || "Ошибка экспорта в Битрикс24",
                 }),
               ],
             );
