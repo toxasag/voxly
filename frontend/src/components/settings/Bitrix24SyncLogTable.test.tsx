@@ -158,4 +158,24 @@ describe("Bitrix24SyncLogTable", () => {
     await user.click(screen.getByRole("button", { name: "Время попытки" }));
     await waitFor(() => expect(lastParams()).toMatchObject({ sortBy: "created_at", sortDir: "desc" }));
   });
+
+  it("marks a failed attempt as resolved when the same deal was sent later", () => {
+    const resolved: Bitrix24SyncLogDTO = {
+      ...SAMPLE_LOGS[1]!,
+      id: "log-failed-resolved",
+      resolved_lead_id: "1018597",
+    };
+    useBitrix24LogsMock.mockReturnValue({
+      data: buildResponse([resolved]),
+      isLoading: false,
+      isFetching: false,
+      refetch: vi.fn(),
+    });
+
+    render(<Bitrix24SyncLogTable />);
+
+    expect(screen.getByText("Попытка не удалась")).toBeDefined();
+    expect(screen.getByText("позже отправлено, Лид #1018597")).toBeDefined();
+    expect(screen.queryByText("Не отправлено")).toBeNull();
+  });
 });
