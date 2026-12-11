@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 import { z } from "zod";
 import { RepairsService } from "./repairs.service.js";
+import { equipmentHistoryService } from "./equipment-history.service.js";
 import { InvoicesService } from "../finance/invoices.service.js";
 import { innLookupService } from "../integrations/inn-lookup.service.js";
 import {
@@ -65,6 +66,46 @@ const dictionaryItemParamsSchema = z.object({
 const serialQuerySchema = z.object({
   serial: z.string().min(1).max(100),
 });
+
+const booleanQueryFlag = z
+  .preprocess((v) => (v === undefined ? undefined : v === "true" || v === "1" || v === true), z.boolean())
+  .optional();
+
+const equipmentHistoryQuerySchema = z.object({
+  search: z.string().max(200).optional(),
+  date_from: z.string().max(40).optional(),
+  date_to: z.string().max(40).optional(),
+  status: z.union([repairStatusSchema, z.literal("all"), z.literal("active"), z.literal("completed")]).optional(),
+  payment_status: repairPaymentStatusSchema.optional(),
+  equipment_type: z.string().max(100).optional(),
+  equipment_brand: z.string().max(100).optional(),
+  master_id: z.string().uuid().optional(),
+  serial_mode: z.enum(["all", "with_serial", "without_serial"]).optional(),
+  only_repeat: booleanQueryFlag,
+  only_warranty: booleanQueryFlag,
+  only_debt: booleanQueryFlag,
+  limit: z.coerce.number().int().positive().max(100).default(25),
+  offset: z.coerce.number().int().nonnegative().default(0),
+  sort_by: z.string().max(64).optional(),
+  sort_dir: sortDirSchema.optional(),
+});
+
+const equipmentUnitHistoryQuerySchema = z.object({
+  equipment_key: z.string().max(300).optional(),
+  serial: z.string().max(100).optional(),
+  limit: z.coerce.number().int().positive().max(200).default(50),
+  offset: z.coerce.number().int().nonnegative().default(0),
+}).refine((data) => Boolean(data.equipment_key?.trim() || data.serial?.trim()), {
+  message: "equipment_key or serial is required",
+});
+
+const equipmentExportQuerySchema = equipmentHistoryQuerySchema.extend({
+  mode: z.enum(["units", "log"]).default("units"),
+});
+
+function canViewEquipmentMargin(request: FastifyRequest): boolean {
+  return request.permissions.has("finance:read") || request.permissions.has("tenant:admin");
+}
 
 const idParamsSchema = z.object({ id: z.string().uuid("id must be a UUID") });
 
@@ -249,6 +290,115 @@ export default async function repairsRoutes(app: FastifyInstance): Promise<void>
     const { serial } = serialQuerySchema.parse(request.query);
     const result = await service.searchEquipmentBySerial(request.tenant_id, serial);
     return reply.send({ data: result });
+  });
+
+  // GET /repairs/equipment/registry — aggregated units by S/N or Client+Brand+Model
+  app.get("/equipment/registry", { onRequest: canRead }, async (request, reply) => {
+    const params = equipmentHistoryQuerySchema.parse(request.query);
+    const includeMargin = canViewEquipmentMargin(request);
+    const result = await equipmentHistoryService.listEquipmentRegistry(
+      request.tenant_id,
+      {
+        search: params.search,
+        dateFrom: params.date_from,
+        dateTo: params.date_to,
+        status: params.status,
+        paymentStatus: params.payment_status,
+        equipmentType: params.equipment_type,
+        equipmentBrand: params.equipment_brand,
+        masterId: params.master_id,
+        serialMode: params.serial_mode,
+        onlyRepeat: params.only_repeat,
+        onlyWarranty: params.only_warranty,
+        onlyDebt: params.only_debt,
+        limit: params.limit,
+        offset: params.offset,
+        sortBy: params.sort_by,
+        sortDir: params.sort_dir,
+      },
+      includeMargin,
+    );
+    return reply.send({ data: result.items, meta: result.meta });
+  });
+
+  // GET /repairs/equipment/log — flat repair log with visit numbers & repeat flags
+  app.get("/equipment/log", { onRequest: canRead }, async (request, reply) => {
+    const params = equipmentHistoryQuerySchema.parse(request.query);
+    const includeMargin = canViewEquipmentMargin(request);
+    const result = await equipmentHistoryService.listEquipmentHistoryLog(
+      request.tenant_id,
+      {
+        search: params.search,
+        dateFrom: params.date_from,
+        dateTo: params.date_to,
+        status: params.status,
+        paymentStatus: params.payment_status,
+        equipmentType: params.equipment_type,
+        equipmentBrand: params.equipment_brand,
+        masterId: params.master_id,
+        serialMode: params.serial_mode,
+        onlyRepeat: params.only_repeat,
+        onlyWarranty: params.only_warranty,
+        onlyDebt: params.only_debt,
+        limit: params.limit,
+        offset: params.offset,
+        sortBy: params.sort_by,
+        sortDir: params.sort_dir,
+      },
+      includeMargin,
+    );
+    return reply.send({ data: result.items, meta: result.meta });
+  });
+
+  // GET /repairs/equipment/unit-history — full unit passport & visits by equipment_key or serial
+  app.get("/equipment/unit-history", { onRequest: canRead }, async (request, reply) => {
+    const params = equipmentUnitHistoryQuerySchema.parse(request.query);
+    const includeMargin = canViewEquipmentMargin(request);
+    const result = await equipmentHistoryService.getEquipmentUnitHistory(
+      request.tenant_id,
+      {
+        equipmentKey: params.equipment_key,
+        serial: params.serial,
+        limit: params.limit,
+        offset: params.offset,
+      },
+      includeMargin,
+    );
+    return reply.send({ data: result });
+  });
+
+  // GET /repairs/equipment/export — CSV export for units registry or repair log
+  app.get("/equipment/export", { onRequest: canRead }, async (request, reply) => {
+    const params = equipmentExportQuerySchema.parse(request.query);
+    const includeMargin = canViewEquipmentMargin(request);
+    const csv = await equipmentHistoryService.exportEquipmentHistoryCsv(
+      request.tenant_id,
+      params.mode,
+      {
+        search: params.search,
+        dateFrom: params.date_from,
+        dateTo: params.date_to,
+        status: params.status,
+        paymentStatus: params.payment_status,
+        equipmentType: params.equipment_type,
+        equipmentBrand: params.equipment_brand,
+        masterId: params.master_id,
+        serialMode: params.serial_mode,
+        onlyRepeat: params.only_repeat,
+        onlyWarranty: params.only_warranty,
+        onlyDebt: params.only_debt,
+        limit: 2000,
+        offset: 0,
+        sortBy: params.sort_by,
+        sortDir: params.sort_dir,
+      },
+      includeMargin,
+    );
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    return reply
+      .header("Content-Type", "text/csv; charset=utf-8")
+      .header("Content-Disposition", `attachment; filename="equipment-history-${params.mode}-${dateStamp}.csv"`)
+      .send(csv);
   });
 
   // GET /repairs/catalog/services — catalog of repair services

@@ -17,6 +17,7 @@ import {
   Globe,
   Boxes,
   PackagePlus,
+  History,
   type LucideIcon,
 } from "lucide-react";
 
@@ -89,6 +90,14 @@ export const MODULE_NAV: NavItem[] = [
     label: MODULE_REGISTRY.service_center.label,
     href: MODULE_REGISTRY.service_center.href,
     icon: MODULE_REGISTRY.service_center.icon,
+    always: false,
+    moduleSlug: MODULE_REGISTRY.service_center.slug,
+    permission: MODULE_REGISTRY.service_center.permission,
+  },
+  {
+    label: "История оборудования",
+    href: "/repairs/history",
+    icon: History,
     always: false,
     moduleSlug: MODULE_REGISTRY.service_center.slug,
     permission: MODULE_REGISTRY.service_center.permission,

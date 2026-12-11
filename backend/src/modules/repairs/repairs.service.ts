@@ -88,6 +88,7 @@ const ORDER_COLUMNS = `
   equipment_type, equipment_brand, equipment_model, equipment_serial,
   package_contents, package_contents_items, appearance, defect_description, malfunctions, defect_photos,
   additional_contacts, status, payment_status, priority, master_id, master_name, estimated_cost, final_cost,
+  warranty_days, is_warranty_repair,
   notes, diagnostics, received_at, completed_at, delivered_at, created_at, updated_at
 `;
 
@@ -584,6 +585,7 @@ export class RepairsService {
            ro.estimated_cost
          ) AS estimated_cost,
          ro.final_cost,
+         ro.warranty_days, ro.is_warranty_repair,
          ro.notes, ro.diagnostics, ro.received_at, ro.completed_at, ro.delivered_at, ro.created_at, ro.updated_at,
          d.title AS deal_title,
          d.budget AS deal_budget,
@@ -710,6 +712,7 @@ export class RepairsService {
            ro.estimated_cost
          ) AS estimated_cost,
          ro.final_cost,
+         ro.warranty_days, ro.is_warranty_repair,
          ro.notes, ro.diagnostics, ro.received_at, ro.completed_at, ro.delivered_at, ro.created_at, ro.updated_at,
          d.title AS deal_title,
          d.budget AS deal_budget,
@@ -1154,9 +1157,9 @@ export class RepairsService {
            (tenant_id, ticket_number, deal_id, customer_id, customer_name, customer_phone,
             equipment_type, equipment_brand, equipment_model, equipment_serial,
             package_contents, package_contents_items, appearance, defect_description, malfunctions, defect_photos,
-            additional_contacts, status, payment_status, priority, master_id, master_name, estimated_cost, notes)
+            additional_contacts, status, payment_status, priority, master_id, master_name, estimated_cost, warranty_days, is_warranty_repair, notes)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
-                 $17, 'intake', $18, $19, $20, $21, $22, $23)
+                 $17, 'intake', $18, $19, $20, $21, $22, $23, $24, $25)
          RETURNING ${ORDER_COLUMNS}`,
         [
           tenantId,
@@ -1181,6 +1184,8 @@ export class RepairsService {
           masterId,
           masterName,
           payload.estimated_cost,
+          payload.warranty_days ?? 30,
+          payload.is_warranty_repair ?? false,
           payload.notes ?? "",
         ],
       );
@@ -1482,13 +1487,13 @@ export class RepairsService {
              tenant_id, ticket_number, deal_id, customer_id, customer_name, customer_phone,
              equipment_type, equipment_brand, equipment_model, equipment_serial,
              package_contents, package_contents_items, appearance, defect_description, malfunctions,
-             defect_photos, status, payment_status, priority, master_id, master_name, estimated_cost, notes, additional_contacts, received_at
+             defect_photos, status, payment_status, priority, master_id, master_name, estimated_cost, warranty_days, is_warranty_repair, notes, additional_contacts, received_at
            )
            VALUES (
              $1, $2, $3, $4, $5, $6,
              $7, $8, $9, $10,
              $11, $12, $13, $14, $15,
-             $16, 'intake', $17, $18, $19, $20, $21, $22, $23, now()
+             $16, 'intake', $17, $18, $19, $20, $21, $22, $23, $24, $25, now()
            )
            RETURNING ${ORDER_COLUMNS}`,
           [
@@ -1513,6 +1518,8 @@ export class RepairsService {
             itemMasterId,
             itemMasterName,
             eq.estimated_cost ?? 0,
+            eq.warranty_days ?? 30,
+            eq.is_warranty_repair ?? false,
             payload.notes ?? "",
             additionalContactsJson,
           ],
@@ -1722,6 +1729,8 @@ export class RepairsService {
     }
     if (payload.estimated_cost !== undefined) push("estimated_cost", payload.estimated_cost);
     if (payload.final_cost !== undefined) push("final_cost", payload.final_cost);
+    if (payload.warranty_days !== undefined) push("warranty_days", payload.warranty_days);
+    if (payload.is_warranty_repair !== undefined) push("is_warranty_repair", payload.is_warranty_repair);
     if (payload.payment_status !== undefined) push("payment_status", payload.payment_status);
     if (payload.notes !== undefined) push("notes", payload.notes);
 
@@ -4056,6 +4065,8 @@ export class RepairsService {
         malfunctions: string[] | null;
         status: string;
         payment_status: string | null;
+        warranty_days?: number | null;
+        is_warranty_repair?: boolean | null;
         master_name: string;
         estimated_cost: number | string;
         final_cost: number | string | null;
@@ -4105,7 +4116,7 @@ export class RepairsService {
            c.legal_address AS company_legal_address,
            ro.equipment_type, ro.equipment_brand, ro.equipment_model, ro.equipment_serial,
            ro.package_contents, ro.package_contents_items, ro.defect_description, ro.malfunctions,
-           ro.status, ro.payment_status, ro.master_name, ro.estimated_cost, ro.final_cost,
+           ro.status, ro.payment_status, ro.warranty_days, ro.is_warranty_repair, ro.master_name, ro.estimated_cost, ro.final_cost,
            ro.notes, ro.diagnostics,
            ro.received_at, ro.completed_at, ro.delivered_at,
            COALESCE(
@@ -4157,7 +4168,7 @@ export class RepairsService {
            AND lower(btrim(ro.equipment_serial)) = lower($2)
            AND ro.deleted_at IS NULL
          ORDER BY ro.received_at DESC
-         LIMIT 20`,
+         LIMIT 50`,
         [tenantId, trimmedSerial],
       );
 
@@ -4227,6 +4238,8 @@ export class RepairsService {
           deliveredAt: r.delivered_at ? (r.delivered_at instanceof Date ? r.delivered_at.toISOString() : String(r.delivered_at)) : null,
           status: r.status,
           paymentStatus: (r.payment_status as RepairPaymentStatus) || (r.status === "issued" ? "paid" : "unpaid"),
+          warrantyDays: r.warranty_days != null ? Number(r.warranty_days) : 30,
+          isWarrantyRepair: Boolean(r.is_warranty_repair ?? false),
           defectDescription: r.defect_description,
           malfunctions: Array.isArray(r.malfunctions) ? r.malfunctions : [],
           estimatedCost: typeof r.estimated_cost === "number" ? r.estimated_cost : (parseFloat(String(r.estimated_cost || 0)) || 0),

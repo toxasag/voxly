@@ -132,6 +132,8 @@ export const createRepairSchema = z.object({
   master_id: optionalUuid,
   master_name: z.string().max(200).optional().or(z.literal("")),
   estimated_cost: z.number().nonnegative("Estimated cost cannot be negative").default(0),
+  warranty_days: z.coerce.number().int().min(0).max(3650).optional(),
+  is_warranty_repair: z.boolean().optional(),
   notes: z.string().max(4000).optional().or(z.literal("")),
 }).superRefine((data, ctx) => {
   const isCompany = Boolean(
@@ -164,6 +166,8 @@ export const equipmentIntakeItemSchema = z.object({
   malfunctions: z.array(z.string()).optional(),
   defect_photos: z.array(z.string()).optional(),
   estimated_cost: z.number().nonnegative().default(0),
+  warranty_days: z.coerce.number().int().min(0).max(3650).optional(),
+  is_warranty_repair: z.boolean().optional(),
   priority: repairPrioritySchema.default("normal"),
   master_id: z.string().uuid("master_id must be a UUID").optional().or(z.literal("")),
   master_name: z.string().optional().or(z.literal("")),
@@ -254,6 +258,8 @@ export const updateRepairSchema = z.object({
   master_name: z.string().max(200).optional().or(z.literal("")),
   estimated_cost: z.number().nonnegative().optional(),
   final_cost: z.number().nonnegative().optional(),
+  warranty_days: z.coerce.number().int().min(0).max(3650).optional(),
+  is_warranty_repair: z.boolean().optional(),
   notes: z.string().max(4000).optional().or(z.literal("")),
 });
 
@@ -436,6 +442,8 @@ export interface RepairOrderRow {
   master_name: string;
   estimated_cost: string;
   final_cost: string | null;
+  warranty_days?: number | string | null;
+  is_warranty_repair?: boolean | null;
   notes: string;
   diagnostics: DiagnosticsData | null;
   received_at: Date | string;
@@ -630,6 +638,8 @@ export interface RepairOrderDTO {
   masterName: string;
   estimatedCost: number;
   finalCost: number | null;
+  warrantyDays: number;
+  isWarrantyRepair: boolean;
   notes: string;
   diagnostics: DiagnosticsData | null;
   receivedAt: string;
@@ -695,6 +705,8 @@ export function toRepairOrderDTO(row: RepairOrderRow): RepairOrderDTO {
     masterName: row.master_name,
     estimatedCost: Number(row.estimated_cost),
     finalCost: row.final_cost === null ? null : Number(row.final_cost),
+    warrantyDays: row.warranty_days != null ? Number(row.warranty_days) : 30,
+    isWarrantyRepair: Boolean(row.is_warranty_repair ?? false),
     notes: row.notes,
     diagnostics: row.diagnostics,
     receivedAt: toIso(row.received_at),
@@ -907,21 +919,168 @@ export interface EquipmentHistoryItemDTO {
   customerName?: string;
   customerPhone?: string;
   customerCompanyName?: string | null;
+  equipmentType?: string;
+  equipmentBrand?: string;
+  equipmentModel?: string;
+  equipmentSerial?: string;
   receivedAt: string;
   completedAt: string | null;
   deliveredAt: string | null;
   status: string;
   paymentStatus?: RepairPaymentStatus | string;
+  warrantyDays?: number;
+  isWarrantyRepair?: boolean;
   defectDescription: string;
   malfunctions: string[];
   estimatedCost: number;
   finalCost: number | null;
+  worksTotal?: number;
+  partsRetailTotal?: number;
+  effectiveTotal?: number;
+  paidAmount?: number;
+  unpaidAmount?: number;
+  partsCostTotal?: number;
+  margin?: number;
+  marginPercent?: number;
+  visitNumber?: number;
+  daysSincePreviousDelivery?: number | null;
+  isRepeatWithinWarranty?: boolean;
+  repairDurationDays?: number | null;
   masterName: string;
   orderNotes?: string;
   diagnostics?: DiagnosticsData | null;
   works?: EquipmentHistoryWorkDTO[];
   parts?: EquipmentHistoryPartDTO[];
   notes?: EquipmentHistoryNoteDTO[];
+}
+
+export type EquipmentGroupKind = "serial" | "client_model";
+
+export interface EquipmentRegistryUnitDTO {
+  equipmentKey: string;
+  groupKind: EquipmentGroupKind;
+  equipmentType: string;
+  equipmentBrand: string;
+  equipmentModel: string;
+  equipmentSerial: string;
+  visitsCount: number;
+  issuedVisitsCount: number;
+  activeVisitsCount: number;
+  rejectedVisitsCount: number;
+  warrantyRepairsCount: number;
+  repeatWithinWarrantyCount: number;
+  firstReceivedAt: string;
+  lastReceivedAt: string;
+  lastDeliveredAt: string | null;
+  lastOrderId: string;
+  lastTicketNumber: string;
+  lastStatus: string;
+  lastPaymentStatus: string;
+  lastDefectDescription: string;
+  lastMalfunctions: string[];
+  lastWorksSummary: string;
+  lastMasterName: string;
+  daysSincePreviousDelivery: number | null;
+  activeWarrantyUntil: string | null;
+  isUnderWarranty: boolean;
+  customerId: string | null;
+  customerName: string;
+  customerPhone: string;
+  customerCompanyName: string | null;
+  ownersCount: number;
+  previousOwners: string[];
+  worksTotal: number;
+  partsRetailTotal: number;
+  ltvTotal: number;
+  paidTotal: number;
+  unpaidTotal: number;
+  avgRepairDays: number | null;
+  partsCostTotal?: number;
+  margin?: number;
+  marginPercent?: number;
+}
+
+export interface EquipmentHistoryLogItemDTO extends EquipmentHistoryItemDTO {
+  equipmentKey: string;
+  groupKind: EquipmentGroupKind;
+  equipmentType: string;
+  equipmentBrand: string;
+  equipmentModel: string;
+  equipmentSerial: string;
+  worksCount: number;
+  partsCount: number;
+  worksSummary: string;
+  partsSummary: string;
+}
+
+export interface EquipmentHistoryKpiMetaDTO {
+  total: number;
+  limit: number;
+  offset: number;
+  uniqueUnitsCount: number;
+  unitsWithRepeatsCount: number;
+  totalRepairsCount: number;
+  issuedRepairsCount: number;
+  activeRepairsCount: number;
+  repeatWarrantyCount: number;
+  totalLtv: number;
+  totalWorks: number;
+  totalPartsRetail: number;
+  totalPaid: number;
+  totalUnpaid: number;
+  avgRepairDays: number | null;
+  avgCheck: number;
+  canViewMargin: boolean;
+}
+
+export interface EquipmentUnitHistorySummaryDTO {
+  visitsCount: number;
+  repeatWarrantyCount: number;
+  warrantyRepairsCount: number;
+  ltvTotal: number;
+  worksTotal: number;
+  partsRetailTotal: number;
+  paidTotal: number;
+  unpaidTotal: number;
+  avgRepairDays: number | null;
+  activeWarrantyUntil: string | null;
+  isUnderWarranty: boolean;
+  partsCostTotal?: number;
+  margin?: number;
+  marginPercent?: number;
+}
+
+export interface EquipmentUnitHistoryResultDTO {
+  found: boolean;
+  equipmentKey: string;
+  groupKind: EquipmentGroupKind;
+  equipment: {
+    type: string;
+    brand: string;
+    model: string;
+    serial: string;
+    packageContents: string[];
+  } | null;
+  customer: {
+    id: string;
+    name: string;
+    phone: string;
+    email?: string | null;
+    company?: {
+      id: string;
+      name: string;
+      inn: string;
+      ogrn: string;
+      bik: string;
+      accountNumber: string;
+      legalAddress: string;
+    } | null;
+  } | null;
+  ownersCount: number;
+  previousOwners: string[];
+  summary: EquipmentUnitHistorySummaryDTO;
+  historyCount: number;
+  history: EquipmentHistoryItemDTO[];
 }
 
 export interface EquipmentSearchSerialResultDTO {
