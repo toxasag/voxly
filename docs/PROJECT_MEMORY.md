@@ -11,6 +11,21 @@
 - Внешний домен: https://getvoxly.com / https://vibecode.team-big.ru/.
 - Интеграции: Telegram bot / user api, CRM deals & contacts pipeline.
 
+## 2026-12-11: Аудит отправок `bankrotstvo` в Битрикс24 и переработка окна журнала (`Bitrix24SyncLogTable`)
+- **Аудит БД прода (`0d288b40-422e-4b7b-a907-ebc23895d167`, read-only):**
+  - Всего активных сделок: **219** (с контактами: **88**, на этапе «Первый контакт»: **20**).
+  - Успешно отправлено в Битрикс24 (`status = 'success'` / `bitrix24_lead_id`): **65** сделок.
+  - Не отправлено с ошибкой (`status = 'error'` без `success`): **13** сделок (`43e75df5`, `2a277198`, `27bfa106`, `1eac190c`, `70c96d98`, `88c9fe29`, `9c09eb19`, `a382d2f9`, `a66e988b`, `ac571e4d`, `b32967e9`, `bac1f1b5`, `eeba1096`).
+  - Квалифицированных сделок с контактами без `success`/`error` в `bitrix24_sync_logs`: **10** (1 в очереди `pending`: `a8eae5e9` с `WIDGET_NOT_ALLOWED`, 3 отправлены по email 09.11 до подключения Битрикс24, 6 в стадии «Закрыто и не реализовано»).
+  - В `bitrix24_sync_logs` зафиксировано **299** шумовых записей `skipped` (от остальных каналов Б24 при маршрутизации по виджету), которые засоряли журнал.
+- **Что изменено:**
+  - `backend/src/modules/integrations/bitrix24/bitrix24.types.ts`, `bitrix24.service.ts`, `bitrix24.routes.ts`: `getSyncLogs()` и `GET /logs` расширены фильтрами `status` (`all` без `skipped` / `failed` / `sent` / `pending` / `skipped`), `search`, `sourceId`, сводными счётчиками `summary` и полями `delivery_status`, `stage_name`, `source_id`, `channel_domain`, полным `contact_name`/`contact_phone`.
+  - `frontend/src/lib/api/use-bitrix24.ts`: поддержка фильтров, `summary` и инвалидация `["settings", "notifications"]`/`["deals"]` в `useRetryBitrix24Sync`.
+  - `frontend/src/components/settings/LeadNotificationChannels.tsx`: модальное окно канала заменено на широкий `<Sheet>` (`w-[min(96vw,1220px)]` для журнала, кнопка «Шире», красный бейдж ошибок на вкладке, передача `defaultSourceId` и домена канала).
+  - `frontend/src/components/settings/Bitrix24SyncLogTable.tsx`: 4 кликабельные KPI-плитки, 5 вкладок фильтров, поиск с дебаунсом, чип фильтра `SOURCE_ID`, 5 читаемых колонок со статусом «Отправлено + Лид #ID» / «Не отправлено + причина прямо в ячейке» / «В очереди», пагинация, LIFO `useOverlay` в окне «Детали».
+  - `backend/src/tests/bitrix24-sync-logs.test.ts`, `frontend/src/components/settings/Bitrix24SyncLogTable.test.tsx`: тесты фильтров, счётчиков, обогащённых полей и UI.
+- **Верификация (локально, без деплоя):** `backend` `tsc --noEmit` (exit 0), `frontend` `tsc --noEmit` (exit 0), `bitrix24-connector.test.ts` (25/25) + `bitrix24-sync-logs.test.ts` (5/5), `Bitrix24SyncLogTable.test.tsx` (3/3), Playwright визуальная проверка широкого `<Sheet>` (`1220px`, таблица `1170px`, `overflowX: false`, вкладка «Не отправлены» и читаемый текст ошибки), `git diff --check` чисто, запрещённых `: any`/`@ts-ignore`/`@ts-expect-error` нет.
+
 ## 2026-12-11: Фикс таймаута Битрикс24 (60 с), авторетрай и сброс ошибки по кнопке Тест (`bankrotstvo`)
 - **Root Cause (установлено по БД прода и логам `bankrotstvo` / `0d288b40-422e-4b7b-a907-ebc23895d167`):**
   1. Коробочный Битрикс24 `bankirromsk.ru` отвечает 15–23+ с, из-за чего таймаут `25_000` мс в `bitrix24.service.ts` (`sendLead`) обрывался на сделке `43e75df5` (09.12.2026, `UC_VWN1ZK`) и ряде предыдущих сделок (`2a277198`, `27bfa106` и др.), а цикл `MAX_RETRIES = 3` немедленно повторял `crm.lead.add.json` при `AbortError` (риск дублей).

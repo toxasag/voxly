@@ -6,6 +6,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { authenticatePlugin } from "../../../plugins/authenticate.js";
 import { bitrix24Service } from "./bitrix24.service.js";
+import type { Bitrix24SyncLogFilter } from "./bitrix24.types.js";
 
 const updateConfigBody = z.object({
   webhook_url: z.string().trim().max(500).optional(),
@@ -97,17 +98,42 @@ export default async function bitrix24Routes(app: FastifyInstance): Promise<void
    * Журнал исходящей синхронизации лидов с Битрикс24 (наблюдаемость).
    */
   app.get("/logs", { onRequest: admin }, async (request, reply) => {
-    const query = request.query as { limit?: string; offset?: string; page?: string };
+    const query = request.query as {
+      limit?: string;
+      offset?: string;
+      page?: string;
+      status?: string;
+      search?: string;
+      sourceId?: string;
+    };
     const limit = query.limit ? parseInt(query.limit, 10) : 50;
     const page = query.page ? parseInt(query.page, 10) : 1;
     const offset = query.offset ? parseInt(query.offset, 10) : (page - 1) * limit;
 
-    const result = await bitrix24Service.getSyncLogs(request.tenant_id, limit, offset);
+    const allowedStatuses: ReadonlySet<Bitrix24SyncLogFilter> = new Set([
+      "all",
+      "sent",
+      "failed",
+      "pending",
+      "skipped",
+    ]);
+    const rawStatus = query.status?.trim().toLowerCase() as Bitrix24SyncLogFilter | undefined;
+    const status: Bitrix24SyncLogFilter =
+      rawStatus && allowedStatuses.has(rawStatus) ? rawStatus : "all";
+    const search = query.search?.trim() || undefined;
+    const sourceId = query.sourceId?.trim() || undefined;
+
+    const result = await bitrix24Service.getSyncLogs(request.tenant_id, limit, offset, {
+      status,
+      search,
+      sourceId,
+    });
     return reply.send({
       data: result.logs,
-      meta: { total: result.total, limit, offset },
+      meta: { total: result.total, limit, offset, summary: result.summary },
       logs: result.logs,
       total: result.total,
+      summary: result.summary,
       limit,
       offset,
     });

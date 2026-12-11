@@ -11,9 +11,12 @@ import { AppError } from "../../../plugins/errorHandler.js";
 import {
   type Bitrix24ConfigDTO,
   type Bitrix24ConfigRow,
+  type Bitrix24DeliveryStatus,
   type Bitrix24LeadAddRequest,
   type Bitrix24LeadAddResponse,
   type Bitrix24SyncLogDTO,
+  type Bitrix24SyncLogFilter,
+  type Bitrix24SyncLogsSummary,
   type Bitrix24SyncStatus,
   type Bitrix24TestResult,
   type LeadSource,
@@ -24,6 +27,22 @@ import {
 export const BITRIX24_SOURCE_ID = "UC_VWN1ZK";
 const DEFAULT_TIMEOUT_MS = 30_000;
 export const BITRIX24_SEND_LEAD_TIMEOUT_MS = 60_000;
+
+function extractWebhookDomain(url: string | null | undefined): string | null {
+  if (!url) return null;
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return null;
+  }
+}
+
+function mapDeliveryStatus(status: string): Bitrix24DeliveryStatus {
+  if (status === "success") return "sent";
+  if (status === "error") return "failed";
+  if (status === "skipped") return "skipped";
+  return "pending";
+}
 
 /**
  * Нормализация строкового идентификатора источника к каноническому LeadSource.
@@ -1275,21 +1294,196 @@ export class Bitrix24Service {
   }
 
   /**
-   * Получение журнала синхронизации сделок с Битрикс24 для тенанта.
+   * Получение журнала синхронизации сделок с Битрикс24 для тенанта
+   * с фильтрами статуса, поиском и сводными счётчиками.
    */
   async getSyncLogs(
     tenantId: string,
     limit = 50,
     offset = 0,
-  ): Promise<{ logs: Bitrix24SyncLogDTO[]; total: number }> {
-    const safeLimit = Math.min(Math.max(1, limit), 100);
-    const safeOffset = Math.max(0, offset);
+    options?: {
+      status?: Bitrix24SyncLogFilter;
+      search?: string;
+      sourceId?: string;
+    },
+  ): Promise<{ logs: Bitrix24SyncLogDTO[]; total: number; summary: Bitrix24SyncLogsSummary }> {
+    const safeLimit = Math.min(Math.max(1, Number.isFinite(limit) ? limit : 50), 100);
+    const safeOffset = Math.max(0, Number.isFinite(offset) ? offset : 0);
+    const filterStatus: Bitrix24SyncLogFilter = options?.status ?? "all";
+    const search = options?.search?.trim() || "";
+    const sourceId = options?.sourceId?.trim() || "";
 
-    const countRow = await queryOne<{ count: string }>(
-      `SELECT COUNT(*)::text as count FROM bitrix24_sync_logs WHERE tenant_id = $1`,
+    const summaryRow = await queryOne<{
+      sent_count: string;
+      failed_count: string;
+      pending_count: string;
+      skipped_count: string;
+    }>(
+      `SELECT
+         (SELECT COUNT(DISTINCT COALESCE(deal_id::text, id::text))
+          FROM bitrix24_sync_logs
+          WHERE tenant_id = $1 AND status = 'success')::text AS sent_count,
+         (SELECT COUNT(DISTINCT COALESCE(l.deal_id::text, l.id::text))
+          FROM bitrix24_sync_logs l
+          WHERE l.tenant_id = $1
+            AND l.status = 'error'
+            AND (
+              l.deal_id IS NULL OR NOT EXISTS (
+                SELECT 1 FROM bitrix24_sync_logs ok
+                WHERE ok.tenant_id = $1 AND ok.deal_id = l.deal_id AND ok.status = 'success'
+              )
+            ))::text AS failed_count,
+         (SELECT COUNT(DISTINCT p.deal_key)
+          FROM (
+            SELECT COALESCE(deal_id::text, id::text) AS deal_key
+            FROM bitrix24_sync_logs
+            WHERE tenant_id = $1 AND status = 'pending'
+            UNION
+            SELECT nd.deal_id::text AS deal_key
+            FROM lead_notification_deliveries nd
+            WHERE nd.tenant_id = $1
+              AND nd.status = 'pending'
+              AND NOT EXISTS (
+                SELECT 1 FROM bitrix24_sync_logs ok
+                WHERE ok.tenant_id = $1 AND ok.deal_id = nd.deal_id AND ok.status IN ('success', 'error')
+              )
+          ) p)::text AS pending_count,
+         (SELECT COUNT(*)
+          FROM bitrix24_sync_logs
+          WHERE tenant_id = $1 AND status = 'skipped')::text AS skipped_count`,
       [tenantId],
     );
-    const total = parseInt(countRow?.count || "0", 10);
+
+    const summary: Bitrix24SyncLogsSummary = {
+      sent: parseInt(summaryRow?.sent_count || "0", 10) || 0,
+      failed: parseInt(summaryRow?.failed_count || "0", 10) || 0,
+      pending: parseInt(summaryRow?.pending_count || "0", 10) || 0,
+      skipped: parseInt(summaryRow?.skipped_count || "0", 10) || 0,
+      total: 0,
+    };
+    summary.total = summary.sent + summary.failed + summary.pending;
+
+    const logsColumns = `
+         l.id::text AS id,
+         l.deal_id,
+         d.title AS deal_title,
+         NULLIF(TRIM(CONCAT_WS(' ', c.first_name, c.last_name)), '') AS contact_name,
+         COALESCE(NULLIF(TRIM(c.phone), ''), d.custom_fields->>'phone') AS contact_phone,
+         s.name AS stage_name,
+         l.status,
+         l.bitrix_lead_id,
+         l.response_status,
+         l.error_message,
+         l.lead_source,
+         ca.label AS widget_name,
+         l.request_payload->'fields'->>'SOURCE_ID' AS source_id,
+         l.webhook_url,
+         l.request_payload,
+         l.response_body,
+         l.created_at`;
+
+    const logsJoins = `
+       FROM bitrix24_sync_logs l
+       LEFT JOIN deals d ON d.id = l.deal_id AND d.tenant_id = l.tenant_id
+       LEFT JOIN contacts c ON c.id = d.contact_id AND c.tenant_id = l.tenant_id
+       LEFT JOIN stages s ON s.id = d.stage_id
+       LEFT JOIN channel_accounts ca ON ca.id = l.widget_id AND ca.tenant_id = l.tenant_id`;
+
+    const pendingDeliveriesSelect = `
+       SELECT
+         nd.id::text AS id,
+         nd.deal_id,
+         d.title AS deal_title,
+         NULLIF(TRIM(CONCAT_WS(' ', c.first_name, c.last_name)), '') AS contact_name,
+         COALESCE(NULLIF(TRIM(c.phone), ''), d.custom_fields->>'phone') AS contact_phone,
+         s.name AS stage_name,
+         'pending'::varchar(32) AS status,
+         NULL::varchar(64) AS bitrix_lead_id,
+         NULL::integer AS response_status,
+         COALESCE(nd.last_error, 'Ожидает отправки в очереди доставки') AS error_message,
+         COALESCE(d.source_metadata->>'source', c.channel, 'site_widget')::varchar(64) AS lead_source,
+         ca.label AS widget_name,
+         NULL::text AS source_id,
+         NULL::text AS webhook_url,
+         NULL::jsonb AS request_payload,
+         NULL::jsonb AS response_body,
+         nd.created_at
+       FROM lead_notification_deliveries nd
+       LEFT JOIN deals d ON d.id = nd.deal_id AND d.tenant_id = nd.tenant_id
+       LEFT JOIN contacts c ON c.id = d.contact_id AND c.tenant_id = nd.tenant_id
+       LEFT JOIN stages s ON s.id = d.stage_id
+       LEFT JOIN channel_accounts ca ON ca.id = d.source_widget_id AND ca.tenant_id = nd.tenant_id
+       WHERE nd.tenant_id = $1
+         AND nd.status = 'pending'
+         AND NOT EXISTS (
+           SELECT 1 FROM bitrix24_sync_logs ok
+           WHERE ok.tenant_id = $1 AND ok.deal_id = nd.deal_id AND ok.status IN ('success', 'error', 'pending')
+         )`;
+
+    let baseSql: string;
+    if (filterStatus === "sent") {
+      baseSql = `SELECT ${logsColumns} ${logsJoins} WHERE l.tenant_id = $1 AND l.status = 'success'`;
+    } else if (filterStatus === "failed") {
+      baseSql = `
+        SELECT * FROM (
+          SELECT DISTINCT ON (COALESCE(l.deal_id::text, l.id::text))
+            ${logsColumns}
+          ${logsJoins}
+          WHERE l.tenant_id = $1
+            AND l.status = 'error'
+            AND (
+              l.deal_id IS NULL OR NOT EXISTS (
+                SELECT 1 FROM bitrix24_sync_logs ok
+                WHERE ok.tenant_id = $1 AND ok.deal_id = l.deal_id AND ok.status = 'success'
+              )
+            )
+          ORDER BY COALESCE(l.deal_id::text, l.id::text), l.created_at DESC
+        ) failed_rows`;
+    } else if (filterStatus === "pending") {
+      baseSql = `
+        SELECT ${logsColumns} ${logsJoins} WHERE l.tenant_id = $1 AND l.status = 'pending'
+        UNION ALL
+        ${pendingDeliveriesSelect}`;
+    } else if (filterStatus === "skipped") {
+      baseSql = `SELECT ${logsColumns} ${logsJoins} WHERE l.tenant_id = $1 AND l.status = 'skipped'`;
+    } else {
+      baseSql = `
+        SELECT ${logsColumns} ${logsJoins} WHERE l.tenant_id = $1 AND l.status IN ('success', 'error', 'pending')
+        UNION ALL
+        ${pendingDeliveriesSelect}`;
+    }
+
+    const filterConditions: string[] = [];
+    const filterParams: Array<string | number> = [tenantId];
+
+    if (sourceId) {
+      filterParams.push(sourceId);
+      filterConditions.push(`entries.source_id = $${filterParams.length}`);
+    }
+    if (search) {
+      filterParams.push(`%${search}%`);
+      const pIdx = filterParams.length;
+      filterConditions.push(
+        `(COALESCE(entries.deal_title, '') ILIKE $${pIdx}
+          OR COALESCE(entries.contact_name, '') ILIKE $${pIdx}
+          OR COALESCE(entries.contact_phone, '') ILIKE $${pIdx}
+          OR COALESCE(entries.bitrix_lead_id, '') ILIKE $${pIdx}
+          OR COALESCE(entries.error_message, '') ILIKE $${pIdx}
+          OR COALESCE(entries.source_id, '') ILIKE $${pIdx})`,
+      );
+    }
+
+    const whereClause = filterConditions.length > 0 ? `WHERE ${filterConditions.join(" AND ")}` : "";
+
+    const countRow = await queryOne<{ count: string }>(
+      `WITH entries AS (${baseSql})
+       SELECT COUNT(*)::text AS count FROM entries ${whereClause}`,
+      filterParams,
+    );
+    const total = parseInt(countRow?.count || "0", 10) || 0;
+
+    const limitIdx = filterParams.length + 1;
+    const offsetIdx = filterParams.length + 2;
 
     const rows = await query<{
       id: string;
@@ -1297,59 +1491,64 @@ export class Bitrix24Service {
       deal_title: string | null;
       contact_name: string | null;
       contact_phone: string | null;
+      stage_name: string | null;
       status: string;
       bitrix_lead_id: string | null;
       response_status: number | null;
       error_message: string | null;
       lead_source: string | null;
       widget_name: string | null;
+      source_id: string | null;
+      webhook_url: string | null;
       request_payload: Record<string, unknown> | null;
       response_body: Record<string, unknown> | null;
       created_at: Date | string;
     }>(
-      `SELECT
-         l.id,
-         l.deal_id,
-         d.title AS deal_title,
-         c.first_name AS contact_name,
-         c.phone AS contact_phone,
-         l.status,
-         l.bitrix_lead_id,
-         l.response_status,
-         l.error_message,
-         l.lead_source,
-         ca.label AS widget_name,
-         l.request_payload,
-         l.response_body,
-         l.created_at
-       FROM bitrix24_sync_logs l
-       LEFT JOIN deals d ON d.id = l.deal_id
-       LEFT JOIN contacts c ON c.id = d.contact_id
-       LEFT JOIN channel_accounts ca ON ca.id = l.widget_id
-       WHERE l.tenant_id = $1
-       ORDER BY l.created_at DESC
-       LIMIT $2 OFFSET $3`,
-      [tenantId, safeLimit, safeOffset],
+      `WITH entries AS (${baseSql})
+       SELECT * FROM entries
+       ${whereClause}
+       ORDER BY created_at DESC
+       LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
+      [...filterParams, safeLimit, safeOffset],
     );
 
-    const logs: Bitrix24SyncLogDTO[] = rows.map((r) => ({
-      id: r.id,
-      deal_id: r.deal_id,
-      deal_title: r.deal_title,
-      contact_name: r.contact_name,
-      contact_phone: r.contact_phone,
-      status: (r.status || "pending") as Bitrix24SyncStatus,
-      bitrix_lead_id: r.bitrix_lead_id,
-      response_status: r.response_status,
-      error_message: r.error_message,
-      lead_source: r.lead_source,
-      widget_name: r.widget_name,
-      request_payload: r.request_payload,
-      response_body: r.response_body,
-      created_at: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at),
-    }));
+    const safeRows = Array.isArray(rows) ? rows : [];
+    const logs: Bitrix24SyncLogDTO[] = safeRows.map((r) => {
+      const normalizedStatus = (r.status || "pending") as Bitrix24SyncStatus;
+      const fieldsObj =
+        r.request_payload &&
+        typeof r.request_payload === "object" &&
+        "fields" in r.request_payload &&
+        r.request_payload.fields &&
+        typeof r.request_payload.fields === "object"
+          ? (r.request_payload.fields as Record<string, unknown>)
+          : null;
+      const fallbackSourceId =
+        fieldsObj && typeof fieldsObj.SOURCE_ID === "string" ? fieldsObj.SOURCE_ID : null;
 
-    return { logs, total };
+      return {
+        id: r.id,
+        deal_id: r.deal_id,
+        deal_title: r.deal_title,
+        contact_name: r.contact_name,
+        contact_phone: r.contact_phone,
+        status: normalizedStatus,
+        delivery_status: mapDeliveryStatus(normalizedStatus),
+        stage_name: r.stage_name ?? null,
+        source_id: r.source_id ?? fallbackSourceId,
+        channel_domain: extractWebhookDomain(r.webhook_url),
+        bitrix_lead_id: r.bitrix_lead_id,
+        response_status: r.response_status,
+        error_message: r.error_message,
+        lead_source: r.lead_source,
+        widget_name: r.widget_name,
+        request_payload: r.request_payload,
+        response_body: r.response_body,
+        created_at: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at),
+      };
+    });
+
+    return { logs, total, summary };
   }
 
   /**

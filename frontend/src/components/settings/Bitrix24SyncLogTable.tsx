@@ -1,35 +1,103 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import Link from "next/link";
 import {
   AlertCircle,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   ExternalLink,
-  HelpCircle,
-  Info,
+  Filter,
   Loader2,
   RefreshCw,
   RotateCw,
   Search,
+  X,
 } from "lucide-react";
+import { toast } from "sonner";
 import {
   useBitrix24Logs,
-  useRetryBitrix24Sync,
   useReplayFailedBitrixSync,
+  useRetryBitrix24Sync,
+  type Bitrix24DeliveryStatus,
   type Bitrix24SyncLogDTO,
+  type Bitrix24SyncLogFilter,
+  type Bitrix24SyncLogsSummary,
 } from "@/lib/api/use-bitrix24";
-import { toast } from "sonner";
+import { useOverlay } from "@/lib/utils/use-scroll-lock";
 
 interface Bitrix24SyncLogTableProps {
   onSelectDeal?: (dealId: string) => void;
+  defaultSourceId?: string | null;
+  channelLabel?: string | null;
 }
 
-export function Bitrix24SyncLogTable({ onSelectDeal }: Bitrix24SyncLogTableProps) {
+const PAGE_SIZE = 25;
+
+const SOURCE_LABELS: Record<string, string> = {
+  site_widget: "Онлайн-чат / Сайт",
+  whatsapp: "WhatsApp",
+  telegram_personal: "Telegram (личный)",
+  telegram_bot: "Telegram Bot",
+  max: "MAX",
+  manual: "Ручная сделка",
+};
+
+function resolveDeliveryStatus(log: Bitrix24SyncLogDTO): Bitrix24DeliveryStatus {
+  if (log.delivery_status) return log.delivery_status;
+  if (log.status === "success") return "sent";
+  if (log.status === "error") return "failed";
+  if (log.status === "skipped") return "skipped";
+  return "pending";
+}
+
+function resolveSourceId(log: Bitrix24SyncLogDTO): string | null {
+  if (log.source_id) return log.source_id;
+  const fields =
+    log.request_payload &&
+    typeof log.request_payload === "object" &&
+    "fields" in log.request_payload &&
+    log.request_payload.fields &&
+    typeof log.request_payload.fields === "object"
+      ? (log.request_payload.fields as Record<string, unknown>)
+      : null;
+  return fields && typeof fields.SOURCE_ID === "string" ? fields.SOURCE_ID : null;
+}
+
+export function Bitrix24SyncLogTable({
+  onSelectDeal,
+  defaultSourceId,
+  channelLabel,
+}: Bitrix24SyncLogTableProps) {
   const [selectedLog, setSelectedLog] = useState<Bitrix24SyncLogDTO | null>(null);
   const [retryingId, setRetryingId] = useState<string | null>(null);
+  const [statusFilter, setStatusFilter] = useState<Bitrix24SyncLogFilter>("all");
+  const [searchInput, setSearchInput] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
+  const [onlyChannelSource, setOnlyChannelSource] = useState(false);
+  const [page, setPage] = useState(1);
 
-  const { data, isLoading, isFetching, refetch } = useBitrix24Logs({ limit: 50 });
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearch(searchInput.trim());
+      setPage(1);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [searchInput]);
+
+  useOverlay(Boolean(selectedLog), { onEscape: () => setSelectedLog(null) });
+
+  const activeSourceId = onlyChannelSource && defaultSourceId ? defaultSourceId : undefined;
+
+  const { data, isLoading, isFetching, refetch } = useBitrix24Logs({
+    limit: PAGE_SIZE,
+    page,
+    status: statusFilter,
+    search: debouncedSearch || undefined,
+    sourceId: activeSourceId,
+  });
   const retryMutation = useRetryBitrix24Sync();
   const replayMutation = useReplayFailedBitrixSync();
 
@@ -40,6 +108,23 @@ export function Bitrix24SyncLogTable({ onSelectDeal }: Bitrix24SyncLogTableProps
       : Array.isArray(data?.data)
         ? data.data
         : [];
+
+  const total = typeof data?.total === "number" ? data.total : logs.length;
+
+  const summary: Bitrix24SyncLogsSummary = data?.summary ?? {
+    sent: logs.filter((l) => resolveDeliveryStatus(l) === "sent").length,
+    failed: logs.filter((l) => resolveDeliveryStatus(l) === "failed").length,
+    pending: logs.filter((l) => resolveDeliveryStatus(l) === "pending").length,
+    skipped: logs.filter((l) => resolveDeliveryStatus(l) === "skipped").length,
+    total,
+  };
+
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+
+  const handleFilterChange = (nextStatus: Bitrix24SyncLogFilter) => {
+    setStatusFilter(nextStatus);
+    setPage(1);
+  };
 
   const handleReplayAll = async () => {
     try {
@@ -60,7 +145,8 @@ export function Bitrix24SyncLogTable({ onSelectDeal }: Bitrix24SyncLogTableProps
   const handleRetry = async (log: Bitrix24SyncLogDTO) => {
     setRetryingId(log.id);
     try {
-      const res = await retryMutation.mutateAsync(log.id);
+      const targetId = resolveDeliveryStatus(log) === "pending" && log.deal_id ? log.deal_id : log.id;
+      const res = await retryMutation.mutateAsync(targetId);
       if (res.success) {
         toast.success(`Сделка успешно экспортирована в Битрикс24 (Лид ID: ${res.leadId})`);
       } else {
@@ -90,65 +176,224 @@ export function Bitrix24SyncLogTable({ onSelectDeal }: Bitrix24SyncLogTableProps
     }
   };
 
+  const filterTabs: Array<{
+    key: Bitrix24SyncLogFilter;
+    label: string;
+    count?: number;
+    badgeTone?: "rose" | "amber" | "emerald" | "neutral";
+  }> = [
+    { key: "all", label: "Все отправки", count: summary.total, badgeTone: "neutral" },
+    { key: "failed", label: "Не отправлены", count: summary.failed, badgeTone: "rose" },
+    { key: "sent", label: "Отправлены", count: summary.sent, badgeTone: "emerald" },
+    { key: "pending", label: "В очереди", count: summary.pending, badgeTone: "amber" },
+    { key: "skipped", label: "Пропущено фильтром", count: summary.skipped, badgeTone: "neutral" },
+  ];
+
+  const rangeStart = total === 0 ? 0 : (page - 1) * PAGE_SIZE + 1;
+  const rangeEnd = Math.min(page * PAGE_SIZE, total);
+
   return (
-    <div className="space-y-3">
-      {/* Тулбар журнала */}
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-2">
-          <span className="text-xs font-semibold text-[#111111]">
-            История синхронизаций с Битрикс24
-          </span>
-          <span className="text-[11px] text-[#666666] bg-[#f5f5f5] px-2 py-0.5 rounded-[4px] font-mono">
-            Всего: {data?.total ?? logs.length}
-          </span>
+    <div className="space-y-4">
+      {/* Сводные KPI-плитки (кликабельные как быстрый фильтр) */}
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
+        <button
+          type="button"
+          onClick={() => handleFilterChange("sent")}
+          className={`rounded-[10px] border p-3 text-left transition-colors ${
+            statusFilter === "sent"
+              ? "border-emerald-400 bg-emerald-50/70"
+              : "border-[#e5e5e5] bg-white hover:border-[#cccccc]"
+          }`}
+        >
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-medium text-[#666666]">Отправлено в Б24</span>
+            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
+          </div>
+          <div className="mt-1 font-mono text-lg font-semibold text-emerald-700">{summary.sent}</div>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => handleFilterChange("failed")}
+          className={`rounded-[10px] border p-3 text-left transition-colors ${
+            statusFilter === "failed"
+              ? "border-rose-400 bg-rose-50/70"
+              : "border-[#e5e5e5] bg-white hover:border-[#cccccc]"
+          }`}
+        >
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-medium text-[#666666]">Не отправлено (ошибки)</span>
+            <AlertCircle className="h-3.5 w-3.5 text-rose-600" />
+          </div>
+          <div className={`mt-1 font-mono text-lg font-semibold ${summary.failed > 0 ? "text-rose-700" : "text-[#111111]"}`}>
+            {summary.failed}
+          </div>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => handleFilterChange("pending")}
+          className={`rounded-[10px] border p-3 text-left transition-colors ${
+            statusFilter === "pending"
+              ? "border-amber-400 bg-amber-50/70"
+              : "border-[#e5e5e5] bg-white hover:border-[#cccccc]"
+          }`}
+        >
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-medium text-[#666666]">В очереди</span>
+            <Clock className="h-3.5 w-3.5 text-amber-600" />
+          </div>
+          <div className={`mt-1 font-mono text-lg font-semibold ${summary.pending > 0 ? "text-amber-700" : "text-[#111111]"}`}>
+            {summary.pending}
+          </div>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => handleFilterChange("all")}
+          className={`rounded-[10px] border p-3 text-left transition-colors ${
+            statusFilter === "all"
+              ? "border-[#4a38f5] bg-[#4a38f5]/5"
+              : "border-[#e5e5e5] bg-white hover:border-[#cccccc]"
+          }`}
+        >
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-medium text-[#666666]">Всего попыток</span>
+            {channelLabel && (
+              <span className="font-mono text-[10px] text-[#666666] truncate max-w-[110px]">
+                {channelLabel}
+              </span>
+            )}
+          </div>
+          <div className="mt-1 font-mono text-lg font-semibold text-[#111111]">{summary.total}</div>
+        </button>
+      </div>
+
+      {/* Панель фильтров, поиска и массовых действий */}
+      <div className="flex flex-col gap-2.5 md:flex-row md:items-center md:justify-between">
+        <div className="flex flex-wrap items-center gap-1 rounded-[8px] border border-[#e5e5e5] bg-[#fbfbfb] p-1">
+          {filterTabs.map((tab) => {
+            const isActive = statusFilter === tab.key;
+            return (
+              <button
+                key={tab.key}
+                type="button"
+                onClick={() => handleFilterChange(tab.key)}
+                className={`inline-flex items-center gap-1.5 rounded-[6px] px-2.5 py-1 text-xs font-medium transition-colors ${
+                  isActive
+                    ? "bg-white text-[#111111] shadow-2xs border border-[#e5e5e5]"
+                    : "text-[#666666] hover:text-[#111111]"
+                }`}
+              >
+                <span>{tab.label}</span>
+                {typeof tab.count === "number" && tab.count > 0 && (
+                  <span
+                    className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                      tab.badgeTone === "rose"
+                        ? "bg-rose-100 text-rose-800"
+                        : tab.badgeTone === "amber"
+                          ? "bg-amber-100 text-amber-800"
+                          : tab.badgeTone === "emerald"
+                            ? "bg-emerald-100 text-emerald-800"
+                            : "bg-[#f0f0f0] text-[#555555]"
+                    }`}
+                  >
+                    {tab.count}
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative flex-1 min-w-[200px] md:w-56 md:flex-none">
+            <Search className="h-3.5 w-3.5 text-[#888888] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
+              placeholder="Сделка, телефон, ID лида..."
+              className="h-8 w-full rounded-[8px] border border-[#e5e5e5] bg-white pl-8 pr-7 text-xs text-[#111111] placeholder:text-[#888888] focus:border-[#4a38f5] focus:outline-none"
+            />
+            {searchInput && (
+              <button
+                type="button"
+                onClick={() => setSearchInput("")}
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-[#888888] hover:text-[#111111]"
+                title="Очистить поиск"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            )}
+          </div>
+
+          {defaultSourceId && (
+            <button
+              type="button"
+              onClick={() => {
+                setOnlyChannelSource((prev) => !prev);
+                setPage(1);
+              }}
+              className={`h-8 rounded-[8px] border px-2.5 text-xs font-medium inline-flex items-center gap-1.5 transition-colors ${
+                onlyChannelSource
+                  ? "border-[#4a38f5] bg-[#4a38f5]/10 text-[#4a38f5]"
+                  : "border-[#e5e5e5] bg-white text-[#555555] hover:bg-[#fafafa]"
+              }`}
+              title="Фильтровать по SOURCE_ID текущего канала"
+            >
+              <Filter className="h-3 w-3" />
+              <span className="font-mono text-[11px]">{defaultSourceId}</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={handleReplayAll}
             disabled={replayMutation.isPending || isFetching}
-            className="h-7 rounded-[6px] border border-amber-200 bg-amber-50 px-2.5 text-xs font-medium text-amber-900 transition-colors hover:bg-amber-100 hover:border-amber-300 inline-flex items-center gap-1.5 disabled:opacity-50"
+            className="h-8 rounded-[8px] border border-amber-200 bg-amber-50 px-2.5 text-xs font-medium text-amber-900 transition-colors hover:bg-amber-100 hover:border-amber-300 inline-flex items-center gap-1.5 disabled:opacity-50"
             title="Повторить отправку всех зависших или ошибочных сделок"
           >
             {replayMutation.isPending ? (
-              <Loader2 className="h-3 w-3 animate-spin text-amber-700" />
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-700" />
             ) : (
-              <RotateCw className="h-3 w-3 text-amber-700" />
+              <RotateCw className="h-3.5 w-3.5 text-amber-700" />
             )}
-            <span>Повторить ошибки</span>
+            <span>
+              {summary.failed > 0 ? `Повторить ошибки (${summary.failed})` : "Повторить ошибки"}
+            </span>
           </button>
 
           <button
             type="button"
             onClick={() => refetch()}
             disabled={isFetching}
-            className="h-7 rounded-[6px] border border-[#e5e5e5] bg-white px-2.5 text-xs font-medium text-[#111111] transition-colors hover:bg-[#f5f5f5] hover:border-[#cccccc] inline-flex items-center gap-1.5 disabled:opacity-50"
+            className="h-8 rounded-[8px] border border-[#e5e5e5] bg-white px-2.5 text-xs font-medium text-[#111111] transition-colors hover:bg-[#f5f5f5] hover:border-[#cccccc] inline-flex items-center gap-1.5 disabled:opacity-50"
             title="Обновить журнал"
           >
-            <RefreshCw className={`h-3 w-3 text-[#666666] ${isFetching ? "animate-spin text-[#4a38f5]" : ""}`} />
+            <RefreshCw className={`h-3.5 w-3.5 text-[#666666] ${isFetching ? "animate-spin text-[#4a38f5]" : ""}`} />
             <span>Обновить</span>
           </button>
         </div>
       </div>
 
       {/* Таблица логов */}
-      <div className="rounded-[8px] border border-[#e5e5e5] bg-white overflow-hidden shadow-2xs">
+      <div className="rounded-[10px] border border-[#e5e5e5] bg-white overflow-hidden shadow-2xs">
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs border-collapse">
             <thead>
               <tr className="border-b border-[#e5e5e5] bg-[#fbfbfb] text-[11px] font-semibold text-[#666666]">
-                <th className="py-2.5 px-3">Дата / Время</th>
-                <th className="py-2.5 px-3">Сделка и контакт</th>
-                <th className="py-2.5 px-3">Источник</th>
+                <th className="py-2.5 px-3 whitespace-nowrap">Время попытки</th>
+                <th className="py-2.5 px-3">Сделка и клиент</th>
+                <th className="py-2.5 px-3 whitespace-nowrap">Канал / Источник</th>
                 <th className="py-2.5 px-3">Статус в Битрикс24</th>
-                <th className="py-2.5 px-3 text-right">Действия</th>
+                <th className="py-2.5 px-3 text-right whitespace-nowrap">Действия</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#f0f0f0]">
               {isLoading && logs.length === 0 ? (
                 <tr>
-                  <td colSpan={5} className="py-8 text-center text-[#888888]">
+                  <td colSpan={5} className="py-10 text-center text-[#888888]">
                     <div className="flex items-center justify-center gap-2">
                       <Loader2 className="h-4 w-4 animate-spin text-[#4a38f5]" />
                       <span>Загрузка журнала отправок...</span>
@@ -157,11 +402,17 @@ export function Bitrix24SyncLogTable({ onSelectDeal }: Bitrix24SyncLogTableProps
                 </tr>
               ) : logs.length === 0 ? (
                 <tr>
-                  <td colSpan={5} className="py-8 text-center text-[#888888]">
+                  <td colSpan={5} className="py-10 text-center text-[#888888]">
                     <div className="max-w-sm mx-auto space-y-1">
-                      <p className="font-medium text-[#111111]">Журнал отправок пуст</p>
+                      <p className="font-medium text-[#111111]">
+                        {debouncedSearch || statusFilter !== "all" || activeSourceId
+                          ? "По выбранному фильтру записей не найдено"
+                          : "Журнал отправок пуст"}
+                      </p>
                       <p className="text-[11px] text-[#666666]">
-                        Новые заявки автоматически регистрируются в этом списке сразу при поступлении в CRM.
+                        {debouncedSearch || statusFilter !== "all" || activeSourceId
+                          ? "Попробуйте сбросить фильтры или изменить поисковый запрос."
+                          : "Новые заявки автоматически регистрируются в этом списке сразу при поступлении в CRM."}
                       </p>
                     </div>
                   </td>
@@ -169,122 +420,180 @@ export function Bitrix24SyncLogTable({ onSelectDeal }: Bitrix24SyncLogTableProps
               ) : (
                 logs.map((log) => {
                   const isRetrying = retryingId === log.id;
+                  const deliveryStatus = resolveDeliveryStatus(log);
+                  const sourceId = resolveSourceId(log);
+                  const dealTitle =
+                    log.deal_title || (log.deal_id ? `Сделка #${log.deal_id.slice(0, 8)}` : "Без сделки");
+                  const sourceLabel =
+                    log.widget_name ||
+                    (log.lead_source ? SOURCE_LABELS[log.lead_source] || log.lead_source : "Веб-виджет");
+
                   return (
-                    <tr key={log.id} className="hover:bg-[#fafafa] transition-colors">
-                      {/* Дата / Время */}
-                      <td className="py-2.5 px-3 font-mono text-[11px] text-[#555555] whitespace-nowrap">
+                    <tr key={log.id} className="hover:bg-[#fafafa] transition-colors align-top">
+                      {/* Время попытки */}
+                      <td className="py-3 px-3 font-mono text-[11px] text-[#555555] whitespace-nowrap">
                         {formatDateTime(log.created_at)}
                       </td>
 
-                      {/* Сделка и контакт */}
-                      <td className="py-2.5 px-3 min-w-[200px]">
-                        <div className="font-medium text-[#111111] truncate max-w-[240px]">
-                          {log.deal_title || (log.deal_id ? `Сделка #${log.deal_id.slice(0, 8)}` : "Без сделки")}
-                        </div>
-                        <div className="text-[11px] text-[#666666] flex items-center gap-1.5 mt-0.5">
-                          {log.contact_name && <span>{log.contact_name}</span>}
-                          {log.contact_phone && (
-                            <>
-                              <span>•</span>
-                              <span className="font-mono">{log.contact_phone}</span>
-                            </>
-                          )}
-                          {log.deal_id && onSelectDeal && (
+                      {/* Сделка и клиент */}
+                      <td className="py-3 px-3 min-w-[230px] max-w-[340px]">
+                        <div className="flex items-start gap-1.5">
+                          {log.deal_id && onSelectDeal ? (
                             <button
                               type="button"
                               onClick={() => onSelectDeal(log.deal_id!)}
-                              className="text-[#4a38f5] hover:underline inline-flex items-center gap-0.5 ml-1"
-                              title="Открыть карточку сделки"
+                              className="font-medium text-[#111111] hover:text-[#4a38f5] text-left truncate inline-flex items-center gap-1 group"
+                              title={dealTitle}
                             >
-                              <ExternalLink className="h-2.5 w-2.5" />
+                              <span className="truncate">{dealTitle}</span>
+                              <ExternalLink className="h-3 w-3 shrink-0 text-[#888888] group-hover:text-[#4a38f5]" />
                             </button>
+                          ) : log.deal_id ? (
+                            <Link
+                              href={`/crm/deals/${log.deal_id}`}
+                              className="font-medium text-[#111111] hover:text-[#4a38f5] truncate inline-flex items-center gap-1 group"
+                              title={dealTitle}
+                            >
+                              <span className="truncate">{dealTitle}</span>
+                              <ExternalLink className="h-3 w-3 shrink-0 text-[#888888] group-hover:text-[#4a38f5]" />
+                            </Link>
+                          ) : (
+                            <span className="font-medium text-[#111111] truncate">{dealTitle}</span>
+                          )}
+                        </div>
+
+                        <div className="text-[11px] text-[#666666] flex flex-wrap items-center gap-1.5 mt-1">
+                          {log.contact_name && <span>{log.contact_name}</span>}
+                          {log.contact_phone && (
+                            <>
+                              {log.contact_name && <span className="text-[#cccccc]">•</span>}
+                              <span className="font-mono text-[#333333]">{log.contact_phone}</span>
+                            </>
+                          )}
+                          {log.stage_name && (
+                            <span className="rounded-[4px] bg-[#f5f5f5] border border-[#e5e5e5] px-1.5 py-0.5 text-[10px] text-[#555555]">
+                              {log.stage_name}
+                            </span>
                           )}
                         </div>
                       </td>
 
-                      {/* Источник */}
-                      <td className="py-2.5 px-3 whitespace-nowrap">
-                        <span className="inline-flex items-center gap-1 rounded-[4px] bg-[#f5f5f5] px-2 py-0.5 text-[11px] text-[#444444] border border-[#e5e5e5]">
-                          {log.widget_name || log.lead_source || "Веб-виджет"}
-                        </span>
+                      {/* Канал / Источник */}
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        <div className="flex flex-col items-start gap-1">
+                          <span className="inline-flex items-center rounded-[4px] bg-[#f5f5f5] px-2 py-0.5 text-[11px] text-[#333333] border border-[#e5e5e5]">
+                            {sourceLabel}
+                          </span>
+                          <div className="flex items-center gap-1.5 text-[10px] text-[#666666]">
+                            {sourceId && (
+                              <span className="rounded-[4px] bg-[#fbfbfb] border border-[#e5e5e5] px-1.5 py-0.5 font-mono text-[#444444]">
+                                {sourceId}
+                              </span>
+                            )}
+                            {log.channel_domain && (
+                              <span className="font-mono text-[#888888]">{log.channel_domain}</span>
+                            )}
+                          </div>
+                        </div>
                       </td>
 
-                      {/* Статус */}
-                      <td className="py-2.5 px-3">
-                        {log.status === "success" && (
-                          <div className="inline-flex items-center gap-1.5 rounded-[4px] bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-800 border border-emerald-200">
-                            <CheckCircle2 className="h-3 w-3 text-emerald-600" />
-                            <span>Доставлено</span>
+                      {/* Статус в Битрикс24 */}
+                      <td className="py-3 px-3 min-w-[240px]">
+                        {deliveryStatus === "sent" && (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="inline-flex items-center gap-1 rounded-[4px] bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-800 border border-emerald-200">
+                              <CheckCircle2 className="h-3 w-3 text-emerald-600" />
+                              <span>Отправлено</span>
+                            </span>
                             {log.bitrix_lead_id && (
-                              <span className="font-mono font-semibold">ID: {log.bitrix_lead_id}</span>
+                              <span className="font-mono text-[11px] font-semibold text-emerald-900 bg-emerald-50/60 border border-emerald-200 rounded-[4px] px-1.5 py-0.5">
+                                Лид #{log.bitrix_lead_id}
+                              </span>
                             )}
                           </div>
                         )}
 
-                        {log.status === "error" && (
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            <span className="inline-flex items-center gap-1 rounded-[4px] bg-rose-50 px-2 py-0.5 text-[11px] font-medium text-rose-800 border border-rose-200">
-                              <AlertCircle className="h-3 w-3 text-rose-600 shrink-0" />
-                              <span>Ошибка {log.response_status ? `(HTTP ${log.response_status})` : ""}</span>
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => setSelectedLog(log)}
-                              className="text-[10px] text-rose-700 underline hover:text-rose-900"
-                            >
-                              Причина
-                            </button>
+                        {deliveryStatus === "failed" && (
+                          <div className="space-y-1">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="inline-flex items-center gap-1 rounded-[4px] bg-rose-50 px-2 py-0.5 text-[11px] font-medium text-rose-800 border border-rose-200">
+                                <AlertCircle className="h-3 w-3 text-rose-600 shrink-0" />
+                                <span>
+                                  Не отправлено{log.response_status ? ` (HTTP ${log.response_status})` : ""}
+                                </span>
+                              </span>
+                            </div>
+                            {log.error_message && (
+                              <p
+                                className="text-[11px] text-rose-700 leading-snug line-clamp-2 max-w-[360px]"
+                                title={log.error_message}
+                              >
+                                {log.error_message}
+                              </p>
+                            )}
                           </div>
                         )}
 
-                        {log.status === "skipped" && (
-                          <div className="flex items-center gap-1.5 flex-wrap">
+                        {deliveryStatus === "pending" && (
+                          <div className="space-y-1">
+                            <span className="inline-flex items-center gap-1 rounded-[4px] bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800 border border-amber-200">
+                              <Clock className="h-3 w-3 text-amber-600" />
+                              <span>В очереди</span>
+                            </span>
+                            {log.error_message && (
+                              <p className="text-[11px] text-amber-800 leading-snug line-clamp-2 max-w-[340px]">
+                                {log.error_message}
+                              </p>
+                            )}
+                          </div>
+                        )}
+
+                        {deliveryStatus === "skipped" && (
+                          <div className="space-y-1">
                             <span className="inline-flex items-center gap-1 rounded-[4px] bg-[#f5f5f5] px-2 py-0.5 text-[11px] text-[#666666] border border-[#e5e5e5]">
                               <Clock className="h-3 w-3 text-[#888888] shrink-0" />
-                              <span>Пропущен фильтром</span>
+                              <span>Пропущено фильтром</span>
                             </span>
-                            <button
-                              type="button"
-                              onClick={() => setSelectedLog(log)}
-                              className="text-[10px] text-[#666666] underline hover:text-[#111111]"
-                            >
-                              Инфо
-                            </button>
+                            {log.error_message && (
+                              <p
+                                className="text-[11px] text-[#666666] font-mono line-clamp-1 max-w-[320px]"
+                                title={log.error_message}
+                              >
+                                {log.error_message}
+                              </p>
+                            )}
                           </div>
-                        )}
-
-                        {log.status === "pending" && (
-                          <span className="inline-flex items-center gap-1 rounded-[4px] bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800 border border-amber-200">
-                            <Loader2 className="h-3 w-3 animate-spin text-amber-600" />
-                            <span>В очереди...</span>
-                          </span>
                         )}
                       </td>
 
-                      {/* Действия (Retry) */}
-                      <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                      {/* Действия */}
+                      <td className="py-3 px-3 text-right whitespace-nowrap">
                         <div className="flex items-center justify-end gap-1.5">
                           <button
                             type="button"
                             onClick={() => setSelectedLog(log)}
-                            className="h-6 px-2 rounded-[4px] border border-[#e5e5e5] bg-white text-[11px] font-medium text-[#444444] transition-colors hover:bg-[#f5f5f5] hover:border-[#cccccc]"
+                            className="h-7 px-2.5 rounded-[6px] border border-[#e5e5e5] bg-white text-[11px] font-medium text-[#444444] transition-colors hover:bg-[#f5f5f5] hover:border-[#cccccc]"
                             title="Посмотреть JSON ответа и детали"
                           >
                             Детали
                           </button>
 
-                          {(log.status === "error" || log.status === "skipped" || log.status === "success") && log.deal_id && (
+                          {log.deal_id && (
                             <button
                               type="button"
                               disabled={isRetrying}
                               onClick={() => handleRetry(log)}
-                              className="h-6 px-2 rounded-[4px] border border-[#e5e5e5] bg-white text-[11px] font-medium text-[#111111] transition-colors hover:bg-[#f5f5f5] hover:border-[#cccccc] inline-flex items-center gap-1 disabled:opacity-40"
+                              className={`h-7 px-2.5 rounded-[6px] text-[11px] font-medium transition-colors inline-flex items-center gap-1 disabled:opacity-40 ${
+                                deliveryStatus === "failed" || deliveryStatus === "pending"
+                                  ? "bg-[#4a38f5] text-white hover:bg-[#3d2ee0]"
+                                  : "border border-[#e5e5e5] bg-white text-[#111111] hover:bg-[#f5f5f5] hover:border-[#cccccc]"
+                              }`}
                               title="Отправить лид в Битрикс24 повторно"
                             >
                               {isRetrying ? (
-                                <Loader2 className="h-3 w-3 animate-spin text-[#4a38f5]" />
+                                <Loader2 className="h-3 w-3 animate-spin" />
                               ) : (
-                                <RotateCw className="h-3 w-3 text-[#666666]" />
+                                <RotateCw className="h-3 w-3" />
                               )}
                               <span>Повторить</span>
                             </button>
@@ -298,6 +607,39 @@ export function Bitrix24SyncLogTable({ onSelectDeal }: Bitrix24SyncLogTableProps
             </tbody>
           </table>
         </div>
+
+        {/* Пагинация */}
+        {total > PAGE_SIZE && (
+          <div className="flex items-center justify-between border-t border-[#e5e5e5] bg-[#fbfbfb] px-3.5 py-2.5 text-[11px] text-[#666666]">
+            <span>
+              Показано <span className="font-mono font-medium text-[#111111]">{rangeStart}–{rangeEnd}</span> из{" "}
+              <span className="font-mono font-medium text-[#111111]">{total}</span>
+            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={page <= 1 || isFetching}
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+                className="h-7 rounded-[6px] border border-[#e5e5e5] bg-white px-2 text-xs text-[#111111] hover:bg-[#f5f5f5] disabled:opacity-40 inline-flex items-center gap-1"
+              >
+                <ChevronLeft className="h-3.5 w-3.5" />
+                <span>Назад</span>
+              </button>
+              <span className="font-mono px-2 text-[#111111]">
+                {page} / {totalPages}
+              </span>
+              <button
+                type="button"
+                disabled={page >= totalPages || isFetching}
+                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                className="h-7 rounded-[6px] border border-[#e5e5e5] bg-white px-2 text-xs text-[#111111] hover:bg-[#f5f5f5] disabled:opacity-40 inline-flex items-center gap-1"
+              >
+                <span>Вперёд</span>
+                <ChevronRight className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Модальное окно просмотра деталей ошибки или payload */}
@@ -307,7 +649,7 @@ export function Bitrix24SyncLogTable({ onSelectDeal }: Bitrix24SyncLogTableProps
           onClick={() => setSelectedLog(null)}
         >
           <div
-            className="w-full max-w-lg rounded-[16px] border border-[#e5e5e5] bg-white shadow-2xl p-5 space-y-4 max-h-[85vh] flex flex-col overflow-hidden"
+            className="w-full max-w-2xl rounded-[16px] border border-[#e5e5e5] bg-white shadow-2xl p-5 space-y-4 max-h-[85vh] flex flex-col overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between border-b border-[#e5e5e5] pb-3 flex-shrink-0">
@@ -315,16 +657,18 @@ export function Bitrix24SyncLogTable({ onSelectDeal }: Bitrix24SyncLogTableProps
                 <h3 className="text-sm font-semibold text-[#111111]">
                   Детали отправки лида в Битрикс24
                 </h3>
-                <p className="text-[11px] text-[#666666]">
-                  {formatDateTime(selectedLog.created_at)} • Статус: {selectedLog.status.toUpperCase()}
+                <p className="text-[11px] text-[#666666] font-mono">
+                  {formatDateTime(selectedLog.created_at)} • {selectedLog.status.toUpperCase()}
+                  {resolveSourceId(selectedLog) ? ` • ${resolveSourceId(selectedLog)}` : ""}
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => setSelectedLog(null)}
-                className="rounded-[6px] p-1 text-[#888888] hover:bg-[#f5f5f5] hover:text-[#111111]"
+                className="rounded-[6px] p-1.5 text-[#888888] hover:bg-[#f5f5f5] hover:text-[#111111]"
+                title="Закрыть детали"
               >
-                ✕
+                <X className="h-4 w-4" />
               </button>
             </div>
 
@@ -350,7 +694,7 @@ export function Bitrix24SyncLogTable({ onSelectDeal }: Bitrix24SyncLogTableProps
               {selectedLog.response_body && (
                 <div>
                   <p className="font-medium text-[#111111] mb-1">Ответ Битрикс24 (Response):</p>
-                  <pre className="rounded-[8px] bg-[#f8f8f8] border border-[#e5e5e5] p-2.5 font-mono text-[11px] text-[#222222] overflow-x-auto max-h-40">
+                  <pre className="rounded-[8px] bg-[#f8f8f8] border border-[#e5e5e5] p-2.5 font-mono text-[11px] text-[#222222] overflow-x-auto max-h-48">
                     {JSON.stringify(selectedLog.response_body, null, 2)}
                   </pre>
                 </div>
@@ -359,7 +703,7 @@ export function Bitrix24SyncLogTable({ onSelectDeal }: Bitrix24SyncLogTableProps
               {selectedLog.request_payload && (
                 <div>
                   <p className="font-medium text-[#111111] mb-1">Полезная нагрузка (Payload):</p>
-                  <pre className="rounded-[8px] bg-[#f8f8f8] border border-[#e5e5e5] p-2.5 font-mono text-[11px] text-[#222222] overflow-x-auto max-h-40">
+                  <pre className="rounded-[8px] bg-[#f8f8f8] border border-[#e5e5e5] p-2.5 font-mono text-[11px] text-[#222222] overflow-x-auto max-h-48">
                     {JSON.stringify(selectedLog.request_payload, null, 2)}
                   </pre>
                 </div>
