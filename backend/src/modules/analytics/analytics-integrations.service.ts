@@ -18,6 +18,7 @@ import {
 } from "./analytics.types.js";
 import { conversionDispatcher, maskToken } from "./conversion-dispatcher.service.js";
 import { getAgencyYandexToken } from "./platform-oauth.store.js";
+import { ensureYandexDefaultGoals } from "./yandex-goals.utils.js";
 
 function maskConfigSecrets(config: Record<string, unknown>): Record<string, unknown> {
   const result: Record<string, unknown> = { ...config };
@@ -99,6 +100,7 @@ export class AnalyticsIntegrationsService {
         ? "platform_agency"
         : "custom_token";
 
+    let agencyTokenForGoals = "";
     if (authMode === "platform_agency") {
       const agencyToken = await getAgencyYandexToken();
       if (!agencyToken) {
@@ -106,6 +108,7 @@ export class AnalyticsIntegrationsService {
           "Агентский аккаунт Яндекс Метрики не подключён в настройках платформы",
         );
       }
+      agencyTokenForGoals = agencyToken;
     }
 
     const encryptedConfig = this.processIncomingSecrets({}, rawConfig);
@@ -164,6 +167,15 @@ export class AnalyticsIntegrationsService {
     );
 
     if (!row) throw new Error("Failed to create integration");
+    if (
+      canonical === "yandex" &&
+      authMode === "platform_agency" &&
+      counterId &&
+      agencyTokenForGoals &&
+      process.env.NODE_ENV !== "test"
+    ) {
+      void ensureYandexDefaultGoals(counterId, agencyTokenForGoals).catch(() => {});
+    }
     return rowToDto(row);
   }
 
@@ -192,6 +204,7 @@ export class AnalyticsIntegrationsService {
         ? "platform_agency"
         : "custom_token";
 
+    let agencyTokenForGoals = "";
     if (authMode === "platform_agency") {
       const agencyToken = await getAgencyYandexToken();
       if (!agencyToken) {
@@ -199,6 +212,7 @@ export class AnalyticsIntegrationsService {
           "Агентский аккаунт Яндекс Метрики не подключён в настройках платформы",
         );
       }
+      agencyTokenForGoals = agencyToken;
     }
 
     const updatedConfig = this.processIncomingSecrets(existing.config || {}, incomingConfig);
@@ -261,6 +275,15 @@ export class AnalyticsIntegrationsService {
     );
 
     if (!updated) throw new Error("Failed to update integration");
+    if (
+      canonical === "yandex" &&
+      authMode === "platform_agency" &&
+      counterId &&
+      agencyTokenForGoals &&
+      process.env.NODE_ENV !== "test"
+    ) {
+      void ensureYandexDefaultGoals(counterId, agencyTokenForGoals).catch(() => {});
+    }
     return rowToDto(updated);
   }
 

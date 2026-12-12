@@ -426,4 +426,225 @@ describe("Site webhook payload parsing, handshake & CRM lead pipeline", () => {
       }),
     ).toBe("site_widget");
   });
+
+  it("propagates utm, clickIds (yclid/gclid), referrer, yandexuid and requestMeta into custom_fields and source_metadata", async () => {
+    const contactId = "contact-attr-1";
+    const newDealId = "deal-attr-1";
+
+    mockQueryOne.mockResolvedValueOnce(baseSiteRow);
+    mockTxQueryOne
+      .mockResolvedValueOnce({ id: systemUserId }) // fallbackUser
+      .mockResolvedValueOnce(null) // duplicate by phone
+      .mockResolvedValueOnce(null) // webMatch
+      .mockResolvedValueOnce({ id: pipelineId }) // pipeline check
+      .mockResolvedValueOnce({ id: newLeadStageId }) // stage select
+      .mockResolvedValueOnce(null) // activeDeal by contactId
+      .mockResolvedValueOnce({ position: 1 }); // MIN(position)
+
+    mockTxQueryOneOrThrow
+      .mockResolvedValueOnce({ id: contactId }) // INSERT INTO contacts
+      .mockResolvedValueOnce({
+        id: newDealId,
+        tenant_id: tenantId,
+        pipeline_id: pipelineId,
+        stage_id: newLeadStageId,
+        contact_id: contactId,
+        title: "Заявка с сайта (serviceru.ru): Лендинг AI-виджет",
+        description: "",
+        budget: "0",
+        currency: "RUB",
+        custom_fields: {},
+        closed_at: null,
+      });
+
+    mockTxQuery.mockResolvedValue([]);
+
+    await service.processWebhook(
+      token,
+      {
+        Name: "Ирина",
+        Phone: "+79109437787",
+        formname: "Лендинг AI-виджет",
+        utm_source: "yandex_search",
+        utm_medium: "aividzhet",
+        utm_campaign: "text1",
+        utm_content: "image1",
+        utm_term: "ai чат",
+        yclid: "8620982529033502719",
+        gclid: "gclid-test-1",
+        yandexuid: "9988776655",
+        ym_client_id: "1797086916696848402",
+        page_url: "https://serviceru.ru/?utm_source=yandex_search",
+        referrer: "https://yandex.ru/",
+        lead_stage: "submitted",
+      },
+      {
+        clientIp: "212.35.177.200",
+        userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130.0.0.0",
+      },
+    );
+
+    const dealInsertCall = mockTxQueryOneOrThrow.mock.calls.find(
+      (call) => typeof call[0] === "string" && call[0].includes("INSERT INTO deals"),
+    );
+    expect(dealInsertCall).toBeDefined();
+    const customFieldsJson = JSON.parse(String(dealInsertCall?.[1]?.[8]));
+    const sourceMetaJson = JSON.parse(String(dealInsertCall?.[1]?.[9]));
+
+    expect(customFieldsJson.utm_tags).toEqual({
+      utm_source: "yandex_search",
+      utm_medium: "aividzhet",
+      utm_campaign: "text1",
+      utm_content: "image1",
+      utm_term: "ai чат",
+    });
+    expect(customFieldsJson.click_ids).toEqual({
+      yclid: "8620982529033502719",
+      gclid: "gclid-test-1",
+    });
+    expect(customFieldsJson.page_url).toBe("https://serviceru.ru/?utm_source=yandex_search");
+    expect(customFieldsJson.referrer).toBe("https://yandex.ru/");
+    expect(customFieldsJson.yandexuid).toBe("9988776655");
+    expect(customFieldsJson.device_info).toMatchObject({
+      ip: "212.35.177.200",
+      os: "Windows",
+      browser: "Chrome",
+      deviceType: "desktop",
+    });
+
+    expect(sourceMetaJson.yclid).toBe("8620982529033502719");
+    expect(sourceMetaJson.referrer).toBe("https://yandex.ru/");
+    expect(sourceMetaJson.utm).toEqual(customFieldsJson.utm_tags);
+    expect(sourceMetaJson.clickIds).toEqual(customFieldsJson.click_ids);
+  });
+
+  it("extracts utm and yclid from page_url query string when flat fields are omitted", async () => {
+    const contactId = "contact-url-attr-1";
+    const newDealId = "deal-url-attr-1";
+
+    mockQueryOne.mockResolvedValueOnce(baseSiteRow);
+    mockTxQueryOne
+      .mockResolvedValueOnce({ id: systemUserId })
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ id: pipelineId })
+      .mockResolvedValueOnce({ id: newLeadStageId })
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ position: 1 });
+
+    mockTxQueryOneOrThrow
+      .mockResolvedValueOnce({ id: contactId })
+      .mockResolvedValueOnce({
+        id: newDealId,
+        tenant_id: tenantId,
+        pipeline_id: pipelineId,
+        stage_id: newLeadStageId,
+        contact_id: contactId,
+        title: "Заявка с сайта (serviceru.ru): Лендинг AI-виджет",
+        description: "",
+        budget: "0",
+        currency: "RUB",
+        custom_fields: {},
+        closed_at: null,
+      });
+
+    mockTxQuery.mockResolvedValue([]);
+
+    await service.processWebhook(token, {
+      Name: "Олег",
+      Phone: "+79100001122",
+      formname: "Лендинг AI-виджет",
+      page_url: "https://serviceru.ru/?utm_source=yandex&utm_campaign=brand&yclid=555777",
+      lead_stage: "submitted",
+    });
+
+    const dealInsertCall = mockTxQueryOneOrThrow.mock.calls.find(
+      (call) => typeof call[0] === "string" && call[0].includes("INSERT INTO deals"),
+    );
+    const customFieldsJson = JSON.parse(String(dealInsertCall?.[1]?.[8]));
+    const sourceMetaJson = JSON.parse(String(dealInsertCall?.[1]?.[9]));
+
+    expect(customFieldsJson.utm_tags).toEqual({
+      utm_source: "yandex",
+      utm_campaign: "brand",
+    });
+    expect(customFieldsJson.click_ids).toEqual({
+      yclid: "555777",
+    });
+    expect(sourceMetaJson.utm_source).toBe("yandex");
+    expect(sourceMetaJson.utm_campaign).toBe("brand");
+    expect(sourceMetaJson.yclid).toBe("555777");
+  });
+
+  it("enriches geo, screen and missing utm/clickIds from widget_analytics_events VISIT by ym_<ym_client_id>", async () => {
+    const contactId = "contact-visit-enrich-1";
+    const newDealId = "deal-visit-enrich-1";
+
+    mockQueryOne.mockResolvedValueOnce(baseSiteRow);
+    mockTxQueryOne
+      .mockResolvedValueOnce({ id: systemUserId })
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ id: pipelineId })
+      .mockResolvedValueOnce({ id: newLeadStageId })
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ position: 1 });
+
+    mockTxQueryOneOrThrow
+      .mockResolvedValueOnce({ id: contactId })
+      .mockResolvedValueOnce({
+        id: newDealId,
+        tenant_id: tenantId,
+        pipeline_id: pipelineId,
+        stage_id: newLeadStageId,
+        contact_id: contactId,
+        title: "Заявка с сайта (serviceru.ru): Лендинг AI-виджет",
+        description: "",
+        budget: "0",
+        currency: "RUB",
+        custom_fields: {},
+        closed_at: null,
+      });
+
+    mockTxQuery.mockImplementation(async (sql: unknown) => {
+      if (typeof sql === "string" && sql.includes("FROM widget_analytics_events")) {
+        return [
+          {
+            metadata: {
+              geo: { city: "Тула", country: "Россия", ip: "212.35.177.200" },
+              screen: "3440x1440x24x1",
+              utm: { utm_source: "yandex_search", utm_medium: "aividzhet" },
+              clickIds: { yclid: "17695097997426163711" },
+            },
+          },
+        ];
+      }
+      return [];
+    });
+
+    await service.processWebhook(token, {
+      Name: "Мария",
+      Phone: "+79109437799",
+      formname: "Лендинг AI-виджет",
+      ym_client_id: "1797059734209822305",
+      page_url: "https://serviceru.ru/",
+      lead_stage: "submitted",
+    });
+
+    const visitLookupCall = mockTxQuery.mock.calls.find(
+      (call) => typeof call[0] === "string" && call[0].includes("FROM widget_analytics_events"),
+    );
+    expect(visitLookupCall?.[1]?.[1]).toEqual([
+      "ym_1797059734209822305",
+      "1797059734209822305",
+    ]);
+
+    const dealInsertCall = mockTxQueryOneOrThrow.mock.calls.find(
+      (call) => typeof call[0] === "string" && call[0].includes("INSERT INTO deals"),
+    );
+    const customFieldsJson = JSON.parse(String(dealInsertCall?.[1]?.[8]));
+    expect(customFieldsJson.geo).toEqual({ city: "Тула", country: "Россия", ip: "212.35.177.200" });
+    expect(customFieldsJson.device_info).toEqual({ screen: "3440x1440x24x1" });
+    expect(customFieldsJson.utm_tags).toEqual({ utm_source: "yandex_search", utm_medium: "aividzhet" });
+    expect(customFieldsJson.click_ids).toEqual({ yclid: "17695097997426163711" });
+  });
 });

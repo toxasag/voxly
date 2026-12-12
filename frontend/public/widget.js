@@ -3594,6 +3594,27 @@
       }
     }
 
+    function fireYandexGoal(goalName) {
+      try {
+        var goalKey = 'getvoxly_ym_goal_' + channelAccountId + '_' + goalName;
+        if (safeSessionStorage.getItem(goalKey)) return;
+        if (typeof window.ym === 'function') {
+          var counters = [];
+          if (window.Ya && window.Ya.Metrika2 && typeof window.Ya.Metrika2.counters === 'function') {
+            counters = window.Ya.Metrika2.counters() || [];
+          }
+          if (counters.length > 0) {
+            safeSessionStorage.setItem(goalKey, '1');
+            for (var c = 0; c < counters.length; c++) {
+              if (counters[c] && counters[c].id) {
+                window.ym(counters[c].id, 'reachGoal', goalName);
+              }
+            }
+          }
+        }
+      } catch (err) {}
+    }
+
     function trackMessengerClick(mType, spamFlags) {
       if (spamFlags && (spamFlags.isPasted || spamFlags.hasUrl)) {
         return;
@@ -4700,6 +4721,9 @@
         if (parsedEmail) {
           safeStorage.setItem(STORAGE_KEY_LEAD_EMAIL, parsedEmail);
         }
+        if (parsedPhone || parsedEmail) {
+          fireYandexGoal('lead');
+        }
         var parsedName = extractClientName(text);
         if (parsedName && !safeStorage.getItem(STORAGE_KEY_LEAD_NAME)) {
           safeStorage.setItem(STORAGE_KEY_LEAD_NAME, parsedName);
@@ -4822,6 +4846,7 @@
 
         if (res.ok) {
           hideNetworkStatus();
+          fireYandexGoal('chat');
           var json = await res.json();
           var result = json && json.data;
           if (result && Array.isArray(result.replies) && result.replies.length > 0) {
