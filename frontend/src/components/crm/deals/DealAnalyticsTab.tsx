@@ -33,6 +33,7 @@ import { Skeleton } from "@/components/shared/Skeleton";
 import { EmptyState } from "@/components/shared/EmptyState";
 import { useContact } from "@/lib/api/use-contacts";
 import type { DealDTO } from "@/lib/api/use-deals";
+import { resolveSourceMetadata } from "@/lib/utils/source-metadata";
 import { toast } from "sonner";
 
 interface DealAnalyticsTabProps {
@@ -163,6 +164,19 @@ export function DealAnalyticsTab({ deal }: DealAnalyticsTabProps) {
 
   const dealFields = (deal.customFields ?? {}) as Record<string, unknown>;
   const contactFields = ((contactQuery.data?.customFields ?? {}) as Record<string, unknown>);
+  const dealSourceMeta = (deal.sourceMetadata ?? {}) as Record<string, unknown>;
+  const resolvedDealMeta = resolveSourceMetadata({
+    sourceMetadata: deal.sourceMetadata,
+    customFields: deal.customFields,
+    createdAt: deal.createdAt,
+  });
+  const resolvedContactMeta = contactQuery.data
+    ? resolveSourceMetadata({
+        sourceMetadata: contactQuery.data.sourceMetadata,
+        customFields: contactQuery.data.customFields,
+        createdAt: contactQuery.data.createdAt,
+      })
+    : null;
 
   // Объединяем поля: приоритет отдаётся данным сделки, если в сделке нет — берём из контакта
   const mergedFields: Record<string, unknown> = {
@@ -171,40 +185,74 @@ export function DealAnalyticsTab({ deal }: DealAnalyticsTabProps) {
   };
 
   // 1. Источник заявки
-  const pageUrl = (mergedFields.page_url as string | undefined) || (mergedFields.last_page_url as string | undefined) || (mergedFields.pageUrl as string | undefined);
-  const referrer = (mergedFields.referrer as string | undefined);
-  const visitCount = typeof mergedFields.visit_count === "number" ? mergedFields.visit_count : typeof mergedFields.visitCount === "number" ? mergedFields.visitCount : undefined;
+  const pageUrl =
+    (mergedFields.page_url as string | undefined) ||
+    (mergedFields.last_page_url as string | undefined) ||
+    (mergedFields.pageUrl as string | undefined) ||
+    resolvedDealMeta.page.url ||
+    resolvedContactMeta?.page.url ||
+    undefined;
+  const referrer =
+    (mergedFields.referrer as string | undefined) ||
+    resolvedDealMeta.referrer ||
+    resolvedContactMeta?.referrer ||
+    undefined;
+  const visitCount =
+    typeof mergedFields.visit_count === "number"
+      ? mergedFields.visit_count
+      : typeof mergedFields.visitCount === "number"
+        ? mergedFields.visitCount
+        : resolvedDealMeta.visitCount ?? resolvedContactMeta?.visitCount;
   const pageHistory = (Array.isArray(mergedFields.page_history) ? mergedFields.page_history : Array.isArray(mergedFields.pageHistory) ? mergedFields.pageHistory : []) as PageHistoryItem[];
   const webchatVisitorId = (mergedFields.webchat_visitor_id as string | undefined) || (mergedFields.visitorId as string | undefined);
 
   // Канал поступления
   const dealTitleLower = (deal?.title || "").toLowerCase();
-  const channel = contactQuery.data?.channel || (dealTitleLower.includes("webchat") || dealTitleLower.includes("онлайн-чат") ? "webchat" : "unknown");
+  const channel =
+    contactQuery.data?.channel ||
+    (dealSourceMeta.channel === "site"
+      ? "site"
+      : dealTitleLower.includes("webchat") || dealTitleLower.includes("онлайн-чат")
+        ? "webchat"
+        : "unknown");
 
-  // 2. UTM-метки
-  const utmTags = (
-    typeof dealFields.utm_tags === "object" && dealFields.utm_tags !== null && Object.keys(dealFields.utm_tags).length > 0
-      ? dealFields.utm_tags
-      : typeof contactFields.utm_tags === "object" && contactFields.utm_tags !== null && Object.keys(contactFields.utm_tags).length > 0
-        ? contactFields.utm_tags
-        : {}
-  ) as Record<string, string>;
+  // 2. UTM-метки (поддерживаем как customFields.utm_tags, так и плоский sourceMetadata сайта)
+  const utmTags = {
+    ...(resolvedContactMeta?.utm ?? {}),
+    ...resolvedDealMeta.utm,
+  } as Record<string, string>;
 
   // 3. Рекламные идентификаторы
-  const clickIds = (
-    typeof dealFields.click_ids === "object" && dealFields.click_ids !== null && Object.keys(dealFields.click_ids).length > 0
-      ? dealFields.click_ids
-      : typeof contactFields.click_ids === "object" && contactFields.click_ids !== null && Object.keys(contactFields.click_ids).length > 0
-        ? contactFields.click_ids
-        : {}
-  ) as Record<string, string>;
+  const clickIds = {
+    ...(resolvedContactMeta?.clickIds ?? {}),
+    ...resolvedDealMeta.clickIds,
+  } as Record<string, string>;
 
   // 4. Счётчики аналитики
-  const ymUid = (mergedFields.ym_uid as string | undefined) || (mergedFields.ymUid as string | undefined);
-  const yandexuid = (mergedFields.yandexuid as string | undefined);
-  const gaId = (mergedFields.ga_id as string | undefined) || (mergedFields.gaId as string | undefined);
-  const fbId = (mergedFields.fb_id as string | undefined) || (mergedFields.fbId as string | undefined);
-  const tmrLvid = (mergedFields.tmr_lvid as string | undefined) || (mergedFields.tmrLvid as string | undefined);
+  const ymUid =
+    (mergedFields.ym_uid as string | undefined) ||
+    (mergedFields.ymUid as string | undefined) ||
+    resolvedDealMeta.analytics.ymUid ||
+    resolvedContactMeta?.analytics.ymUid;
+  const yandexuid =
+    (mergedFields.yandexuid as string | undefined) ||
+    resolvedDealMeta.analytics.yandexuid ||
+    resolvedContactMeta?.analytics.yandexuid;
+  const gaId =
+    (mergedFields.ga_id as string | undefined) ||
+    (mergedFields.gaId as string | undefined) ||
+    resolvedDealMeta.analytics.gaId ||
+    resolvedContactMeta?.analytics.gaId;
+  const fbId =
+    (mergedFields.fb_id as string | undefined) ||
+    (mergedFields.fbId as string | undefined) ||
+    resolvedDealMeta.analytics.fbId ||
+    resolvedContactMeta?.analytics.fbId;
+  const tmrLvid =
+    (mergedFields.tmr_lvid as string | undefined) ||
+    (mergedFields.tmrLvid as string | undefined) ||
+    resolvedDealMeta.analytics.tmrLvid ||
+    resolvedContactMeta?.analytics.tmrLvid;
   const deviceFingerprint = (mergedFields.device_fingerprint as string | undefined) || (mergedFields.deviceFingerprint as string | undefined);
 
   // 5. Данные устройства
@@ -233,7 +281,6 @@ export function DealAnalyticsTab({ deal }: DealAnalyticsTabProps) {
   const geoLon = rawGeo?.longitude !== undefined && rawGeo.longitude !== null ? Number(rawGeo.longitude) : NaN;
   const hasValidCoords = Number.isFinite(geoLat) && Number.isFinite(geoLon);
 
-  const dealSourceMeta = (deal.sourceMetadata ?? {}) as Record<string, unknown>;
   const rawAttributionMatch = (
     dealFields.attribution_match && typeof dealFields.attribution_match === "object"
       ? dealFields.attribution_match
@@ -321,6 +368,12 @@ export function DealAnalyticsTab({ deal }: DealAnalyticsTabProps) {
               <TagPill color="emerald">
                 <span className="flex items-center gap-1">
                   <Phone className="w-3 h-3" /> WhatsApp
+                </span>
+              </TagPill>
+            ) : channel === "web_form" || channel === "site" || dealSourceMeta.channel === "site" ? (
+              <TagPill color="violet">
+                <span className="flex items-center gap-1">
+                  <Globe className="w-3 h-3" /> Форма на сайте
                 </span>
               </TagPill>
             ) : (
