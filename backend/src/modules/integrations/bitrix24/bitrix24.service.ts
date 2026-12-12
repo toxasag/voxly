@@ -35,6 +35,12 @@ export const RETRY_BASE_INTERVAL_MS = 5 * 60_000;
 export const RETRY_MAX_INTERVAL_MS = 60 * 60_000;
 /** Если `skipped` появился позже последней ошибки больше чем на это время, повтор отменён настройками канала. */
 const RETRY_ABANDON_SKIP_GAP_MS = 150_000;
+/**
+ * Таймаут ответа Б24 неоднозначен: портал мог создать лид уже после обрыва. Поэтому после таймаута
+ * автоповтор идёт реже и не более чем MAX_TIMEOUT_AUTO_ATTEMPTS раз — дальше только вручную.
+ */
+export const RETRY_TIMEOUT_MIN_INTERVAL_MS = 30 * 60_000;
+export const MAX_TIMEOUT_AUTO_ATTEMPTS = 3;
 
 /** Сделки, по которым сейчас идёт повторная отправка (защита от дублей в одном процессе). */
 const retryInFlight = new Set<string>();
@@ -1671,12 +1677,16 @@ export class Bitrix24Service {
         attempts: string;
         last_error_at: Date | string;
         last_skipped_at: Date | string | null;
+        timeout_attempts: string;
+        last_error_message: string | null;
       }>(
         `SELECT l.tenant_id,
                 l.deal_id,
                 COUNT(*) FILTER (WHERE l.status = 'error')::text AS attempts,
                 MAX(l.created_at) FILTER (WHERE l.status = 'error') AS last_error_at,
-                MAX(l.created_at) FILTER (WHERE l.status = 'skipped') AS last_skipped_at
+                MAX(l.created_at) FILTER (WHERE l.status = 'skipped') AS last_skipped_at,
+                COUNT(*) FILTER (WHERE l.status = 'error' AND l.error_message ILIKE 'Таймаут соединения%')::text AS timeout_attempts,
+                (array_agg(l.error_message ORDER BY l.created_at DESC) FILTER (WHERE l.status = 'error'))[1] AS last_error_message
          FROM bitrix24_sync_logs l
          JOIN deals d ON d.id = l.deal_id AND d.tenant_id = l.tenant_id AND d.deleted_at IS NULL
          WHERE l.deal_id IS NOT NULL
@@ -1701,10 +1711,15 @@ export class Bitrix24Service {
         }
       }
 
-      const intervalMs = Math.min(
+      const lastWasTimeout = (row.last_error_message ?? "").startsWith("Таймаут соединения");
+      const timeoutAttempts = parseInt(row.timeout_attempts, 10) || 0;
+      if (lastWasTimeout && timeoutAttempts > MAX_TIMEOUT_AUTO_ATTEMPTS) continue;
+
+      let intervalMs = Math.min(
         RETRY_MAX_INTERVAL_MS,
         RETRY_BASE_INTERVAL_MS * 2 ** Math.min(Math.max(attempts - 1, 0), 10),
       );
+      if (lastWasTimeout) intervalMs = Math.max(intervalMs, RETRY_TIMEOUT_MIN_INTERVAL_MS);
       if (now.getTime() - lastErrorMs < intervalMs) continue;
 
       due.push({ tenantId: row.tenant_id, dealId: row.deal_id, attempts });

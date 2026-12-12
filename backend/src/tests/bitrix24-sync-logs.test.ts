@@ -308,5 +308,21 @@ describe("Bitrix24 Sync Logs and Retry Service", () => {
       ]);
       expect(due.find((d) => d.dealId === "capped-hourly")?.tenantId).toBe("t2");
     });
+
+    it("retries timed-out deals rarely and stops auto-retry after repeated timeouts", async () => {
+      const now = new Date("2026-12-11T15:00:00.000Z");
+      const minutesAgo = (m: number) => new Date(now.getTime() - m * 60_000);
+      const timeoutMsg = "Таймаут соединения с Битрикс24 (60 с)";
+      vi.spyOn(dbClient, "query").mockResolvedValueOnce([
+        { tenant_id: "t1", deal_id: "timeout-too-early", attempts: "1", last_error_at: minutesAgo(10), last_skipped_at: null, timeout_attempts: "1", last_error_message: timeoutMsg },
+        { tenant_id: "t1", deal_id: "timeout-due", attempts: "1", last_error_at: minutesAgo(31), last_skipped_at: null, timeout_attempts: "1", last_error_message: timeoutMsg },
+        { tenant_id: "t1", deal_id: "timeout-exhausted", attempts: "4", last_error_at: minutesAgo(300), last_skipped_at: null, timeout_attempts: "4", last_error_message: timeoutMsg },
+        { tenant_id: "t1", deal_id: "network-error", attempts: "1", last_error_at: minutesAgo(6), last_skipped_at: null, timeout_attempts: "1", last_error_message: "Сбой сетевого соединения с Битрикс24" },
+      ]);
+
+      const due = await bitrix24Service.findDueFailedLeads(10, now);
+
+      expect(due.map((d) => d.dealId)).toEqual(["timeout-due", "network-error"]);
+    });
   });
 });
