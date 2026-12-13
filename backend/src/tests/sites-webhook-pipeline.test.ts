@@ -6,6 +6,7 @@ import {
   extractIdempotencyKey,
   isSiteWebhookHandshake,
   normalizeLeadStage,
+  parseWebhookCookies,
 } from "../modules/channels/sites/sites.service.js";
 import { resolveLeadSource } from "../modules/integrations/bitrix24/bitrix24.service.js";
 import { leadNotificationQueue } from "../modules/crm/leads/lead-notification.queue.js";
@@ -643,7 +644,7 @@ describe("Site webhook payload parsing, handshake & CRM lead pipeline", () => {
     );
     const customFieldsJson = JSON.parse(String(dealInsertCall?.[1]?.[8]));
     expect(customFieldsJson.geo).toEqual({ city: "Тула", country: "Россия", ip: "212.35.177.200" });
-    expect(customFieldsJson.device_info).toEqual({ screen: "3440x1440x24x1" });
+    expect(customFieldsJson.device_info).toEqual({ ip: "212.35.177.200", screen: "3440x1440x24x1" });
     expect(customFieldsJson.utm_tags).toEqual({ utm_source: "yandex_search", utm_medium: "aividzhet" });
     expect(customFieldsJson.click_ids).toEqual({ yclid: "17695097997426163711" });
   });
@@ -692,5 +693,137 @@ describe("Site webhook payload parsing, handshake & CRM lead pipeline", () => {
     expect(contactInsertCall?.[1]?.[2]).toBe(""); // last_name
     expect(contactInsertCall?.[1]?.[3]).toBe("+79991112233"); // phone
     expect(contactInsertCall?.[1]?.[8]).toBe(""); // notes (NOT NULL)
+  });
+
+  it("parseWebhookCookies extracts _ym_uid, _ga, getvoxly_vid_*, getvoxly_utm, getvoxly_clicks, TILDAUTM, _fbp, tmr_lvid", () => {
+    const rawCookies =
+      "_ym_uid=1788351208559265536; _ga=GA1.2.1993383378.1797173018; " +
+      "getvoxly_vid_8cd5269f-1cfd-42a2-bfcb-86b21c86b0c7=ym_1788351208559265536; " +
+      "getvoxly_utm=%7B%22utm_source%22%3A%22google%22%2C%22utm_medium%22%3A%22cpc%22%7D; " +
+      "getvoxly_clicks=%7B%22gclid%22%3A%22TEST_GCLID_123%22%7D; " +
+      "TILDAUTM=utm_source%3Dyandex%7C%7C%7Cutm_campaign%3Dtilda_camp%7C%7C%7Cyclid%3D999888; " +
+      "_fbp=fb.1.179717.444555; tmr_lvid=tmr-777; tildauid=a5847d4a";
+
+    const parsed = parseWebhookCookies(rawCookies);
+    expect(parsed.ymClientId).toBe("1788351208559265536");
+    expect(parsed.gaClientId).toBe("1993383378.1797173018");
+    expect(parsed.visitorId).toBe("ym_1788351208559265536");
+    expect(parsed.fbId).toBe("fb.1.179717.444555");
+    expect(parsed.tmrLvid).toBe("tmr-777");
+    expect(parsed.utmTags).toEqual({
+      utm_source: "google",
+      utm_medium: "cpc",
+      utm_campaign: "tilda_camp",
+    });
+    expect(parsed.clickIds).toEqual({
+      gclid: "TEST_GCLID_123",
+      yclid: "999888",
+    });
+  });
+
+  it("enriches Tilda webhook from COOKIES, same-domain Referer, and widget_analytics_events VISIT", async () => {
+    const contactId = "contact-tilda-cookies-1";
+    const newDealId = "deal-tilda-cookies-1";
+    const tildaSiteRow = {
+      ...baseSiteRow,
+      name: "https://www.atlas10pro.site/",
+      site_url: "https://www.atlas10pro.site/",
+    };
+
+    mockQueryOne.mockResolvedValueOnce(tildaSiteRow);
+    mockTxQueryOne
+      .mockResolvedValueOnce({ id: systemUserId }) // fallbackUser
+      .mockResolvedValueOnce(null) // duplicate by phone
+      .mockResolvedValueOnce(null) // webMatch
+      .mockResolvedValueOnce({ id: pipelineId }) // pipeline check
+      .mockResolvedValueOnce({ id: newLeadStageId }) // stage select
+      .mockResolvedValueOnce(null) // activeDeal
+      .mockResolvedValueOnce({ position: 1 }); // MIN(position)
+
+    mockTxQueryOneOrThrow
+      .mockResolvedValueOnce({ id: contactId })
+      .mockResolvedValueOnce({
+        id: newDealId,
+        tenant_id: tenantId,
+        pipeline_id: pipelineId,
+        stage_id: newLeadStageId,
+        contact_id: contactId,
+        title: "Заявка с сайта (https://www.atlas10pro.site/): form6819773601",
+        description: "",
+        budget: "0",
+        currency: "RUB",
+        custom_fields: {},
+        closed_at: null,
+      });
+
+    mockTxQuery.mockImplementation(async (sql: unknown) => {
+      if (typeof sql === "string" && sql.includes("FROM widget_analytics_events")) {
+        return [
+          {
+            metadata: {
+              geo: { ip: "109.252.221.252", city: "Москва", country: "Россия", timezone: "Europe/Moscow" },
+              screen: "1680x1050x24x2",
+              visitCount: 2,
+              pageUrl: "https://www.atlas10pro.site/relokant?gclid=VISIT_GCLID&utm_source=google",
+              utm: { utm_source: "google", utm_medium: "cpc" },
+              clickIds: { gclid: "VISIT_GCLID" },
+            },
+          },
+        ];
+      }
+      return [];
+    });
+
+    await service.processWebhook(
+      token,
+      {
+        Name: "тест",
+        Phone: "+7 (988) 989-89-89",
+        formid: "form6819773601",
+        tranid: "34964009:8881364303",
+        COOKIES:
+          "_ym_uid=1788351208559265536; _ga=GA1.2.1993383378.1797173018; " +
+          "getvoxly_vid_8cd5269f-1cfd-42a2-bfcb-86b21c86b0c7=ym_1788351208559265536; tildauid=a5847d4a",
+      },
+      {
+        clientIp: "87.242.111.251",
+        userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/130.0.0.0",
+        referer: "https://www.atlas10pro.site/relokant",
+      },
+    );
+
+    const dealInsertCall = mockTxQueryOneOrThrow.mock.calls.find(
+      (call) => typeof call[0] === "string" && call[0].includes("INSERT INTO deals"),
+    );
+    expect(dealInsertCall).toBeDefined();
+    const dealDescription = String(dealInsertCall?.[1]?.[5]);
+    const customFieldsJson = JSON.parse(String(dealInsertCall?.[1]?.[8]));
+    const sourceMetaJson = JSON.parse(String(dealInsertCall?.[1]?.[9]));
+
+    expect(dealDescription).not.toContain("COOKIES:");
+    expect(dealDescription).not.toContain("tranid:");
+    expect(dealDescription).toContain("https://www.atlas10pro.site/relokant");
+
+    expect(customFieldsJson.ym_uid).toBe("1788351208559265536");
+    expect(customFieldsJson.ga_id).toBe("1993383378.1797173018");
+    expect(customFieldsJson.webchat_visitor_id).toBe("ym_1788351208559265536");
+    expect(customFieldsJson.page_url).toBe("https://www.atlas10pro.site/relokant");
+    expect(customFieldsJson.referrer).toBeUndefined();
+    expect(customFieldsJson.visit_count).toBe(2);
+    expect(customFieldsJson.geo).toMatchObject({ city: "Москва", ip: "109.252.221.252" });
+    expect(customFieldsJson.device_info).toMatchObject({
+      ip: "109.252.221.252",
+      screen: "1680x1050x24x2",
+      timezone: "Europe/Moscow",
+      os: "macOS",
+      browser: "Chrome",
+    });
+    expect(customFieldsJson.utm_tags).toEqual({ utm_source: "google", utm_medium: "cpc" });
+    expect(customFieldsJson.click_ids).toEqual({ gclid: "VISIT_GCLID" });
+
+    expect(sourceMetaJson.ym_client_id).toBe("1788351208559265536");
+    expect(sourceMetaJson.ga_client_id).toBe("1993383378.1797173018");
+    expect(sourceMetaJson.page_url).toBe("https://www.atlas10pro.site/relokant");
+    expect(sourceMetaJson.referrer).toBeNull();
   });
 });
