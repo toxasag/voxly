@@ -148,6 +148,16 @@ function normalizeGaClientId(raw: string): string {
   return (match?.[1] || trimmed).trim();
 }
 
+function extractGclCookieClickId(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const parts = trimmed.split(".");
+  if (parts.length >= 3 && parts[0]?.toUpperCase() === "GCL") {
+    return parts.slice(2).join(".").trim();
+  }
+  return "";
+}
+
 function isSameSiteHost(urlA?: string | null, urlB?: string | null): boolean {
   if (!urlA || !urlB) return false;
   try {
@@ -181,6 +191,8 @@ export function parseWebhookCookies(rawCookieStr?: string | null): ParsedWebhook
 
   let fbp = "";
   let fbc = "";
+  let gclAwId = "";
+  let gclGbId = "";
 
   for (const part of rawCookieStr.split(";")) {
     const trimmed = part.trim();
@@ -202,6 +214,10 @@ export function parseWebhookCookies(rawCookieStr?: string | null): ParsedWebhook
       fbp = val;
     } else if (name === "_fbc" && !fbc) {
       fbc = val;
+    } else if (name === "_gcl_aw" && !gclAwId) {
+      gclAwId = extractGclCookieClickId(val);
+    } else if (name === "_gcl_gb" && !gclGbId) {
+      gclGbId = extractGclCookieClickId(val);
     } else if (name === "tmr_lvid" && !result.tmrLvid) {
       result.tmrLvid = val;
     } else if (
@@ -252,6 +268,13 @@ export function parseWebhookCookies(rawCookieStr?: string | null): ParsedWebhook
         }
       }
     }
+  }
+
+  if (gclAwId && !result.clickIds.gclid) {
+    result.clickIds.gclid = gclAwId;
+  }
+  if (gclGbId && !result.clickIds.gbraid) {
+    result.clickIds.gbraid = gclGbId;
   }
 
   result.fbId = fbp || fbc;

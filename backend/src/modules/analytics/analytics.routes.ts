@@ -2,7 +2,11 @@ import type { FastifyPluginAsync } from "fastify";
 import { z } from "zod";
 import { AnalyticsService } from "./analytics.service.js";
 import { analyticsIntegrationsService } from "./analytics-integrations.service.js";
-import { analyticsOAuthService } from "./analytics-oauth.service.js";
+import {
+  analyticsOAuthService,
+  type GoogleAdsFeedEventType,
+  type GoogleAdsFeedOptions,
+} from "./analytics-oauth.service.js";
 import { attributionEngineService } from "./attribution-engine.service.js";
 import { preChatModalService } from "./prechat-modal.service.js";
 import { authenticatePlugin } from "../../plugins/authenticate.js";
@@ -272,10 +276,51 @@ export const analyticsRoutes: FastifyPluginAsync = async (app) => {
    */
   app.get("/google-ads-feed/:token", async (request, reply) => {
     const { token } = z.object({ token: z.string().min(10) }).parse(request.params);
-    const csv = await analyticsOAuthService.generateGoogleAdsCsv(token);
+    const query = z
+      .object({
+        site: z.string().max(255).optional(),
+        tz: z.string().max(100).optional(),
+        timezone: z.string().max(100).optional(),
+        currency: z.string().max(10).optional(),
+        days: z.coerce.number().int().min(1).max(90).optional(),
+        chatName: z.string().max(120).optional(),
+        leadName: z.string().max(120).optional(),
+        purchaseName: z.string().max(120).optional(),
+        events: z.string().max(100).optional(),
+        includeBraid: z.string().optional(),
+        sample: z.string().optional(),
+      })
+      .parse(request.query);
+
+    const parsedEvents = query.events
+      ? query.events
+          .split(",")
+          .map((item) => item.trim().toLowerCase())
+          .filter(
+            (item): item is GoogleAdsFeedEventType =>
+              item === "chat" || item === "lead" || item === "purchase",
+          )
+      : undefined;
+
+    const feedOptions: GoogleAdsFeedOptions = {
+      site: query.site,
+      tz: query.tz,
+      timezone: query.timezone,
+      currency: query.currency,
+      days: query.days,
+      chatName: query.chatName,
+      leadName: query.leadName,
+      purchaseName: query.purchaseName,
+      events: parsedEvents && parsedEvents.length > 0 ? parsedEvents : undefined,
+      includeBraid: query.includeBraid === "1" || query.includeBraid === "true",
+      sample: query.sample === "1" || query.sample === "true",
+    };
+
+    const csv = await analyticsOAuthService.generateGoogleAdsCsv(token, feedOptions);
     return reply
       .header("Content-Type", "text/csv; charset=utf-8")
       .header("Content-Disposition", 'inline; filename="getvoxly-google-ads-conversions.csv"')
+      .header("Cache-Control", "no-store, max-age=0")
       .send(csv);
   });
 
@@ -631,10 +676,62 @@ export const analyticsRoutes: FastifyPluginAsync = async (app) => {
    * Подписанная HTTPS-ссылка CSV-фида офлайн-конверсий для Google Ads (Scheduled Uploads)
    */
   app.get("/google-ads-feed-url", { onRequest: canRead }, async (request, reply) => {
-    const { conversionName } = z
-      .object({ conversionName: z.string().optional() })
+    const query = z
+      .object({
+        conversionName: z.string().max(120).optional(),
+        site: z.string().max(255).optional(),
+        tz: z.string().max(100).optional(),
+        timezone: z.string().max(100).optional(),
+        currency: z.string().max(10).optional(),
+        days: z.coerce.number().int().min(1).max(90).optional(),
+        chatName: z.string().max(120).optional(),
+        leadName: z.string().max(120).optional(),
+        purchaseName: z.string().max(120).optional(),
+        events: z.string().max(100).optional(),
+        includeBraid: z.string().optional(),
+      })
       .parse(request.query);
-    const data = analyticsOAuthService.getGoogleAdsFeedUrl(request.tenant_id, conversionName);
+
+    const parsedEvents = query.events
+      ? query.events
+          .split(",")
+          .map((item) => item.trim().toLowerCase())
+          .filter(
+            (item): item is GoogleAdsFeedEventType =>
+              item === "chat" || item === "lead" || item === "purchase",
+          )
+      : undefined;
+
+    const hasUniversalParams = Boolean(
+      query.site ||
+        query.tz ||
+        query.timezone ||
+        query.currency ||
+        query.days ||
+        query.chatName ||
+        query.leadName ||
+        query.purchaseName ||
+        parsedEvents?.length ||
+        query.includeBraid,
+    );
+
+    const data = hasUniversalParams
+      ? analyticsOAuthService.getGoogleAdsFeedUrl(request.tenant_id, {
+          site: query.site,
+          tz: query.tz || query.timezone,
+          currency: query.currency,
+          days: query.days,
+          chatName: query.chatName,
+          leadName:
+            query.leadName ||
+            (query.conversionName && query.conversionName !== "GetVoxly Lead"
+              ? query.conversionName
+              : undefined),
+          purchaseName: query.purchaseName,
+          events: parsedEvents && parsedEvents.length > 0 ? parsedEvents : undefined,
+          includeBraid: query.includeBraid === "1" || query.includeBraid === "true",
+        })
+      : analyticsOAuthService.getGoogleAdsFeedUrl(request.tenant_id, query.conversionName);
     return reply.send({ data });
   });
   });

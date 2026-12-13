@@ -826,4 +826,19 @@ describe("Site webhook payload parsing, handshake & CRM lead pipeline", () => {
     expect(sourceMetaJson.page_url).toBe("https://www.atlas10pro.site/relokant");
     expect(sourceMetaJson.referrer).toBeNull();
   });
+
+  it("extracts gclid and gbraid fallback from Google Conversion Linker cookies (_gcl_aw / _gcl_gb) without overriding explicit clickIds", () => {
+    const fromLinkerOnly = parseWebhookCookies(
+      "_ym_uid=111222333; _gcl_aw=GCL.1734112233.Cj0KCQiA_FROM_GCL_AW; _gcl_gb=GCL.1734112233.0AAAA_FROM_GCL_GB",
+    );
+    expect(fromLinkerOnly.clickIds).toEqual({
+      gclid: "Cj0KCQiA_FROM_GCL_AW",
+      gbraid: "0AAAA_FROM_GCL_GB",
+    });
+
+    const explicitPriority = parseWebhookCookies(
+      "_gcl_aw=GCL.1734112233.OLD_GCL_AW; getvoxly_clicks=%7B%22gclid%22%3A%22EXPLICIT_URL_GCLID%22%7D",
+    );
+    expect(explicitPriority.clickIds.gclid).toBe("EXPLICIT_URL_GCLID");
+  });
 });
