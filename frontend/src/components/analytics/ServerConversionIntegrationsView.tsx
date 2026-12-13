@@ -402,6 +402,14 @@ export function ServerConversionIntegrationsView() {
   const [sheetGa4MeasurementId, setSheetGa4MeasurementId] = useState("");
   const [sheetGa4ApiSecret, setSheetGa4ApiSecret] = useState("");
   const [sheetTestEventCode, setSheetTestEventCode] = useState("");
+  const [sheetFeedTz, setSheetFeedTz] = useState(() => {
+    try {
+      return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+    } catch {
+      return "UTC";
+    }
+  });
+  const [sheetFeedCurrency, setSheetFeedCurrency] = useState("");
   const [sheetIsActive, setSheetIsActive] = useState(true);
   const [sheetEventRules, setSheetEventRules] = useState({
     onLeadCreated: true,
@@ -452,6 +460,45 @@ export function ServerConversionIntegrationsView() {
     });
     return Array.from(set);
   }, [integrations]);
+
+  const computedSheetFeedUrl = useMemo(() => {
+    if (!googleAdsFeed?.feedUrl) return "";
+    try {
+      const url = new URL(googleAdsFeed.feedUrl);
+      const cleanSite = sheetSiteUrl.trim();
+      if (cleanSite) {
+        try {
+          const parsedSite = new URL(
+            /^https?:\/\//i.test(cleanSite) ? cleanSite : `https://${cleanSite}`,
+          );
+          url.searchParams.set(
+            "site",
+            parsedSite.hostname.replace(/^www\./i, "").toLowerCase(),
+          );
+        } catch {
+          url.searchParams.delete("site");
+        }
+      } else {
+        url.searchParams.delete("site");
+      }
+
+      if (sheetFeedTz.trim()) {
+        url.searchParams.set("tz", sheetFeedTz.trim());
+      } else {
+        url.searchParams.delete("tz");
+      }
+
+      const cleanCurrency = sheetFeedCurrency.trim().toUpperCase();
+      if (/^[A-Z]{3}$/.test(cleanCurrency)) {
+        url.searchParams.set("currency", cleanCurrency);
+      } else {
+        url.searchParams.delete("currency");
+      }
+      return url.toString();
+    } catch {
+      return googleAdsFeed.feedUrl;
+    }
+  }, [googleAdsFeed?.feedUrl, sheetSiteUrl, sheetFeedTz, sheetFeedCurrency]);
 
   // Отфильтрованные интеграции
   const filteredIntegrations = useMemo(() => {
@@ -1681,28 +1728,78 @@ export function ServerConversionIntegrationsView() {
                     </div>
 
                     {googleAdsFeed?.feedUrl && (
-                      <div className="border-t border-[#f0f0f0] pt-2.5 space-y-1.5">
+                      <div className="border-t border-[#f0f0f0] pt-2.5 space-y-2">
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-[10.5px] font-semibold text-[#111111]">
                             3. Автоматический HTTPS CSV-фид (без API-ключей):
                           </span>
                           <button
                             type="button"
-                            onClick={() => copyToClipboard(googleAdsFeed.feedUrl, "Ссылка CSV-фида Google Ads")}
+                            onClick={() =>
+                              copyToClipboard(
+                                computedSheetFeedUrl || googleAdsFeed.feedUrl,
+                                "Ссылка CSV-фида Google Ads",
+                              )
+                            }
                             className="inline-flex items-center gap-1 rounded-[5px] border border-[#e5e5e5] bg-white px-2 py-0.5 text-[10px] font-medium text-[#111111] hover:border-[#4a38f5] hover:text-[#4a38f5]"
                           >
                             <Copy className="h-2.5 w-2.5" />
                             <span>Копировать URL</span>
                           </button>
                         </div>
+                        <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+                          <div className="space-y-1">
+                            <label className="text-[10px] font-medium text-[#666666]">
+                              Часовой пояс фида (IANA)
+                            </label>
+                            <input
+                              type="text"
+                              list="google-ads-feed-tz-list"
+                              value={sheetFeedTz}
+                              onChange={(e) => setSheetFeedTz(e.target.value)}
+                              placeholder="UTC, Asia/Dubai, Europe/Moscow"
+                              className="h-7 w-full rounded-[6px] border border-[#e5e5e5] bg-white px-2 text-xs font-mono text-[#111111] placeholder:text-[#888888] focus:border-[#4a38f5] focus:outline-hidden"
+                            />
+                            <datalist id="google-ads-feed-tz-list">
+                              <option value="UTC" />
+                              <option value="Asia/Dubai" />
+                              <option value="Europe/Moscow" />
+                              <option value="Europe/London" />
+                              <option value="Europe/Berlin" />
+                              <option value="America/New_York" />
+                              <option value="Asia/Almaty" />
+                              <option value="Asia/Tbilisi" />
+                            </datalist>
+                          </div>
+                          <div className="space-y-1">
+                            <label className="text-[10px] font-medium text-[#666666]">
+                              Валюта фида (ISO)
+                            </label>
+                            <select
+                              value={sheetFeedCurrency}
+                              onChange={(e) => setSheetFeedCurrency(e.target.value)}
+                              className="h-7 w-full rounded-[6px] border border-[#e5e5e5] bg-white px-2 text-xs text-[#111111] focus:border-[#4a38f5] focus:outline-hidden"
+                            >
+                              <option value="">Авто (из сделки)</option>
+                              <option value="USD">USD</option>
+                              <option value="EUR">EUR</option>
+                              <option value="AED">AED</option>
+                              <option value="RUB">RUB</option>
+                              <option value="GBP">GBP</option>
+                              <option value="KZT">KZT</option>
+                              <option value="GEL">GEL</option>
+                              <option value="TRY">TRY</option>
+                            </select>
+                          </div>
+                        </div>
                         <input
                           type="text"
                           readOnly
-                          value={googleAdsFeed.feedUrl}
+                          value={computedSheetFeedUrl || googleAdsFeed.feedUrl}
                           className="h-7 w-full rounded-[6px] border border-[#e5e5e5] bg-white px-2 text-[10px] font-mono text-[#666666]"
                         />
                         <p className="text-[10px] text-[#888888]">
-                          В Google Рекламе: Цели → Загрузки → Расписания → HTTPS → вставьте эту ссылку. Конверсии с GCLID импортируются автоматически без дублей.
+                          Один фид передаёт 3 цели (CRM Chat, CRM Lead, CRM Purchase) за 30 дней с дедупликацией по Order ID. В Google Рекламе: Цели → Загрузки → Расписания → HTTPS.
                         </p>
                       </div>
                     )}

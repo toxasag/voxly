@@ -116,6 +116,18 @@ function extractAttribution(
     typeof sourceMetadata.clickIds === "object" && sourceMetadata.clickIds !== null
       ? (sourceMetadata.clickIds as Record<string, unknown>)
       : {};
+  const metaSnakeClickIds =
+    typeof sourceMetadata.click_ids === "object" && sourceMetadata.click_ids !== null
+      ? (sourceMetadata.click_ids as Record<string, unknown>)
+      : {};
+  const dealClickIds =
+    typeof dealCustomFields.click_ids === "object" && dealCustomFields.click_ids !== null
+      ? (dealCustomFields.click_ids as Record<string, unknown>)
+      : {};
+  const contactClickIds =
+    typeof contactCustomFields.click_ids === "object" && contactCustomFields.click_ids !== null
+      ? (contactCustomFields.click_ids as Record<string, unknown>)
+      : {};
   const metaPage =
     typeof sourceMetadata.page === "object" && sourceMetadata.page !== null
       ? (sourceMetadata.page as Record<string, unknown>)
@@ -139,31 +151,43 @@ function extractAttribution(
 
   const yclid =
     (dealCustomFields.yclid as string) ||
+    (dealClickIds.yclid as string) ||
     (metaClickIds.yclid as string) ||
+    (metaSnakeClickIds.yclid as string) ||
     (contactCustomFields.yclid as string) ||
+    (contactClickIds.yclid as string) ||
     (sourceMetadata.yclid as string) ||
     null;
 
   const gclid =
     (dealCustomFields.gclid as string) ||
+    (dealClickIds.gclid as string) ||
     (metaClickIds.gclid as string) ||
+    (metaSnakeClickIds.gclid as string) ||
     (contactCustomFields.gclid as string) ||
+    (contactClickIds.gclid as string) ||
     (sourceMetadata.gclid as string) ||
     ((sourceMetadata.form_data as Record<string, unknown> | undefined)?.gclid as string) ||
     null;
 
   const gbraid =
     (dealCustomFields.gbraid as string) ||
+    (dealClickIds.gbraid as string) ||
     (metaClickIds.gbraid as string) ||
+    (metaSnakeClickIds.gbraid as string) ||
     (contactCustomFields.gbraid as string) ||
+    (contactClickIds.gbraid as string) ||
     (sourceMetadata.gbraid as string) ||
     ((sourceMetadata.form_data as Record<string, unknown> | undefined)?.gbraid as string) ||
     null;
 
   const wbraid =
     (dealCustomFields.wbraid as string) ||
+    (dealClickIds.wbraid as string) ||
     (metaClickIds.wbraid as string) ||
+    (metaSnakeClickIds.wbraid as string) ||
     (contactCustomFields.wbraid as string) ||
+    (contactClickIds.wbraid as string) ||
     (sourceMetadata.wbraid as string) ||
     ((sourceMetadata.form_data as Record<string, unknown> | undefined)?.wbraid as string) ||
     null;

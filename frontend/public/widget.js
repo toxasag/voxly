@@ -2277,6 +2277,29 @@
           detectedClicks[param] = val;
         }
       });
+
+      function parseGoogleConversionLinkerCookie(rawCookie) {
+        if (!rawCookie || typeof rawCookie !== 'string') return '';
+        var parts = rawCookie.trim().split('.');
+        if (parts.length >= 3 && String(parts[0]).toUpperCase() === 'GCL') {
+          return parts.slice(2).join('.').trim();
+        }
+        return '';
+      }
+
+      if (!clickIds.gclid && !detectedClicks.gclid) {
+        var gclAwClickId = parseGoogleConversionLinkerCookie(getCookie('_gcl_aw'));
+        if (gclAwClickId) {
+          detectedClicks.gclid = gclAwClickId;
+        }
+      }
+      if (!clickIds.gbraid && !detectedClicks.gbraid) {
+        var gclGbClickId = parseGoogleConversionLinkerCookie(getCookie('_gcl_gb'));
+        if (gclGbClickId) {
+          detectedClicks.gbraid = gclGbClickId;
+        }
+      }
+
       if (Object.keys(detectedClicks).length > 0) {
         clickIds = Object.assign({}, clickIds, detectedClicks);
         safeStorage.setItem(STORAGE_KEY_CLICKS, JSON.stringify(clickIds));

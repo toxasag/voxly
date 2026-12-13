@@ -411,12 +411,38 @@ export function useConnectAnalyticsOAuth() {
   });
 }
 
-export function useGoogleAdsFeedUrl(conversionName = "GetVoxly Lead") {
+export interface GoogleAdsFeedUrlOptions {
+  conversionName?: string;
+  site?: string;
+  tz?: string;
+  currency?: string;
+  days?: number;
+}
+
+export function useGoogleAdsFeedUrl(optionsOrName: string | GoogleAdsFeedUrlOptions = {}) {
+  const opts: GoogleAdsFeedUrlOptions =
+    typeof optionsOrName === "string" ? { conversionName: optionsOrName } : optionsOrName;
+
   return useQuery({
-    queryKey: ["analytics", "googleAdsFeedUrl", conversionName],
+    queryKey: [
+      "analytics",
+      "googleAdsFeedUrl",
+      opts.conversionName ?? "",
+      opts.site ?? "",
+      opts.tz ?? "",
+      opts.currency ?? "",
+      opts.days ?? "",
+    ],
     queryFn: async (): Promise<{ feedUrl: string; conversionName: string }> => {
+      const sp = new URLSearchParams();
+      if (opts.conversionName) sp.set("conversionName", opts.conversionName);
+      if (opts.site) sp.set("site", opts.site);
+      if (opts.tz) sp.set("tz", opts.tz);
+      if (opts.currency) sp.set("currency", opts.currency);
+      if (opts.days) sp.set("days", String(opts.days));
+      const qs = sp.toString();
       const res = await apiClient.get<{ feedUrl: string; conversionName: string }>(
-        `/api/v1/analytics/google-ads-feed-url?conversionName=${encodeURIComponent(conversionName)}`,
+        `/api/v1/analytics/google-ads-feed-url${qs ? `?${qs}` : ""}`,
       );
       return res.data;
     },
