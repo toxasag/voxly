@@ -889,13 +889,13 @@ export class SitesService {
           [
             site.tenant_id,
             firstName,
-            lastName || null,
-            canonicalPhone || null,
+            lastName || "",
+            canonicalPhone || "",
             canonicalEmail || null,
             "web_form",
             JSON.stringify(contactCustomFields),
             JSON.stringify(sourceMetadata),
-            rawComment ? `Комментарий: ${rawComment}` : null,
+            rawComment ? `Комментарий: ${rawComment}` : "",
             systemUserId,
           ],
         );

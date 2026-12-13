@@ -647,4 +647,50 @@ describe("Site webhook payload parsing, handshake & CRM lead pipeline", () => {
     expect(customFieldsJson.utm_tags).toEqual({ utm_source: "yandex_search", utm_medium: "aividzhet" });
     expect(customFieldsJson.click_ids).toEqual({ yclid: "17695097997426163711" });
   });
+
+  it("passes empty strings instead of null for notes, last_name, and phone on Tilda forms without comment", async () => {
+    const contactId = "contact-tilda-no-comment";
+    const newDealId = "deal-tilda-no-comment";
+
+    mockQueryOne.mockResolvedValueOnce(baseSiteRow);
+    mockTxQueryOne
+      .mockResolvedValueOnce({ id: systemUserId }) // fallbackUser
+      .mockResolvedValueOnce(null) // duplicate by phone
+      .mockResolvedValueOnce({ id: pipelineId }) // pipeline check
+      .mockResolvedValueOnce({ id: newLeadStageId }) // stage select
+      .mockResolvedValueOnce(null) // activeDeal
+      .mockResolvedValueOnce({ position: 1 }); // MIN(position)
+
+    mockTxQueryOneOrThrow
+      .mockResolvedValueOnce({ id: contactId })
+      .mockResolvedValueOnce({
+        id: newDealId,
+        tenant_id: tenantId,
+        pipeline_id: pipelineId,
+        stage_id: newLeadStageId,
+        contact_id: contactId,
+        title: "Заявка с сайта (atlas10pro.site): Заявка",
+        description: "",
+        budget: "0",
+        currency: "RUB",
+        custom_fields: {},
+        closed_at: null,
+      });
+
+    mockTxQuery.mockResolvedValue([]);
+
+    await service.processWebhook(token, {
+      Name: "Иван",
+      Phone: "+79991112233",
+      formname: "Заявка",
+    });
+
+    const contactInsertCall = mockTxQueryOneOrThrow.mock.calls.find(
+      (call) => typeof call[0] === "string" && call[0].includes("INSERT INTO contacts"),
+    );
+    expect(contactInsertCall).toBeDefined();
+    expect(contactInsertCall?.[1]?.[2]).toBe(""); // last_name
+    expect(contactInsertCall?.[1]?.[3]).toBe("+79991112233"); // phone
+    expect(contactInsertCall?.[1]?.[8]).toBe(""); // notes (NOT NULL)
+  });
 });
