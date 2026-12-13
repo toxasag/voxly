@@ -11,6 +11,13 @@
 - Внешний домен: https://getvoxly.com / https://vibecode.team-big.ru/.
 - Интеграции: Telegram bot / user api, CRM deals & contacts pipeline.
 
+## 2026-12-13: Парсинг Tilda COOKIES, same-domain Referer и склейка вебхука с визитом виджета (сделка b92880ba)
+- **Root Cause:** по сделке `b92880ba-8f2a-46a7-ac46-777eebebd63d` (`atlas10pro.site`) Tilda передала `_ym_uid`, `_ga` и `getvoxly_vid_*` внутри строки `COOKIES`, а адрес страницы `/relokant` — в HTTP `Referer`. `SitesService.processWebhook()` не парсил `COOKIES`, поэтому не склеивал заявку с `widget_analytics_events` (`geo`, реальный IP клиента `109.252.221.252`, `screen`, `visitCount`), записывал `/relokant` в `referrer` вместо `page_url`, а в `device_info.ip` попадал IP сервера Тильды (`87.242.111.251`). Также в `kk-crm` счётчик Метрики `114153352` привязан только к `maps3455.pro` (`is_default = false`).
+- **Что изменено:**
+  - `backend/src/modules/channels/sites/sites.service.ts`: добавлен `parseWebhookCookies()` (`_ym_uid`, `_ga`, `yandexuid`, `_fbp`/`_fbc`, `tmr_lvid`, `getvoxly_vid_*`, `getvoxly_utm`, `getvoxly_clicks`, `TILDAUTM`), `isSameSiteHost()` для определения same-domain `Referer` как `page_url`, приоритет `widgetGeo.ip` над IP вебхука, сохранение `visit_count`, `fb_id`, `tmr_lvid`, `webchat_visitor_id`, скрытие `COOKIES`/`cookies`/`tranid`/`tildauid` из `description`.
+  - `backend/src/tests/sites-webhook-pipeline.test.ts`: добавлены тесты `parseWebhookCookies` и полного Tilda-кейса из сделки `b92880ba`.
+- **Верификация:** `backend` `tsc --noEmit` (exit 0), `vitest run` (`sites-webhook-pipeline.test.ts`, `yandex-conversion-provider.test.ts`, `analytics-conversion.test.ts` — 28/28 passed).
+
 ## 2026-12-13: Фикс HTTP 500 (contacts.notes NOT NULL) в вебхуке сайтов (kk-crm / atlas10pro.site)
 - **Root Cause:** в `public.contacts` колонка `notes` имеет `NOT NULL DEFAULT ''`, а `SitesService.processWebhook()` (`backend/src/modules/channels/sites/sites.service.ts`) при отсутствии комментария в форме передавал `null`, вызывая PostgreSQL `23502` (`HTTP 500`) и откат создания контакта/сделки. Также `last_name` и `phone` передавались как `null` в `sites.service.ts` и `leads.routes.ts` (ломает полнотекстовый индекс `idx_contacts_search`).
 - **Что изменено:**
