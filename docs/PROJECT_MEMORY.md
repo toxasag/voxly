@@ -11,6 +11,14 @@
 - Внешний домен: https://getvoxly.com / https://vibecode.team-big.ru/.
 - Интеграции: Telegram bot / user api, CRM deals & contacts pipeline.
 
+## 2026-12-13: Фикс HTTP 500 (contacts.notes NOT NULL) в вебхуке сайтов (kk-crm / atlas10pro.site)
+- **Root Cause:** в `public.contacts` колонка `notes` имеет `NOT NULL DEFAULT ''`, а `SitesService.processWebhook()` (`backend/src/modules/channels/sites/sites.service.ts`) при отсутствии комментария в форме передавал `null`, вызывая PostgreSQL `23502` (`HTTP 500`) и откат создания контакта/сделки. Также `last_name` и `phone` передавались как `null` в `sites.service.ts` и `leads.routes.ts` (ломает полнотекстовый индекс `idx_contacts_search`).
+- **Что изменено:**
+  - `backend/src/modules/channels/sites/sites.service.ts`: в `INSERT INTO contacts` заменены `lastName || null`, `canonicalPhone || null`, `rawComment ? ... : null` на `""`.
+  - `backend/src/modules/crm/leads/leads.routes.ts`: в обоих `INSERT INTO contacts` заменены `lastName || null`, `body.phone?.trim() || null` на `""`.
+  - `backend/src/tests/sites-webhook-pipeline.test.ts`: добавлен регрессионный тест на Tilda-заявку без поля комментария (`notes === ""`).
+- **Верификация:** `backend` `tsc --noEmit` (exit 0), `vitest run` (`sites-webhook-pipeline.test.ts`, `yandex-conversion-provider.test.ts`, `analytics-conversion.test.ts` — 26/26 passed).
+
 ## 2026-12-13: Аудит сделок сайта `serviceru.ru` и фикс атрибуции / офлайн-конверсий Яндекс.Метрики
 - **Аудит БД прода (`f7b86826-5a77-420a-9d74-f0412e045dbb` и `9a6b7891-3f93-47c4-99ae-b58c1cab2664`):**
   - Обе сделки пришли не из онлайн-чат виджета, а из формы лендинга `WidgetLeadForm` через webhook `POST /api/v1/webhooks/sites/45ffe5d8...` (`site_integrations.id = 679444d2...`, `channel = "site"`, `web_form`).
