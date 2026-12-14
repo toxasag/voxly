@@ -555,7 +555,7 @@ export function RegisterForm() {
 
   const inputClass = (hasError: boolean): string =>
     cn(
-      "w-full rounded-[8px] border bg-white py-2.5 pl-10 pr-4 text-[13px] text-[#111111] placeholder:text-[#888888] transition-colors",
+      "w-full rounded-[8px] border bg-white py-2.5 pl-10 pr-4 text-base text-[#111111] placeholder:text-[#888888] transition-colors md:text-[13px]",
       "focus:border-[#4a38f5] focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/20",
 hasError ? "border-rose-500" : "border-[#e5e5e5]",
     );

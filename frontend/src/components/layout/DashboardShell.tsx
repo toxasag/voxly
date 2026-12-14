@@ -6,6 +6,7 @@ import { Header } from "@/components/layout/Header";
 import { MobileNavigationBar } from "@/components/layout/MobileNavigationBar";
 import { PushNotificationPromptBanner } from "@/components/layout/PushNotificationPromptBanner";
 import { ImpersonationBanner } from "@/components/admin/ImpersonationBanner";
+import { CommandMenu } from "@/components/shared/CommandMenu";
 import { cn } from "@/lib/utils";
 
 /**
@@ -36,6 +37,11 @@ export function DashboardShell({
   initialCollapsed?: boolean;
 }) {
   const [collapsed, setCollapsed] = useState(initialCollapsed);
+  const [commandOpen, setCommandOpen] = useState(false);
+
+  const openSearch = useCallback(() => {
+    setCommandOpen(true);
+  }, []);
 
   const toggleCollapsed = useCallback(() => {
     setCollapsed((prev) => {
@@ -69,7 +75,7 @@ export function DashboardShell({
             collapsed ? "md:pl-16" : "md:pl-60",
           )}
         >
-          <Header />
+          <Header onOpenSearch={openSearch} />
           {/*
             `pb-20` на мобильном — место под нижний бар: он `fixed`, то есть выпадает
             из потока, и без отступа последняя строка списка оказывалась под кнопками
@@ -81,7 +87,10 @@ export function DashboardShell({
       </div>
 
       {/* Нижний бар: только на мобильном, где нет сайдбара. */}
-      <MobileNavigationBar />
+      <MobileNavigationBar onOpenSearch={openSearch} />
+
+      {/* Единая палитра команд для десктопного хедера и мобильного бара */}
+      <CommandMenu open={commandOpen} onOpenChange={setCommandOpen} />
 
       {/* Проактивный баннер подключения Web Push для мобильных устройств и PWA */}
       <PushNotificationPromptBanner />

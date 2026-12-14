@@ -11,7 +11,7 @@ import * as zlib from "node:zlib";
 
 export const MAX_WS_ENDPOINT = "wss://api.oneme.ru/websocket";
 export const MAX_ORIGIN = "https://web.max.ru";
-export const MAX_APP_VERSION = "26.11.10";
+export const MAX_APP_VERSION = "26.12.2";
 export const MAX_DEFAULT_HEADER_UA =
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36";
 
@@ -100,6 +100,7 @@ export function openMaxWebSocket(endpoint = MAX_WS_ENDPOINT): WebSocket {
 
 export const MAX_PROTOCOL_VERSION = 10;
 export const MAX_HEADER_SIZE = 10;
+export const MAX_SEQ_LIMIT = 32767;
 export const MAX_LZ4_THRESHOLD_BYTES = 32;
 export const MAX_DECOMPRESSED_BYTES = 5 * 1024 * 1024;
 export const MAX_WRAPPED_EXT_TYPE = 1;
@@ -126,7 +127,6 @@ export enum MaxOpcode {
   CONFIG = 22,
   AUTH_CONFIRM = 23,
   CONTACT_INFO = 32,
-  CONTACT_ADD = 33,
   CONTACT_UPDATE = 34,
   CONTACT_LIST = 36,
   CONTACT_INFO_BY_PHONE = 46,
@@ -145,20 +145,34 @@ export enum MaxOpcode {
   FILE_DOWNLOAD = 88,
   SESSIONS_INFO = 96,
   SESSIONS_CLOSE = 97,
+  AUTH_DETAILS_2FA = 104,
   AUTH_CREATE_TRACK = 112,
   AUTH_CHECK_PASSWORD = 113,
   AUTH_LOGIN_CHECK_PASSWORD = 115,
   NOTIF_MESSAGE = 128,
   NOTIF_TYPING = 129,
   NOTIF_MARK = 130,
+  NOTIF_CONTACT = 131,
   NOTIF_CHAT = 135,
   NOTIF_ATTACH = 136,
   NOTIF_CALL_START = 137,
+  NOTIF_MSG_DELETE_RANGE = 140,
+  NOTIF_MSG_DELETE = 142,
+  NOTIF_REACTIONS_CHANGED = 155,
+  NOTIF_YOU_REACTED = 156,
+  MSG_REACT = 178,
+  MSG_CANCEL_REACTION = 179,
+  MSG_GET_REACTIONS = 180,
+  MSG_GET_DETAILED_REACTIONS = 181,
+  TRANSCRIBE_MEDIA = 202,
+  PHOTO_URL_REFRESH = 203,
   GET_QR = 288,
   GET_QR_STATUS = 289,
   AUTH_QR_APPROVE = 290,
   LOGIN_BY_QR = 291,
+  NOTIF_TRANSCRIPTION = 293,
   AUTH_PHONE_CALL_STATUS = 294,
+  AUDIO_PLAY = 301,
 }
 
 export interface MaxFrame<T = Record<string, unknown>> {
@@ -709,7 +723,7 @@ export function packMaxFrame(opts: {
   const header = Buffer.allocUnsafe(MAX_HEADER_SIZE);
   header.writeUInt8(ver & 0xff, 0);
   header.writeUInt8(cmd & 0xff, 1);
-  header.writeUInt16BE(opts.seq & 0xffff, 2);
+  header.writeInt16BE(opts.seq & MAX_SEQ_LIMIT, 2);
   header.writeUInt16BE(opts.opcode & 0xffff, 4);
   const packedLen = ((lz4Factor & 0xff) << 24) | (body.length & 0x00ffffff);
   header.writeUInt32BE(packedLen >>> 0, 6);
@@ -725,7 +739,7 @@ export function unpackMaxFrame<T = Record<string, unknown>>(raw: Buffer | ArrayB
 
   const ver = buf.readUInt8(0);
   const cmd = buf.readUInt8(1);
-  const seq = buf.readUInt16BE(2);
+  const seq = buf.readInt16BE(2);
   const opcode = buf.readUInt16BE(4);
   const packedLen = buf.readUInt32BE(6);
   const lz4Factor = (packedLen >>> 24) & 0xff;

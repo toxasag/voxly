@@ -96,10 +96,18 @@ export async function storeMaxMessageAttachments(opts: {
     try {
       const downloaded = await opts.downloadMedia(att.fileId);
       if (!downloaded.ok || !downloaded.buffer) {
-        opts.log?.warn(
-          { fileId: att.fileId, index, error: downloaded.error },
-          "Failed to download MAX attachment",
-        );
+        if (opts.log) {
+          opts.log.warn(
+            { fileId: att.fileId, index, error: downloaded.error },
+            "Failed to download MAX attachment",
+          );
+        } else {
+          console.warn("[max-attachments] Failed to download MAX attachment", {
+            fileId: att.fileId,
+            index,
+            error: downloaded.error,
+          });
+        }
         continue;
       }
 
@@ -121,7 +129,15 @@ export async function storeMaxMessageAttachments(opts: {
         textLabel: maxAttachmentDefaultLabel(att.type, att.fileName, saved.mimeType),
       });
     } catch (err) {
-      opts.log?.warn({ err, fileId: att.fileId, index }, "Exception downloading MAX attachment");
+      if (opts.log) {
+        opts.log.warn({ err, fileId: att.fileId, index }, "Exception downloading MAX attachment");
+      } else {
+        console.warn("[max-attachments] Exception downloading MAX attachment", {
+          err,
+          fileId: att.fileId,
+          index,
+        });
+      }
     }
   }
 

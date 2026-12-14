@@ -60,6 +60,28 @@ vi.mock("../modules/analytics/analytics-integrations.service.js", () => ({
   },
 }));
 
+vi.mock("../modules/analytics/analytics-oauth.service.js", () => ({
+  analyticsOAuthService: {
+    getStatus: vi.fn().mockResolvedValue({
+      googleConfigured: false,
+      yandexConfigured: false,
+      yandexAgencyConnected: false,
+      yandexAgencyLogin: null,
+      yandexAgencyUpdatedAt: null,
+    }),
+    verifyAgencyCounterAccess: vi.fn().mockResolvedValue({
+      counterId: "123",
+      name: "Test",
+      site: "example.com",
+      permission: "edit",
+      canWrite: true,
+      createdGoals: [],
+      warning: null,
+    }),
+    listAgencyYandexCounters: vi.fn().mockResolvedValue([]),
+  },
+}));
+
 vi.mock("../modules/analytics/pre-chat-modal.service.js", () => ({
   preChatModalService: {
     getConfig: vi.fn().mockResolvedValue({ enabled: false }),
@@ -252,6 +274,15 @@ describe("RBAC & module gates for warehouse, services, analytics, print-template
       (
         await app.inject({
           method: "POST",
+          url: "/api/v1/analytics/oauth/yandex/agency/verify-counter",
+          payload: { counterId: "114652174" },
+        })
+      ).statusCode,
+    ).toBe(403);
+    expect(
+      (
+        await app.inject({
+          method: "POST",
           url: "/api/v1/channels/sites",
           payload: { name: "Site" },
         })
@@ -313,6 +344,36 @@ describe("RBAC & module gates for warehouse, services, analytics, print-template
           method: "PUT",
           url: "/api/v1/print-templates/settings",
           payload: {},
+        })
+      ).statusCode,
+    ).toBe(200);
+
+    // Tenant owner (not platform_owner) must still be blocked from platform agency endpoints
+    expect(
+      (
+        await app.inject({
+          method: "GET",
+          url: "/api/v1/analytics/oauth/yandex/agency/counters",
+        })
+      ).statusCode,
+    ).toBe(403);
+    expect(
+      (
+        await app.inject({
+          method: "POST",
+          url: "/api/v1/analytics/oauth/yandex/agency/token",
+          payload: { oauthToken: "y0_test_token" },
+        })
+      ).statusCode,
+    ).toBe(403);
+
+    // Tenant admin/owner can verify counter access via agency account
+    expect(
+      (
+        await app.inject({
+          method: "POST",
+          url: "/api/v1/analytics/oauth/yandex/agency/verify-counter",
+          payload: { counterId: "114652174" },
         })
       ).statusCode,
     ).toBe(200);

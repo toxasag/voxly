@@ -228,6 +228,13 @@ export function useInAppNotifications() {
     eventSource.addEventListener("notification", (event) => {
       try {
         const item = JSON.parse(event.data) as AppNotification & { data?: { url?: string } };
+
+        if (item.entity_type === "deal") {
+          void queryClient.invalidateQueries({ queryKey: ["deals"] });
+          void queryClient.invalidateQueries({ queryKey: ["sites"] });
+          void queryClient.invalidateQueries({ queryKey: ["contacts"] });
+        }
+
         if (item.read) return;
 
         const currentPrefs = preferencesRef.current;

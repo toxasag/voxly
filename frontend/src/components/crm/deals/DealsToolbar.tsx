@@ -169,7 +169,7 @@ export function DealsToolbar(props: Props) {
           value={props.search}
           onChange={(event) => props.onSearchChange(event.target.value)}
           placeholder="Поиск и фильтр"
-          className="h-8 w-full rounded-[8px] border border-[#e5e5e5] bg-white pl-3 pr-12 text-[13px] text-[#000000] placeholder:text-[#888888] focus:border-[#888888] focus:outline-none"
+          className="h-8 w-full rounded-[8px] border border-[#e5e5e5] bg-white pl-3 pr-8 text-base text-[#000000] placeholder:text-[#888888] focus:border-[#888888] focus:outline-none md:pr-12 md:text-[13px]"
         />
         {props.search !== "" ? (
           <button
@@ -182,7 +182,7 @@ export function DealsToolbar(props: Props) {
             <X className="h-3.5 w-3.5" />
           </button>
         ) : (
-          <kbd className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 rounded bg-[#f4f4f5] border border-[#e5e5e5] px-1 py-0.5 text-[10px] text-[#888888]">⌘K</kbd>
+          <kbd className="pointer-events-none absolute right-2 top-1/2 hidden -translate-y-1/2 rounded border border-[#e5e5e5] bg-[#f4f4f5] px-1 py-0.5 text-[10px] text-[#888888] md:inline-block">⌘K</kbd>
         )}
       </div>
 

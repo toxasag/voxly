@@ -26,7 +26,7 @@ const plans: Plan[] = [
   },
   {
     name: "Бизнес",
-    price: "4 990",
+    price: "4 990 ₽",
     period: "/ мес",
     description: "Для растущих команд",
     highlight: true,
@@ -96,7 +96,7 @@ export function Pricing() {
               </div>
 
               <Link
-                href="/login"
+                href="/register"
                 className={"mt-8 flex w-full items-center justify-center rounded-[8px] px-4 py-2.5 text-sm font-semibold transition-all duration-200 active:scale-[0.97] " +
                   (plan.highlight
                     ? "bg-[#4a38f5] text-white hover:bg-[#3d2ee0] shadow-xs focus-visible:ring-2 focus-visible:ring-[#4a38f5]/50"

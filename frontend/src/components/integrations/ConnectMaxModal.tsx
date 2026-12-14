@@ -39,10 +39,10 @@ type AuthMode = "qr" | "phone";
 type PhoneStep = "input" | "code" | "password" | "authorized";
 
 function resolveInitialProvider(account?: ChannelAccountDTO | null): MaxProviderType {
-  if (account?.provider === "native-ts" || account?.provider === "ts") {
-    return "native-ts";
+  if (account?.provider === "max-bridge") {
+    return "max-bridge";
   }
-  return "max-bridge";
+  return "native-ts";
 }
 
 export function ConnectMaxModal({ open, onClose, initialAccount }: ConnectMaxModalProps) {

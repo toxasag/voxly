@@ -294,8 +294,18 @@ describe("ChannelHistorySyncService", () => {
     expect(updateCall).toBeDefined();
     expect(updateCall?.[0]).toContain("phone =");
     expect(updateCall?.[0]).toContain("last_name =");
+    expect(updateCall?.[0]).toContain("socials =");
+    expect(updateCall?.[0]).toContain("{enrichment,channels,max}");
     expect(updateCall?.[0]).not.toContain("first_name =");
     expect(updateCall?.[1]).toContain("+79257002262");
     expect(updateCall?.[1]).toContain("Арабаджи");
+    const enrichmentPayload = JSON.parse(String(updateCall?.[1]?.[5])) as {
+      exists: boolean;
+      userId: string | null;
+      phone: string | null;
+    };
+    expect(enrichmentPayload.exists).toBe(true);
+    expect(enrichmentPayload.userId).toBe("77056581");
+    expect(enrichmentPayload.phone).toBe("+79257002262");
   });
 });

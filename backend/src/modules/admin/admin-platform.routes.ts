@@ -538,6 +538,7 @@ export default async function adminPlatformRoutes(app: FastifyInstance): Promise
             providerType: z.enum(["gemini", "openai", "openrouter", "deepseek", "custom"]),
             baseUrl: z.string(),
             apiKeys: z.array(z.string()).optional(),
+            keyFingerprints: z.array(z.string().nullable()).optional(),
             chatModel: z.string(),
             embeddingModel: z.string(),
             isActive: z.boolean(),
@@ -588,6 +589,7 @@ export default async function adminPlatformRoutes(app: FastifyInstance): Promise
       baseUrl: z.string().optional(),
       providerId: z.string().optional(),
       keys: z.array(z.string()).optional(),
+      keyFingerprints: z.array(z.string().nullable()).optional(),
     });
     const parsed = bodySchema.parse(request.body ?? {});
     const result = await platformConfigService.verifyProviderKeys(parsed);
@@ -599,12 +601,17 @@ export default async function adminPlatformRoutes(app: FastifyInstance): Promise
    */
   app.post("/integrations/llm/remove-invalid-keys", { onRequest: platformOwner }, async (request, reply) => {
     const bodySchema = z.object({
-      providerId: z.string(),
-      invalidKeys: z.array(z.string()),
+      providerId: z.string().min(1),
+      invalidKeys: z.array(z.string()).default([]),
+      invalidFingerprints: z.array(z.string()).optional(),
+      invalidIndices: z.array(z.number().int().min(0)).optional(),
     });
     const parsed = bodySchema.parse(request.body ?? {});
-    const removedCount = await platformConfigService.removeInvalidKeys(parsed.providerId, parsed.invalidKeys);
-    return reply.send({ data: { success: true, removedCount } });
+    const result = await platformConfigService.removeInvalidKeys(parsed.providerId, parsed.invalidKeys, {
+      invalidFingerprints: parsed.invalidFingerprints,
+      invalidIndices: parsed.invalidIndices,
+    });
+    return reply.send({ data: { success: true, ...result } });
   });
 
   /**

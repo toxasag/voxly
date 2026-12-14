@@ -41,9 +41,11 @@ describe("Channel First-Message & Lead Eligibility Rules", () => {
   it("maps webchat to Chat and messengers to specific channel event names", () => {
     expect(channelToFirstMessageEvent("webchat")).toBe("Chat");
     expect(channelToFirstMessageEvent("telegram")).toBe("Telegram");
+    expect(channelToFirstMessageEvent("telegram_bot")).toBe("Telegram");
     expect(channelToFirstMessageEvent("whatsapp")).toBe("WhatsApp");
     expect(channelToFirstMessageEvent("vk")).toBe("VK");
     expect(channelToFirstMessageEvent("max")).toBe("MAX");
+    expect(channelToFirstMessageEvent("max_bot")).toBe("MAX");
     expect(channelToFirstMessageEvent(undefined)).toBe("Chat");
   });
 

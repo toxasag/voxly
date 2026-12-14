@@ -4,6 +4,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { Loader2, Pencil, Trash2, X } from "lucide-react";
 import { EntityChip } from "@/components/crm/shared/EntityChip";
 import { cn, formatDateTime, timeAgo } from "@/lib/utils";
+import { useOverlay } from "@/lib/utils/use-scroll-lock";
 import { useHorizontalResize } from "@/lib/utils/use-horizontal-resize";
 import {
   MAX_SIDE_PANEL_WIDTH,
@@ -72,6 +73,7 @@ export function RecordDetailShell({
   const [isEditingName, setIsEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState(name);
 
+  useOverlay(true, { onEscape: onClose });
   useEffect(() => {
     setNameDraft(name);
   }, [name]);
@@ -98,7 +100,7 @@ export function RecordDetailShell({
         телефоне карточка занимает весь экран.
       */}
       <div
-        className="relative flex h-full w-full flex-col bg-white shadow-2xl md:w-[var(--side-panel-width)] md:border-l md:border-[#e5e5e5] max-w-[94vw]"
+        className="relative flex h-full w-full flex-col bg-white shadow-2xl md:w-[var(--side-panel-width)] md:border-l md:border-[#e5e5e5] md:max-w-[94vw]"
         style={{ ["--side-panel-width" as string]: `${width}px` }}
       >
         <div
@@ -155,7 +157,7 @@ export function RecordDetailShell({
                   >
                     <h2 className="truncate text-base font-semibold text-[#111111]">{name}</h2>
                     {onNameCommit && (
-                      <Pencil className="h-3.5 w-3.5 text-[#888888] opacity-0 group-hover/title:opacity-100 transition-opacity" />
+                      <Pencil className="h-3.5 w-3.5 text-[#888888] opacity-60 md:opacity-0 md:group-hover/title:opacity-100 transition-opacity" />
                     )}
                   </div>
                 )}

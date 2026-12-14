@@ -1216,7 +1216,7 @@ function WarehouseContent() {
   };
 
   return (
-    <div className="space-y-5 p-6">
+    <div className="space-y-4 md:space-y-5 md:p-2">
       {/* Header Twenty CRM Light */}
       <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex items-center gap-3">
@@ -1381,7 +1381,7 @@ function WarehouseContent() {
               mainTab === "products" ? "bg-white/20 text-white" : "bg-[#f0f0f0] text-[#666666]",
             )}
           >
-            {items.length}
+            {stats.totalItemsCount}
           </span>
         </button>
 
@@ -1464,7 +1464,7 @@ function WarehouseContent() {
       </div>
 
       {/* Tabs */}
-      <div className="flex items-center gap-1 border-b border-[#e5e5e5]">
+      <div className="flex max-w-full items-center gap-1 overflow-x-auto no-scrollbar border-b border-[#e5e5e5]">
         {TABS.map((t) => {
           const Icon = t.icon;
           const isActive = activeTab === t.key;
@@ -1477,13 +1477,13 @@ function WarehouseContent() {
               type="button"
               onClick={() => setActiveTab(t.key)}
               className={cn(
-                "flex items-center gap-2 border-b-2 px-3 py-2 text-[13px] font-medium transition-colors cursor-pointer",
+                "flex shrink-0 whitespace-nowrap items-center gap-2 border-b-2 px-3 py-2 text-[13px] font-medium transition-colors cursor-pointer",
                 isActive
                   ? "border-[#4a38f5] text-[#4a38f5]"
                   : "border-transparent text-[#666666] hover:text-[#111111]",
               )}
             >
-              <Icon className="h-4 w-4" />
+              <Icon className="h-4 w-4 shrink-0" />
               <span>{t.label}</span>
               {badgeCount !== null && (
                 <span className="rounded-full bg-amber-100 px-1.5 py-0.2 text-[10px] font-semibold text-amber-800">

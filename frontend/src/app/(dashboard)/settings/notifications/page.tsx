@@ -11,7 +11,7 @@ export default function NotificationSettingsPage() {
   return (
     <Guard requiredPermission="tenant:admin">
       <div className="space-y-6 max-w-5xl">
-        <div className="flex items-center gap-2">
+        <div className="space-y-2">
           <Link
             href="/settings"
             className="inline-flex items-center gap-1.5 text-xs font-medium text-[#666666] hover:text-[#111111] transition-colors"
@@ -19,6 +19,7 @@ export default function NotificationSettingsPage() {
             <ArrowLeft className="h-3.5 w-3.5" />
             <span>Назад к настройкам</span>
           </Link>
+          <h1 className="text-[17px] font-semibold text-[#111111]">Уведомления</h1>
         </div>
 
         {/* Мастер-выключатель всех уведомлений пользователя */}

@@ -57,6 +57,7 @@ const ENTITY_ICONS: Record<string, string> = {
   "/marketing/funnels": "text-[#4a38f5]",
   "/modules/ai-bots": "text-indigo-600",
   "/repairs": "text-cyan-600",
+  "/repairs/history": "text-cyan-600",
   "/warehouse": "text-amber-600",
   "/finance": "text-emerald-600",
   "/marketplace": "text-blue-500",
@@ -75,7 +76,11 @@ function SidebarLink({
   collapsed: boolean;
 }) {
   const isActive =
-    pathname === item.href || (item.href !== "/dashboard" && pathname.startsWith(item.href + "/"));
+    item.href === "/repairs"
+      ? pathname === "/repairs" ||
+        (pathname.startsWith("/repairs/") && !pathname.startsWith("/repairs/history"))
+      : pathname === item.href ||
+        (item.href !== "/dashboard" && pathname.startsWith(item.href + "/"));
   const iconColor =
     ENTITY_ICONS[item.href] ?? (isActive ? "text-[#111111]" : "text-[#888888]");
 

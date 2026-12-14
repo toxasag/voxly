@@ -3,12 +3,14 @@
 import { useState, useEffect } from "react";
 import { Bell, X, Smartphone } from "lucide-react";
 import { useWebPush } from "@/lib/notifications/use-web-push";
+import { useHasOpenOverlay } from "@/lib/utils/use-scroll-lock";
 
 const DISMISS_KEY = "voxly_push_prompt_dismissed";
 
 export function PushNotificationPromptBanner() {
   const { isSupported, permission, isSubscribed, isLoading, subscribe } = useWebPush();
   const [dismissed, setDismissed] = useState(true);
+  const overlayOpen = useHasOpenOverlay();
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -31,15 +33,15 @@ export function PushNotificationPromptBanner() {
   };
 
   // Показываем только если браузер поддерживает Web Push,
-  // пользователь еще не подписан, не заблокировал уведомления и не скрыл баннер
-  if (!isSupported || isSubscribed || permission !== "default" || dismissed) {
+  // пользователь еще не подписан, не заблокировал уведомления, не скрыл баннер и не открыт оверлей
+  if (!isSupported || isSubscribed || permission !== "default" || dismissed || overlayOpen) {
     return null;
   }
 
   return (
     <aside
       aria-label="Включение уведомлений"
-      className="fixed bottom-20 left-4 right-4 z-40 sm:bottom-6 sm:right-6 sm:left-auto sm:max-w-sm rounded-[12px] border border-[#e5e5e5] bg-white p-3.5 shadow-xl animate-in slide-in-from-bottom-4 duration-200"
+      className="fixed bottom-20 left-4 right-4 z-40 md:bottom-6 md:right-6 md:left-auto md:max-w-sm rounded-[12px] border border-[#e5e5e5] bg-white p-3.5 shadow-xl animate-in slide-in-from-bottom-4 duration-200"
     >
       <div className="flex items-start gap-3">
         <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#4a38f5]/10 text-[#4a38f5]">

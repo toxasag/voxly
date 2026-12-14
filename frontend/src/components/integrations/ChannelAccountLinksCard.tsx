@@ -56,7 +56,7 @@ export function ChannelAccountLinksCard({
   // Прямая ссылка по умолчанию
   const directUrl = useMemo(() => {
     if (!activeAccount) return "";
-    if (activeAccount.links?.directUrl) return activeAccount.links.directUrl;
+    if (activeAccount.links?.directUrl !== undefined) return activeAccount.links.directUrl;
 
     const cleanId = activeAccount.externalId.replace(/^@/, "");
     if (channel === "telegram" || channel === "telegram_bot") {
@@ -67,10 +67,13 @@ export function ChannelAccountLinksCard({
       return `https://wa.me/${phoneDigits || cleanId}?text=${encodeURIComponent("Здравствуйте!")}`;
     }
     if (channel === "max") {
-      return `https://max.ru/${cleanId}`;
+      if (activeAccount.maxLink) return activeAccount.maxLink;
+      return /^\d+$/.test(cleanId) ? "" : `https://max.ru/${cleanId}`;
     }
     return `https://t.me/${cleanId}`;
   }, [activeAccount, channel]);
+
+  const missingMaxLink = channel === "max" && Boolean(activeAccount) && !directUrl;
 
   // Умная ссылка редиректора по умолчанию
   const trackingUrl = useMemo(() => {
@@ -210,6 +213,14 @@ export function ChannelAccountLinksCard({
       )}
 
       {/* Блок с двумя типами ссылок */}
+      {missingMaxLink && (
+        <div className="rounded-[8px] border border-amber-200 bg-amber-50/70 p-3 text-xs text-amber-900 flex items-start gap-2">
+          <Info className="h-4 w-4 shrink-0 text-amber-700 mt-0.5" />
+          <p>
+            Для этого личного аккаунта MAX ещё не указана ссылка профиля (<code className="font-mono bg-white/80 px-1 rounded">https://max.ru/u/...</code>). Нажмите «Редактировать» в таблице подключений ниже и вставьте ссылку из раздела «Поделиться профилем» в приложении MAX — после этого заработают прямая и умная ссылки.
+          </p>
+        </div>
+      )}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         {/* 1. Умная ссылка со сквозной аналитикой */}
         <div className="rounded-[8px] border border-[#e5e5e5] bg-[#fafafa] p-4 flex flex-col justify-between space-y-3">

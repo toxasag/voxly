@@ -41,6 +41,9 @@ export interface ChatProvider {
     jsonMode?: boolean;
     tenantId?: string;
     fallbackModels?: string[];
+    signal?: AbortSignal;
+    timeoutMs?: number;
+    totalTimeoutMs?: number;
   }): Promise<ChatCompletionResult>;
 }
 
@@ -84,6 +87,9 @@ export class GatewayChatProvider implements ChatProvider {
     jsonMode?: boolean;
     tenantId?: string;
     fallbackModels?: string[];
+    signal?: AbortSignal;
+    timeoutMs?: number;
+    totalTimeoutMs?: number;
   }): Promise<ChatCompletionResult> {
     const config = await platformConfigService.getRotatedLlmConfig();
     const activeBaseUrl = (config?.baseUrl || this.baseUrl)?.replace(/\/+$/, "");
@@ -114,6 +120,9 @@ export class GatewayChatProvider implements ChatProvider {
         {
           tenantId: input.tenantId,
           fallbackModels: input.fallbackModels,
+          signal: input.signal,
+          timeoutMs: input.timeoutMs,
+          totalTimeoutMs: input.totalTimeoutMs,
         },
       );
 

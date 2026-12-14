@@ -6,6 +6,7 @@ import { authenticatePlugin } from "../../plugins/authenticate.js";
 import { CrmPipelineService } from "../crm/crm-pipeline.service.js";
 import { AgentPipelineService } from "../ai/agent-pipeline.service.js";
 import { TelegramBotService } from "./telegram-bot.service.js";
+import { attributionEngineService } from "../analytics/attribution-engine.service.js";
 import {
   autoActivateBotSchema,
   botCreateSchema,
@@ -461,6 +462,20 @@ export default async function telegramBotIntegrationRoutes(app: FastifyInstance)
     }
 
     const effectiveText = rawText || (contactPhone ? `Контакт: ${contactName || "Без имени"} (${contactPhone})` : "Начало диалога");
+
+    // Если клиент перешёл по deep-link /start ref_..., связываем сессию с user_id до создания сделки
+    const startMatch = /^\/start\s+(ref_[A-Za-z0-9_-]+)/.exec(rawText);
+    if (startMatch?.[1]) {
+      await runWithTenantContext(tenantId, () =>
+        attributionEngineService.handleBotStart(
+          startMatch[1]!,
+          "telegram",
+          senderId,
+          effectiveUsername ?? null,
+          chatId,
+        ),
+      ).catch(() => null);
+    }
 
     request.log.info(
       {

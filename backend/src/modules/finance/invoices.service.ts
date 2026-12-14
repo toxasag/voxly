@@ -10,6 +10,7 @@ import type {
 } from "./finance.types.js";
 import { query, queryOne, withTenant, type SqlParam, type TransactionClient } from "../../db/client.js";
 import { AppError, NotFoundError, ValidationError } from "../../plugins/errorHandler.js";
+import { liveContactFullNameSql } from "../../lib/contact-name.js";
 import { dealsService } from "../crm/deals/deals.service.js";
 import {
   appendExcludedIdsCondition,
@@ -552,7 +553,12 @@ export class InvoicesService {
       customer_phone: string;
       estimated_cost: string;
     }>(
-      `SELECT id,ticket_number,customer_name,customer_phone,estimated_cost FROM repair_orders WHERE tenant_id=$1 AND id=$2 AND deleted_at IS NULL`,
+      `SELECT ro.id, ro.ticket_number,
+              ${liveContactFullNameSql("ct", "ro.customer_name")} AS customer_name,
+              ro.customer_phone, ro.estimated_cost
+       FROM repair_orders ro
+       LEFT JOIN contacts ct ON ct.id = ro.customer_id AND ct.tenant_id = ro.tenant_id AND ct.deleted_at IS NULL
+       WHERE ro.tenant_id = $1 AND ro.id = $2 AND ro.deleted_at IS NULL`,
       [tenant, repairId],
     );
     if (!repair) throw new NotFoundError("Repair order not found");
@@ -644,11 +650,12 @@ export class InvoicesService {
     }>(
       `SELECT ro.id, ro.ticket_number,
               COALESCE(d.company_id, ct.company_id) AS company_id,
-              ro.customer_name, ro.customer_phone, ro.equipment_type, ro.equipment_brand,
+              ${liveContactFullNameSql("ct", "ro.customer_name")} AS customer_name,
+              ro.customer_phone, ro.equipment_type, ro.equipment_brand,
               ro.equipment_model, ro.estimated_cost, ro.final_cost, ro.deal_id
        FROM repair_orders ro
        LEFT JOIN deals d ON d.id = ro.deal_id AND d.tenant_id = ro.tenant_id AND d.deleted_at IS NULL
-       LEFT JOIN contacts ct ON ct.id = ro.customer_id AND ct.tenant_id = ro.tenant_id
+       LEFT JOIN contacts ct ON ct.id = ro.customer_id AND ct.tenant_id = ro.tenant_id AND ct.deleted_at IS NULL
        WHERE ro.tenant_id = $1 AND ro.id = ANY($2) AND ro.deleted_at IS NULL
        ORDER BY ro.created_at ASC`,
       [tenant, p.repair_order_ids],

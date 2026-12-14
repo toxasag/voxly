@@ -44,10 +44,8 @@ import {
   type RepairPreviewSource,
 } from "@/lib/repairs/print-presets-client";
 import { VisualPrintCanvas } from "./VisualPrintCanvas";
-import {
-  VisualPrintInspector,
-  type InspectorTab,
-} from "./VisualPrintInspector";
+import { VisualPrintInspector, type InspectorTab } from "./VisualPrintInspector";
+import { useOverlay } from "@/lib/utils/use-scroll-lock";
 import { cn } from "@/lib/utils";
 
 export interface VisualPrintTemplateEditorProps {
@@ -75,6 +73,9 @@ export function VisualPrintTemplateEditor({
   const [activeSection, setActiveSection] = useState<PrintSectionType | null>(null);
   const [zoom, setZoom] = useState<number>(0.85);
   const [isPrinting, setIsPrinting] = useState<boolean>(false);
+  const [mobileView, setMobileView] = useState<"inspector" | "preview">("inspector");
+
+  useOverlay(open, { onEscape: onClose });
 
   // Queries & Mutations
   const { data: allTemplates = [], isLoading } = usePrintTemplates();
@@ -399,9 +400,6 @@ export function VisualPrintTemplateEditor({
         e.preventDefault();
         void handleSave();
       }
-      if (e.key === "Escape") {
-        onClose();
-      }
     };
     if (open) {
       window.addEventListener("keydown", handleKeyDown);
@@ -416,18 +414,18 @@ export function VisualPrintTemplateEditor({
       {/* ================================================================= */}
       {/* TOP BAR / HEADER                                                  */}
       {/* ================================================================= */}
-      <div className="shrink-0 flex items-center justify-between border-b border-[#e5e5e5] bg-[#ffffff] px-4 py-2.5 print:hidden">
+      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-[#e5e5e5] bg-[#ffffff] px-3 py-2 md:px-4 md:py-2.5 print:hidden">
         {/* Left: Title & Active Template Badge (Single source of truth) */}
-        <div className="flex items-center gap-3">
+        <div className="flex min-w-0 flex-wrap items-center gap-2 md:gap-3">
           <div className="flex items-center gap-2">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#4a38f5]/10 border border-[#4a38f5]/20 text-[#4a38f5]">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#4a38f5]/10 border border-[#4a38f5]/20 text-[#4a38f5]">
               <Printer className="h-4 w-4" />
             </div>
             <div>
               <h2 className="text-xs font-bold text-[#111111] leading-tight">
                 Редактор печатных форм
               </h2>
-              <p className="text-[10px] text-[#666666]">
+              <p className="hidden text-[10px] text-[#666666] md:block">
                 Визуальный конструктор бланков Twenty CRM
               </p>
             </div>
@@ -536,9 +534,9 @@ export function VisualPrintTemplateEditor({
         </div>
 
         {/* Right: Actions, Zoom & Close */}
-        <div className="flex items-center gap-2">
+        <div className="ml-auto flex flex-wrap items-center gap-1.5 md:gap-2">
           {/* Zoom Controls */}
-          <div className="flex items-center gap-1 border border-[#e5e5e5] rounded-[8px] bg-white p-0.5">
+          <div className="hidden sm:flex items-center gap-1 border border-[#e5e5e5] rounded-[8px] bg-white p-0.5">
             <button
               type="button"
               onClick={() => setZoom((z) => Math.max(0.5, Math.round((z - 0.1) * 10) / 10))}
@@ -610,7 +608,8 @@ export function VisualPrintTemplateEditor({
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 text-[#888888] hover:bg-[#f0f0f0] hover:text-[#111111] rounded-lg transition-colors ml-1 cursor-pointer"
+            aria-label="Закрыть редактор"
+            className="flex h-10 w-10 items-center justify-center text-[#888888] hover:bg-[#f0f0f0] hover:text-[#111111] rounded-lg transition-colors ml-1 shrink-0 cursor-pointer md:h-8 md:w-8"
             title="Закрыть редактор (Esc)"
           >
             <X className="h-4 w-4" />
@@ -618,12 +617,45 @@ export function VisualPrintTemplateEditor({
         </div>
       </div>
 
+      {/* Мобильный переключатель: Настройки / Предпросмотр A4 */}
+      <div className="flex shrink-0 items-center gap-1 border-b border-[#e5e5e5] bg-[#fafafa] px-3 py-1.5 md:hidden print:hidden">
+        <button
+          type="button"
+          onClick={() => setMobileView("inspector")}
+          className={cn(
+            "flex-1 rounded-[6px] py-1.5 text-xs font-medium transition-colors",
+            mobileView === "inspector"
+              ? "bg-white text-[#111111] shadow-2xs border border-[#e5e5e5]"
+              : "text-[#666666]",
+          )}
+        >
+          Настройки
+        </button>
+        <button
+          type="button"
+          onClick={() => setMobileView("preview")}
+          className={cn(
+            "flex-1 rounded-[6px] py-1.5 text-xs font-medium transition-colors",
+            mobileView === "preview"
+              ? "bg-white text-[#111111] shadow-2xs border border-[#e5e5e5]"
+              : "text-[#666666]",
+          )}
+        >
+          Предпросмотр A4
+        </button>
+      </div>
+
       {/* ================================================================= */}
       {/* SPLIT VIEW WORKSPACE                                              */}
       {/* ================================================================= */}
-      <div className="flex-1 flex overflow-hidden">
-        {/* Left Inspector Panel (390px) */}
-        <div className="w-[390px] shrink-0 h-full overflow-hidden print:hidden">
+      <div className="flex-1 flex min-h-0 overflow-hidden">
+        {/* Left Inspector Panel */}
+        <div
+          className={cn(
+            "w-full md:w-[390px] shrink-0 h-full overflow-hidden print:hidden",
+            mobileView === "inspector" ? "block" : "hidden md:block",
+          )}
+        >
           <VisualPrintInspector
             activeTab={activeTab}
             onTabChange={setActiveTab}
@@ -653,7 +685,12 @@ export function VisualPrintTemplateEditor({
         </div>
 
         {/* Right Live A4 Canvas Preview Area */}
-        <div className="flex-1 h-full bg-[#eef0f3] overflow-auto p-6 flex flex-col items-center print:bg-white print:p-0 print:overflow-visible">
+        <div
+          className={cn(
+            "flex-1 h-full bg-[#eef0f3] overflow-auto p-3 md:p-6 flex-col items-center print:bg-white print:p-0 print:overflow-visible",
+            mobileView === "preview" ? "flex" : "hidden md:flex",
+          )}
+        >
           {/* Sheet Page Info Tag */}
           <div className="mb-3 shrink-0 flex items-center gap-2 rounded-full bg-white/80 px-3 py-1 text-[11px] font-medium text-[#666666] shadow-xs backdrop-blur-xs border border-[#e5e5e5] print:hidden">
             <Eye className="h-3 w-3 text-[#4a38f5]" />

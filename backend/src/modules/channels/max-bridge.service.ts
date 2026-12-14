@@ -310,7 +310,14 @@ export class MaxBridgeService {
     let resolvePhone: string | undefined;
 
     const maxUrlMatch = target.match(/id=(\d+)/);
-    if (maxUrlMatch && maxUrlMatch[1]) {
+    if (target.startsWith("user:")) {
+      const uid = target.slice("user:".length).trim();
+      if (/^\d+$/.test(uid)) {
+        peerUserId = uid;
+      } else {
+        resolvePhone = target;
+      }
+    } else if (maxUrlMatch && maxUrlMatch[1]) {
       peerUserId = maxUrlMatch[1];
     } else if (target.startsWith("+") || /^[78]\d{10}$/.test(target.replace(/\D/g, ""))) {
       resolvePhone = target.startsWith("+") ? target : `+${target.replace(/\D/g, "")}`;

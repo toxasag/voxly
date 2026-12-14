@@ -75,6 +75,7 @@ export function analyzeDialogueState(params: {
   incomingText: string;
   consultantName: string;
   hasKnownPhone: boolean;
+  knownPhones?: string[];
   channelType?: string;
 }): DialogueStateAnalysis {
   const gender = inferConsultantGender(params.consultantName);
@@ -107,18 +108,29 @@ export function analyzeDialogueState(params: {
 
   if (gender === "female") {
     systemDirectives.push(
-      `[GRAMMAR GENDER]: Твоё имя — ${params.consultantName} (женский род). Используй ТОЛЬКО женский род в глаголах и кратких прилагательных о себе («поняла», «уточнила», «открыла», «передала», «зафиксировала», «готова», «рада»). Мужской род («понял», «открыл», «готов») строго запрещён.`,
+      `[GRAMMAR GENDER]: Твоё имя — ${params.consultantName} (женский род). Используй женский род в глаголах и прилагательных о себе, сохраняя живой разговорный стиль без канцелярита.`,
     );
   } else {
     systemDirectives.push(
-      `[GRAMMAR GENDER]: Твоё имя — ${params.consultantName} (мужской род). Используй ТОЛЬКО мужской род о себе («понял», «уточнил», «открыл», «передал», «готов», «рад»).`,
+      `[GRAMMAR GENDER]: Твоё имя — ${params.consultantName} (мужской род). Используй мужской род в глаголах и прилагательных о себе, сохраняя живой разговорный стиль без канцелярита.`,
     );
   }
 
-  if (params.hasKnownPhone) {
-    systemDirectives.push(
-      `[LEAD CAPTURE STATE]: Номер телефона клиента УЖЕ получен. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО снова спрашивать телефон или WhatsApp.`,
-    );
+  const effectivePhones = (params.knownPhones ?? [])
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0);
+  const hasKnownPhone = params.hasKnownPhone || effectivePhones.length > 0;
+
+  if (hasKnownPhone) {
+    if (effectivePhones.length > 0) {
+      systemDirectives.push(
+        `[LEAD CAPTURE STATE]: В CRM уже записан телефон клиента: ${effectivePhones.join(", ")}. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО спрашивать номер с нуля («На какой номер перезвонить?»). Если клиент хочет расчёт, созвон или консультацию — мягко уточни актуальность имеющегося номера (например: «Звонить на ${effectivePhones[0]}, ничего не изменилось?»). Если клиент спрашивает, что о нём известно в системе — честно подтверди, что этот номер уже есть в карточке.`,
+      );
+    } else {
+      systemDirectives.push(
+        `[LEAD CAPTURE STATE]: Номер телефона клиента УЖЕ получен. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО снова спрашивать телефон с нуля — при необходимости просто уточни, актуален ли прежний номер для связи.`,
+      );
+    }
   } else if (phoneRefused) {
     systemDirectives.push(
       `[LEAD CAPTURE STATE]: Клиент отказался давать телефон / просит общаться в чате. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО повторно просить номер телефона или звонок. Помоги клиенту прямо в чате или предложи альтернативу (почта/сайт) без давления.`,

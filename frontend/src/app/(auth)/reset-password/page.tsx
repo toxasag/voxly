@@ -22,7 +22,7 @@ export default async function ResetPasswordPage({
       <div className="w-full max-w-md space-y-8">
         <div className="flex flex-col items-center space-y-2 text-center">
           <Logo size="lg" href="/" />
-          <p className="text-sm text-[#666666]">Восстановление доступа</p>
+          <h1 className="text-sm font-normal text-[#666666]">Восстановление доступа</h1>
         </div>
 
         <div className="rounded-[16px] border border-[#e5e5e5] bg-white p-8 shadow-2xs transition-colors">

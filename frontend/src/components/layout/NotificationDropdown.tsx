@@ -70,7 +70,7 @@ const ENTITY_HREF: Record<string, (id: string) => string> = {
   task: (id) => `/crm/tasks?record=${id}`,
   repair: (id) => `/repairs/${id}`,
   invoice: (id) => `/finance?invoice=${id}`,
-  contact: (id) => `/crm/contacts/${id}`,
+  contact: (id) => `/crm/contacts?record=${id}`,
   system: () => "/dashboard",
 };
 
@@ -161,9 +161,9 @@ export function NotificationDropdown({ className }: NotificationDropdownProps) {
         )}
       </button>
 
-      {/* Выпадающее окно уведомлений (соответствует дизайну на скриншоте) */}
+      {/* Выпадающее окно уведомлений */}
       {open && (
-        <div className="absolute right-0 top-full mt-2 w-84 sm:w-96 rounded-2xl border border-[#e5e5e5] bg-white shadow-2xl z-50 overflow-hidden animate-in fade-in zoom-in-95 duration-100">
+        <div className="fixed left-3 right-3 top-14 z-50 max-h-[calc(100dvh-5rem)] flex flex-col rounded-2xl border border-[#e5e5e5] bg-white shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-100 md:absolute md:left-auto md:right-0 md:top-full md:mt-2 md:w-96 md:max-h-none">
           {/* Шапка */}
           <div className="flex items-center justify-between border-b border-[#e5e5e5] px-4 py-3 bg-white">
             <span className="text-[14px] font-semibold text-[#111111]">Уведомления</span>

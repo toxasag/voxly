@@ -1,6 +1,7 @@
 import { toIsoOrNow as toIso } from "../../lib/date.utils.js";
 import { withTenant, type SqlParam } from "../../db/client.js";
 import { AppError } from "../../plugins/errorHandler.js";
+import { liveContactFullNameSql } from "../../lib/contact-name.js";
 import { ALL_PRESETS, INTAKE_ACT_PRESET } from "./print-presets.js";
 import {
   printLayoutConfigSchema,
@@ -855,14 +856,15 @@ export class PrintTemplatesService {
         completed_at: Date | null;
         notes?: string;
       }>(
-        `SELECT ro.ticket_number, ro.customer_name, ro.customer_phone,
+        `SELECT ro.ticket_number,
+                ${liveContactFullNameSql("c", "ro.customer_name")} AS customer_name, ro.customer_phone,
                 ro.equipment_type, ro.equipment_brand, ro.equipment_model, ro.equipment_serial,
                 ro.defect_description, ro.appearance, ro.package_contents, ro.package_contents_items, ro.malfunctions,
                 ro.master_name, ro.estimated_cost, ro.final_cost, ro.received_at, ro.completed_at, ro.notes,
                 COALESCE(comp.name, dcomp.name) AS company_name,
                 COALESCE(comp.inn, dcomp.inn) AS company_inn
          FROM repair_orders ro
-         LEFT JOIN contacts c ON c.id = ro.customer_id AND c.tenant_id = ro.tenant_id
+         LEFT JOIN contacts c ON c.id = ro.customer_id AND c.tenant_id = ro.tenant_id AND c.deleted_at IS NULL
          LEFT JOIN companies comp ON comp.id = c.company_id AND comp.tenant_id = ro.tenant_id
          LEFT JOIN deals d ON d.id = ro.deal_id AND d.tenant_id = ro.tenant_id
          LEFT JOIN companies dcomp ON dcomp.id = d.company_id AND dcomp.tenant_id = ro.tenant_id

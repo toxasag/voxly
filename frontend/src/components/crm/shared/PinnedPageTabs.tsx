@@ -41,8 +41,8 @@ export function PinnedPageTabs({
     <div className="flex min-h-0 flex-1 flex-col md:flex-row">
       <div
         className={cn(
-          "min-h-0 overflow-y-auto",
-          restActive && "hidden md:block",
+          "order-2 min-h-0 overflow-y-auto md:order-1",
+          restActive ? "hidden md:block" : "flex-1 md:flex-none",
           "md:w-[320px] md:shrink-0 md:border-r md:border-[#e5e5e5]",
         )}
       >
@@ -52,9 +52,12 @@ export function PinnedPageTabs({
       <Tabs
         value={activeId}
         onValueChange={setTab}
-        className="flex min-h-0 min-w-0 flex-1 flex-col"
+        className={cn(
+          "order-1 flex min-h-0 min-w-0 flex-col md:order-2 md:flex-1",
+          restActive ? "flex-1" : "flex-none",
+        )}
       >
-        <TabsList className="shrink-0 overflow-x-auto px-4 pt-2 md:px-6">
+        <TabsList className="no-scrollbar shrink-0 overflow-x-auto px-4 pt-2 md:px-6">
           <TabsTrigger value={pinned.id} className="md:hidden">
             {pinned.label}
           </TabsTrigger>

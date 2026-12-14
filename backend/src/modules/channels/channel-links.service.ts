@@ -15,7 +15,34 @@ export interface AccountLinkResolutionInput {
   cred_username?: string | null;
   cred_phone?: string | null;
   cred_bot?: string | null;
+  cred_max_link?: string | null;
   has_session?: boolean;
+}
+
+/**
+ * Нормализует ссылку или юзернейм MAX в валидный URL профиля/бота.
+ * Числовые user_id (напр. "254468389") не формируют рабочую веб-ссылку MAX.
+ */
+export function normalizeMaxUrl(raw: string | null | undefined): string | null {
+  if (!raw || typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  if (trimmed.startsWith("https://") || trimmed.startsWith("http://")) {
+    return trimmed;
+  }
+  if (trimmed.startsWith("max.ru/")) {
+    return `https://${trimmed}`;
+  }
+  if (trimmed.startsWith("u/") || trimmed.startsWith("/u/")) {
+    return `https://max.ru/${trimmed.replace(/^\/+/, "")}`;
+  }
+
+  const clean = trimmed.replace(/^@/, "");
+  if (!clean || /^\d+$/.test(clean) || clean === "id505030516451_bot") {
+    return null;
+  }
+  return `https://max.ru/${clean}`;
 }
 
 export class ChannelLinksService {
@@ -127,7 +154,15 @@ export class ChannelLinksService {
 
     let directUrl = "";
 
-    if (accountType === "bot") {
+    if (accountType === "max" || (account.channel === "max_bot" && accountType === "bot")) {
+      const creds = account.credentials ?? {};
+      const rawMaxLink =
+        account.cred_max_link ??
+        (typeof creds.maxLink === "string" ? creds.maxLink : null) ??
+        (account.cred_username ? account.cred_username : null);
+      const normalizedMax = normalizeMaxUrl(rawMaxLink) || normalizeMaxUrl(cleanId);
+      directUrl = normalizedMax || "";
+    } else if (accountType === "bot") {
       const base = `https://t.me/${cleanId}`;
       directUrl = startTag ? `${base}?start=${encodeURIComponent(startTag)}` : base;
     } else if (accountType === "user_api") {
@@ -137,8 +172,6 @@ export class ChannelLinksService {
     } else if (accountType === "whatsapp") {
       const base = `https://wa.me/${cleanId}`;
       directUrl = defaultText ? `${base}?text=${encodeURIComponent(defaultText)}` : base;
-    } else if (accountType === "max") {
-      directUrl = `https://max.ru/${cleanId}`;
     } else {
       directUrl = `https://t.me/${cleanId}`;
     }
@@ -184,6 +217,22 @@ export class ChannelLinksService {
     const cleanId = this.extractCleanIdentifier(account);
     const accountType = this.resolveAccountType(account, cleanId);
 
+    if (accountType === "max" || (account.channel === "max_bot" && accountType === "bot")) {
+      const creds = account.credentials ?? {};
+      const rawMaxLink =
+        account.cred_max_link ??
+        (typeof creds.maxLink === "string" ? creds.maxLink : null) ??
+        (account.cred_username ? account.cred_username : null);
+      const maxUrl = normalizeMaxUrl(rawMaxLink) || normalizeMaxUrl(cleanId) || `https://max.ru/${cleanId}`;
+      // Личные профили MAX (https://max.ru/u/...) не поддерживают ?start= payload;
+      // только боты принимают ?start=<sessionToken>.
+      if (account.channel === "max_bot" || !maxUrl.includes("/u/")) {
+        const sep = maxUrl.includes("?") ? "&" : "?";
+        return `${maxUrl}${sep}start=${context.sessionToken}`;
+      }
+      return maxUrl;
+    }
+
     if (accountType === "bot") {
       // Telegram бот получает sessionToken через /start <token>
       return `https://t.me/${cleanId}?start=${context.sessionToken}`;
@@ -201,10 +250,6 @@ export class ChannelLinksService {
       const isDigits = /^\d+$/.test(cleanId);
       const base = isDigits ? `https://t.me/+${cleanId}` : `https://t.me/${cleanId}`;
       return `${base}?text=${encodeURIComponent(fullText)}`;
-    }
-
-    if (accountType === "max") {
-      return `https://max.ru/${cleanId}?start=${context.sessionToken}`;
     }
 
     return `https://t.me/${cleanId}?start=${context.sessionToken}`;

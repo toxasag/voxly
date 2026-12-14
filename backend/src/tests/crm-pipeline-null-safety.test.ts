@@ -56,9 +56,16 @@ vi.mock("../modules/analytics/conversion-dispatcher.service.js", () => ({
   conversionDispatcherService: {
     dispatchForDeal: vi.fn().mockResolvedValue(undefined),
   },
+  ConversionDispatcherService: {
+    getInstance: () => ({
+      handleFirstMessage: vi.fn().mockResolvedValue(undefined),
+      handleDealCreated: vi.fn().mockResolvedValue(undefined),
+    }),
+  },
 }));
 
 import { CrmPipelineService } from "../modules/crm/crm-pipeline.service.js";
+import { messagingRegistry } from "../modules/messaging/messaging-registry.js";
 
 describe("CrmPipelineService null-safety regression (WhatsApp webhook last_name: null)", () => {
   const tenantId = "11111111-1111-1111-1111-111111111111";
@@ -250,6 +257,93 @@ describe("CrmPipelineService null-safety regression (WhatsApp webhook last_name:
     );
     expect(phoneUpdateCalls).toHaveLength(0);
     expect(queriedPhones).not.toContain("+79321283877");
+  });
+
+  it("resolves MAX phone via lookupProfileByUserId before DB transaction and persists it on new contact", async () => {
+    mockQueryOne.mockImplementation(async (sql: string) => {
+      if (sql.includes("FROM channel_accounts") && sql.includes("credentials")) {
+        return { credentials: { provider: "native-ts" } };
+      }
+      return null;
+    });
+
+    const adapter = messagingRegistry.getMaxTsAdapter();
+    let txOpenedAtLookup = false;
+    const lookupSpy = vi.spyOn(adapter, "lookupProfileByUserId").mockImplementation(async () => {
+      txOpenedAtLookup = mockTxQueryOne.mock.calls.length > 0 || mockTxQueryOneOrThrow.mock.calls.length > 0;
+      return {
+        exists: true,
+        userId: "165171366",
+        firstName: "Евгений",
+        phone: "+79850996780",
+      };
+    });
+
+    let insertedContactParams: unknown[] = [];
+    mockTxQueryOne.mockImplementation(async (sql: string) => {
+      if (sql.includes("FROM contacts") && insertedContactParams.length > 0) {
+        return { id: contactId };
+      }
+      if (sql.includes("FROM pipelines")) {
+        return { id: "pipe-1" };
+      }
+      if (sql.includes("FROM stages")) {
+        return { id: "stage-1", name: "Новый лид", pipeline_id: "pipe-1" };
+      }
+      if (sql.includes("FROM users")) {
+        return { id: "user-1" };
+      }
+      return null;
+    });
+
+    mockTxQueryOneOrThrow.mockImplementation(async (sql: string, params?: unknown[]) => {
+      if (sql.includes("INSERT INTO contacts")) {
+        insertedContactParams = params ?? [];
+        return { id: contactId };
+      }
+      if (sql.includes("INSERT INTO deals")) {
+        return {
+          id: dealId,
+          pipeline_id: "pipe-1",
+          stage_id: "stage-1",
+          contact_id: contactId,
+          company_id: null,
+          title: "Заявка от Евгений (MAX)",
+          description: "Добрый день",
+          budget: 0,
+          currency: "RUB",
+          custom_fields: {},
+          source_metadata: {},
+          created_by: "user-1",
+          owner_id: "user-1",
+          close_date: null,
+          position: 0,
+          closed_at: null,
+          chat_thread_id: "490960096",
+          status: "active",
+          created_at: new Date(),
+          updated_at: new Date(),
+        };
+      }
+      return { id: "msg-max-new", created_at: new Date().toISOString() };
+    });
+
+    const service = new CrmPipelineService();
+    const result = await service.processIncoming({
+      tenantId,
+      channel: "max",
+      channelAccountId,
+      chatId: "490960096",
+      peerUserId: "165171366",
+      senderName: "Евгений",
+      text: "Добрый день",
+    });
+
+    expect(lookupSpy).toHaveBeenCalledWith(tenantId, channelAccountId, "165171366", "490960096");
+    expect(txOpenedAtLookup).toBe(false);
+    expect(result.isNewContact).toBe(true);
+    expect(insertedContactParams[4]).toBe("+79850996780");
+    lookupSpy.mockRestore();
   });
 });
 

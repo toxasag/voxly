@@ -16,6 +16,7 @@ import {
   Boxes,
   Loader2,
   ArrowRight,
+  X,
   type LucideIcon,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -33,6 +34,7 @@ type NavItem = {
   href: string;
   icon: LucideIcon;
   shortcut?: string;
+  moduleSlug?: "service_center" | "products_services" | "finance";
 };
 
 type ActionItem = {
@@ -40,6 +42,7 @@ type ActionItem = {
   icon: LucideIcon;
   href: string;
   shortcut?: string;
+  moduleSlug?: "service_center" | "products_services" | "finance";
 };
 
 /** Как на списках контактов и компаний — там та же величина. */
@@ -48,17 +51,17 @@ const SEARCH_DEBOUNCE_MS = 300;
 const NAV_ITEMS: NavItem[] = [
   { label: "Дашборд", href: "/dashboard", icon: Home, shortcut: "G D" },
   { label: "CRM / Сделки", href: "/crm/deals", icon: Handshake, shortcut: "G C" },
-  { label: "Сервисный центр", href: "/repairs", icon: Wrench, shortcut: "G R" },
-  { label: "Склад", href: "/warehouse", icon: Boxes, shortcut: "G W" },
-  { label: "Финансы", href: "/finance", icon: Wallet, shortcut: "G F" },
+  { label: "Сервисный центр", href: "/repairs", icon: Wrench, shortcut: "G R", moduleSlug: "service_center" },
+  { label: "Склад", href: "/warehouse", icon: Boxes, shortcut: "G W", moduleSlug: "products_services" },
+  { label: "Финансы", href: "/finance", icon: Wallet, shortcut: "G F", moduleSlug: "finance" },
   { label: "Маркетплейс", href: "/marketplace", icon: Store, shortcut: "G M" },
 ];
 
 const ACTION_ITEMS: ActionItem[] = [
   { label: "Новая сделка", href: "/crm/deals?create=1", icon: Handshake, shortcut: "N D" },
-  { label: "Новый наряд-заказ", href: "/repairs?create=1", icon: Wrench, shortcut: "N R" },
+  { label: "Новый наряд-заказ", href: "/repairs?create=1", icon: Wrench, shortcut: "N R", moduleSlug: "service_center" },
   { label: "Новая задача", href: "/crm/tasks?create=1", icon: ClipboardList, shortcut: "N T" },
-  { label: "Новый счёт", href: "/finance?create=1", icon: Receipt, shortcut: "N I" },
+  { label: "Новый счёт", href: "/finance?create=1", icon: Receipt, shortcut: "N I", moduleSlug: "finance" },
 ];
 
 /**
@@ -106,12 +109,25 @@ export function CommandMenu({ open, onOpenChange }: CommandMenuProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const { tenant } = useAuth();
 
-  // Ремонты запрашиваются только при установленном модуле: иначе эндпоинт
-  // отвечает 403 `MODULE_NOT_INSTALLED`, и запрос гарантированно неудачен.
-  const includeRepairs = isModuleInstalled(
-    tenant?.installedModules ?? [],
-    "service_center",
+  const installedModules = tenant?.installedModules ?? [];
+  const includeRepairs = isModuleInstalled(installedModules, "service_center");
+
+  const isCommandItemVisible = useCallback(
+    (item: { moduleSlug?: "service_center" | "products_services" | "finance" }) => {
+      if (!item.moduleSlug) return true;
+      if (item.moduleSlug === "products_services") {
+        return (
+          isModuleInstalled(installedModules, "products_services") ||
+          isModuleInstalled(installedModules, "service_center")
+        );
+      }
+      return isModuleInstalled(installedModules, item.moduleSlug);
+    },
+    [installedModules],
   );
+
+  const visibleNavItems = NAV_ITEMS.filter(isCommandItemVisible);
+  const visibleActionItems = ACTION_ITEMS.filter(isCommandItemVisible);
 
   /**
    * Задержка ввода 300 мс — как на списках контактов и компаний.
@@ -137,11 +153,11 @@ export function CommandMenu({ open, onOpenChange }: CommandMenuProps) {
       ? [
           {
             heading: "Навигация",
-            items: NAV_ITEMS,
+            items: visibleNavItems,
           },
           {
             heading: "Быстрые действия",
-            items: ACTION_ITEMS,
+            items: visibleActionItems,
           },
         ]
       : []),
@@ -251,20 +267,28 @@ export function CommandMenu({ open, onOpenChange }: CommandMenuProps) {
       */}
       <div className="relative flex h-full w-full flex-col bg-white shadow-2xl md:h-auto md:max-w-xl md:rounded-xl md:border md:border-[#e5e5e5]">
         <div className="flex items-center gap-3 border-b border-[#e5e5e5] px-4">
-          <Search className="h-4 w-4 text-[#888888]" />
+          <Search className="h-4 w-4 shrink-0 text-[#888888]" />
           <input
             ref={inputRef}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={handleKeyDown}
             placeholder="Поиск... сделки, контакты, ремонты или команда"
-            className="h-12 w-full bg-transparent text-sm text-[#111111] placeholder:text-[#888888] outline-none"
+            className="h-12 w-full bg-transparent text-base text-[#111111] placeholder:text-[#888888] outline-none md:text-sm"
           />
           {/* Физической клавиатуры на телефоне нет: подсказка занимала бы место
               в тесной строке поиска без пользы. */}
           <kbd className="hidden shrink-0 rounded border border-[#e5e5e5] bg-[#f5f5f5] px-1.5 py-1 text-xs text-[#666666] md:inline">
             ESC
           </kbd>
+          <button
+            type="button"
+            onClick={() => onOpenChange(false)}
+            aria-label="Закрыть поиск"
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-[8px] text-[#666666] transition-colors hover:bg-black/[0.04] hover:text-[#111111] md:hidden"
+          >
+            <X className="h-5 w-5" />
+          </button>
         </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto p-2 md:max-h-[50vh] md:flex-none">
@@ -311,7 +335,7 @@ export function CommandMenu({ open, onOpenChange }: CommandMenuProps) {
                       )}
                     </div>
                     {"shortcut" in item && (
-                      <kbd className="rounded border border-[#e5e5e5] bg-[#f5f5f5] px-1.5 py-0.5 text-xs text-[#666666]">
+                      <kbd className="hidden rounded border border-[#e5e5e5] bg-[#f5f5f5] px-1.5 py-0.5 text-xs text-[#666666] md:inline-block">
                         {item.shortcut}
                       </kbd>
                     )}

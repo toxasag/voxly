@@ -60,7 +60,7 @@ export const PasswordField = forwardRef<HTMLInputElement, PasswordFieldProps>(
             aria-invalid={error !== undefined}
             aria-describedby={error !== undefined ? errorId : undefined}
             className={cn(
-              "w-full rounded-[8px] border bg-white py-2.5 pl-10 pr-11 text-[13px] text-[#111111] placeholder:text-[#888888] transition-colors",
+              "w-full rounded-[8px] border bg-white py-2.5 pl-10 pr-11 text-base text-[#111111] placeholder:text-[#888888] transition-colors md:text-[13px]",
               "focus:border-[#4a38f5] focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/20",
               error !== undefined ? "border-rose-500" : "border-[#e5e5e5]",
               className,
@@ -82,7 +82,7 @@ export const PasswordField = forwardRef<HTMLInputElement, PasswordFieldProps>(
             aria-label={visible ? "Скрыть пароль" : "Показать пароль"}
             aria-pressed={visible}
             title={visible ? "Скрыть пароль" : "Показать пароль"}
-            className="absolute right-2 top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-md text-[#888888] transition-colors hover:text-[#111111] focus:outline-none focus-visible:ring-1 focus-visible:ring-[#4a38f5]"
+            className="absolute right-1 top-1/2 flex h-10 w-10 -translate-y-1/2 items-center justify-center rounded-md text-[#888888] transition-colors hover:text-[#111111] focus:outline-none focus-visible:ring-1 focus-visible:ring-[#4a38f5] md:right-2 md:h-7 md:w-7"
           >
             {visible ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
           </button>

@@ -64,15 +64,23 @@ function BarLink({
   );
 }
 
-export function MobileNavigationBar() {
+export function MobileNavigationBar({ onOpenSearch }: { onOpenSearch?: () => void }) {
   const pathname = usePathname();
-  const [commandOpen, setCommandOpen] = useState(false);
+  const [localCommandOpen, setLocalCommandOpen] = useState(false);
 
   // Бар обязан прятаться под открытым оверлеем: он `fixed` с высоким z-index, и
   // иначе кнопки висели бы поверх формы, перекрывая её последнее поле и кнопку
   // отправки. Подписка, а не опрос счётчика: опрос на каждом кадре перерисовывал
   // бы бар 60 раз в секунду впустую.
   const overlayOpen = useHasOpenOverlay();
+
+  const handleOpenSearch = () => {
+    if (onOpenSearch) {
+      onOpenSearch();
+    } else {
+      setLocalCommandOpen(true);
+    }
+  };
 
   return (
     <>
@@ -99,7 +107,7 @@ export function MobileNavigationBar() {
 
         <button
           type="button"
-          onClick={() => setCommandOpen(true)}
+          onClick={handleOpenSearch}
           className="flex flex-1 flex-col items-center justify-center gap-1 text-xs font-medium text-[#666666] transition-colors hover:text-[#111111]"
         >
           <Search className="h-5 w-5" />
@@ -109,7 +117,7 @@ export function MobileNavigationBar() {
         <BarLink item={LINKS[1]} pathname={pathname} />
       </nav>
 
-      <CommandMenu open={commandOpen} onOpenChange={setCommandOpen} />
+      {!onOpenSearch && <CommandMenu open={localCommandOpen} onOpenChange={setLocalCommandOpen} />}
     </>
   );
 }
