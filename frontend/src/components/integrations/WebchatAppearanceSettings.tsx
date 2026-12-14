@@ -341,11 +341,13 @@ export function WebchatAppearanceSettings({ account, onBack }: WebchatAppearance
       ? initialCreds.proactiveDelaySeconds
       : 10,
   );
-  const [proactiveMessage, setProactiveMessage] = useState<string>(
-    typeof initialCreds.proactiveMessage === "string" && initialCreds.proactiveMessage.trim().length > 0
-      ? initialCreds.proactiveMessage.trim()
-      : "Здравствуйте! Я онлайн, спрашивайте — готов вам помочь.",
-  );
+  const [proactiveMessage, setProactiveMessage] = useState<string>(() => {
+    const raw = typeof initialCreds.proactiveMessage === "string" ? initialCreds.proactiveMessage.trim() : "";
+    if (raw.length > 0 && raw !== "Здравствуйте! Я онлайн, спрашивайте — готов вам помочь.") {
+      return raw;
+    }
+    return "Здравствуйте! Я онлайн, спрашивайте — с радостью помогу вам.";
+  });
 
   // 5. Всплывающая подсказка возле кнопки (Бейдж и сменяющиеся фразы)
   const [badgeEnabled, setBadgeEnabled] = useState<boolean>(
@@ -2314,7 +2316,7 @@ export function WebchatAppearanceSettings({ account, onBack }: WebchatAppearance
                     rows={2}
                     value={proactiveMessage}
                     onChange={(e) => setProactiveMessage(e.target.value)}
-                    placeholder="Здравствуйте! Я онлайн, спрашивайте — готов вам помочь."
+                    placeholder="Здравствуйте! Я онлайн, спрашивайте — с радостью помогу вам."
                     className="w-full rounded-lg border border-[#e5e5e5] bg-white p-2.5 text-xs text-[#111111] placeholder:text-[#888888] focus:border-[#4a38f5] focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/20"
                   />
                 </div>
