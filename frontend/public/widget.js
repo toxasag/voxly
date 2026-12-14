@@ -168,7 +168,7 @@
       photoAlt: 'Фотография',
       documentFallback: 'Документ',
       operatorNeededMsg: 'Спасибо за обращение! Мы зафиксировали заявку в CRM. Специалист свяжется с вами в ближайшее время.',
-      proactiveDefaultMsg: 'Я онлайн, спрашивайте, готов вам помочь',
+      proactiveDefaultMsg: 'Здравствуйте! Я онлайн, спрашивайте — с радостью помогу вам.',
       bannerContinueIn: 'Продолжить в {label}',
       bannerActionText: 'Перейти →',
       bannerContinueInMulti: 'Продолжить в:',
@@ -4588,9 +4588,8 @@
                   if (!isOpen) {
                     openWidget();
                   }
-                  var proMsg = data.proactiveMessage || t('proactiveDefaultMsg');
-                  var lastMsg = hist.length > 0 ? hist[hist.length - 1] : null;
-                  if (!lastMsg || lastMsg.text !== proMsg) {
+                  if (hist.length === 0) {
+                    var proMsg = data.proactiveMessage || t('proactiveDefaultMsg');
                     saveAndRenderMessage(proMsg, false);
                   }
                 }

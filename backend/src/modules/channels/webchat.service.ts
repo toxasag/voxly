@@ -492,11 +492,14 @@ export class WebchatService {
     const defaultProactiveMessage =
       locale === "en"
         ? "Hello! I am online, feel free to ask any questions!"
-        : "Здравствуйте! Я онлайн, спрашивайте — готов вам помочь.";
+        : "Здравствуйте! Я онлайн, спрашивайте — с радостью помогу вам.";
 
+    const rawProactiveMessage =
+      typeof creds.proactiveMessage === "string" ? creds.proactiveMessage.trim() : "";
     const proactiveMessage =
-      typeof creds.proactiveMessage === "string" && creds.proactiveMessage.trim().length > 0
-        ? creds.proactiveMessage.trim()
+      rawProactiveMessage.length > 0 &&
+      rawProactiveMessage !== "Здравствуйте! Я онлайн, спрашивайте — готов вам помочь."
+        ? rawProactiveMessage
         : defaultProactiveMessage;
 
     const badgeEnabled = creds.badgeEnabled !== undefined ? Boolean(creds.badgeEnabled) : true;
