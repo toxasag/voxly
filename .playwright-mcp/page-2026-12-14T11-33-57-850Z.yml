@@ -1,0 +1,216 @@
+- generic [active] [ref=e1]:
+  - generic [ref=e2]:
+    - banner [ref=e3]:
+      - generic [ref=e4]:
+        - link "GETVOXLY" [ref=e5] [cursor=pointer]:
+          - /url: /
+        - link "Перезвоните мне" [ref=e12] [cursor=pointer]:
+          - /url: "#lead-form"
+    - main [ref=e13]:
+      - generic [ref=e15]:
+        - generic [ref=e16]:
+          - heading "Виджет ИИ-продавца для сайта. +20% заявок на сайте без увеличения рекламного бюджета" [level=1] [ref=e17]:
+            - generic [ref=e18]: Виджет ИИ-продавца для сайта.
+            - generic [ref=e19]: +20% заявок на сайте без увеличения рекламного бюджета
+          - paragraph [ref=e20]: Знает, на какой странице клиент, отвечает на вопросы, подбирает аргументы и техники продаж под боли клиента и доводит переписку до заявки. Работает 24/7. Обучается на успешных сделках.
+          - link "Подключить на 7 дней бесплатно" [ref=e22] [cursor=pointer]:
+            - /url: "#lead-form"
+        - generic "Видеодемонстрация работы виджета ИИ-консультанта и CRM GETVOXLY" [ref=e27]
+      - generic [ref=e29]:
+        - generic [ref=e30]:
+          - heading "Больше, чем просто окно чата в углу сайта" [level=2] [ref=e31]
+          - paragraph [ref=e32]: Виджет работает в одном контуре с базой знаний, аналитикой и CRM GETVOXLY, поэтому ни одно обращение не теряется после закрытия вкладки.
+        - generic [ref=e33]:
+          - generic [ref=e34]:
+            - heading "Отвечает по вашей базе знаний" [level=3] [ref=e39]
+            - paragraph [ref=e40]: AI изучает Ваш сайт, на основе полученной информации формирует базу знаний с Вашими услугами, товарами, ценами, контактами и условиями работы.
+            - paragraph [ref=e41]: "Источники: страницы сайта, прайс-лист, отзывы с карт"
+          - generic [ref=e42]:
+            - heading "Создаёт контакт и сделку в CRM" [level=3] [ref=e49]
+            - paragraph [ref=e50]: Извлекает ФИО, телефон и другие контакты из чата с клиентом, фиксирует UTM-метки. Передает заявки в нужную Вам ЦРМ (AmoCRM, Bitrix24 и т.д.)
+            - paragraph [ref=e51]: Воронка, UTM-метки, город посетителя
+          - generic [ref=e52]:
+            - heading "Сам находит Telegram, Max и WhatsApp* клиента" [level=3] [ref=e59]
+            - paragraph [ref=e60]: При получении номера система автоматически проверяет наличие у клиента мессенджеров Telegram, Max и WhatsApp* и добавляет их в карточку клиента
+            - paragraph [ref=e61]: Обогащение контактов
+          - generic [ref=e62]:
+            - heading "Передаёт диалог оператору с контекстом" [level=3] [ref=e69]
+            - paragraph [ref=e70]: Менеджер может перехватить чат и самостоятельно общаться с клиентом при необходимости.
+            - paragraph [ref=e71]: Эскалация на менеджера с историей переписки
+      - generic [ref=e73]:
+        - generic [ref=e74]:
+          - heading "Подключим AI виджет за 15 минут на 7 дней бесплатно" [level=2] [ref=e75]
+          - paragraph [ref=e76]: Укажите имя и удобный контакт — покажем, как консультант отвечает на реальные вопросы ваших клиентов и передаёт заявки в CRM.
+          - list [ref=e77]:
+            - listitem [ref=e78]:
+              - generic [ref=e82]: Настройка под ваши услуги и прайс-лист
+            - listitem [ref=e83]:
+              - generic [ref=e87]: Готовый код вставки для Tilda T123 или HTML
+            - listitem [ref=e88]:
+              - generic [ref=e92]: Никакого спама и навязчивых обзвонов
+        - generic [ref=e94]:
+          - generic [ref=e95]:
+            - generic [ref=e96]: Ваше имя
+            - textbox "Ваше имя" [ref=e97]:
+              - /placeholder: Например, Алексей
+          - generic [ref=e98]:
+            - generic [ref=e99]: Телефон, Telegram или email
+            - textbox "Телефон, Telegram или email" [ref=e101]:
+              - /placeholder: +7 (999) 123-45-67 или @username
+          - generic [ref=e102]:
+            - generic [ref=e103]: Адрес вашего сайта (необязательно)
+            - textbox "Адрес вашего сайта (необязательно)" [ref=e104]:
+              - /placeholder: https://example.ru
+          - generic [ref=e105]:
+            - generic [ref=e107] [cursor=pointer]:
+              - checkbox "Я даю согласие на обработку персональных данных в соответствии с Политикой конфиденциальности и Согласием на обработку ПДн." [ref=e108]
+              - generic [ref=e109]:
+                - text: Я даю согласие на обработку персональных данных в соответствии с
+                - link "Политикой конфиденциальности" [ref=e110]:
+                  - /url: /privacy/
+                - text: и
+                - link "Согласием на обработку ПДн" [ref=e111]:
+                  - /url: /consent/
+                - text: .
+            - generic [ref=e112] [cursor=pointer]:
+              - checkbox "Согласен на получение информационных и рекламных сообщений (условия рассылки, необязательно)." [ref=e113]
+              - generic [ref=e114]:
+                - text: Согласен на получение информационных и рекламных сообщений (
+                - link "условия рассылки" [ref=e115]:
+                  - /url: /marketing-consent/
+                - text: ", необязательно)."
+          - button "Подключить на 7 дней бесплатно" [ref=e116]
+          - paragraph [ref=e117]: Ответим за 15 минут в рабочее время. Можно оставить только телефон или Telegram.
+      - generic [ref=e119]:
+        - generic [ref=e120]:
+          - heading "Один AI-продавец для мессенджеров, ботов и любых вложений" [level=2] [ref=e121]
+          - paragraph [ref=e122]: "Клиенты в переписке не любят заполнять длинные анкеты: они надиктовывают голосовые, записывают кружочки, присылают фото поломки или PDF с ТЗ. AI-продавец сам разбирает вложения, ведёт диалог в удобном канале и передаёт готовую заявку в CRM."
+        - generic [ref=e123]:
+          - generic [ref=e124]:
+            - heading "Работает в мессенджерах и ботах" [level=3] [ref=e125]
+            - paragraph [ref=e126]: Подключайте все каналы к одной базе знаний — без дублирования настроек и потери контекста.
+            - list [ref=e127]:
+              - listitem [ref=e128]:
+                - generic [ref=e132]:
+                  - generic [ref=e133]:
+                    - generic [ref=e134]: WhatsApp*
+                    - generic [ref=e135]: Мессенджер
+                  - paragraph [ref=e136]: Отвечает за секунды, подхватывает лидов с рекламы и продолжает диалог после ухода с сайта.
+              - listitem [ref=e137]:
+                - generic [ref=e142]:
+                  - generic [ref=e143]:
+                    - generic [ref=e144]: Telegram
+                    - generic [ref=e145]: Мессенджер
+                  - paragraph [ref=e146]: Общается в личной переписке без пауз и очередей, ведёт клиента от вопроса до заявки.
+              - listitem [ref=e147]:
+                - generic [ref=e151]:
+                  - generic [ref=e152]:
+                    - generic [ref=e153]: MAX
+                    - generic [ref=e154]: Мессенджер
+                  - paragraph [ref=e155]: Консультирует и собирает контакты внутри российского мессенджера в том же тоне бренда.
+              - listitem [ref=e156]:
+                - generic [ref=e161]:
+                  - generic [ref=e162]:
+                    - generic [ref=e163]: Боты в Telegram
+                    - generic [ref=e164]: Бот-канал
+                  - paragraph [ref=e165]: Подключается к вашему боту вместо тупиковых кнопочных меню и отвечает живым языком.
+              - listitem [ref=e166]:
+                - generic [ref=e171]:
+                  - generic [ref=e172]:
+                    - generic [ref=e173]: Боты в MAX
+                    - generic [ref=e174]: Бот-канал
+                  - paragraph [ref=e175]: Автоматизирует первичную консультацию, квалифицирует запрос и передаёт карточку в CRM.
+            - paragraph [ref=e176]: Единая история клиента в CRM по всем каналам
+          - generic [ref=e177]:
+            - heading "Распознаёт всё, что присылает клиент" [level=3] [ref=e178]
+            - paragraph [ref=e179]: Вместо шаблонного «Я понимаю только текст» агент сразу работает с речью, изображением и файлами.
+            - list [ref=e180]:
+              - listitem [ref=e181]:
+                - generic [ref=e186]:
+                  - heading "Аудиозаписи и голосовые" [level=4] [ref=e187]
+                  - paragraph [ref=e188]: Расшифровывает голосовые сообщения любой длительности, понимает задачу клиента на ходу и отвечает по делу текстом.
+              - listitem [ref=e189]:
+                - generic [ref=e194]:
+                  - heading "Кружочки" [level=4] [ref=e195]
+                  - paragraph [ref=e196]: Распознаёт видеосообщения из Telegram и MAX, улавливает суть обращения и продолжает продажу без просьб «напишите текстом».
+              - listitem [ref=e197]:
+                - generic [ref=e202]:
+                  - heading "Видео" [level=4] [ref=e203]
+                  - paragraph [ref=e204]: Разбирает присланные ролики с поломкой, объектом или товаром и сразу предлагает решение из вашей базы знаний.
+              - listitem [ref=e205]:
+                - generic [ref=e211]:
+                  - heading "Фото и скриншоты" [level=4] [ref=e212]
+                  - paragraph [ref=e213]: Считывает фото детали, чека, макета или корзины конкурента, сверяет наличие и называет точную цену.
+              - listitem [ref=e214]:
+                - generic [ref=e219]:
+                  - heading "Документы и файлы" [level=4] [ref=e220]
+                  - paragraph [ref=e221]: Читает PDF, прайсы, ТЗ и реквизиты, извлекает нужные параметры заказа и автоматически прикрепляет к сделке.
+            - paragraph [ref=e222]: Расшифровки аудио, видео и вложения сохраняются прямо в сделке
+        - generic [ref=e223]:
+          - paragraph [ref=e224]: Менеджер видит полную расшифровку голосовых, кружочков и документов в одном окне CRM и может перехватить диалог в один клик.
+          - link "Подключить на 7 дней бесплатно" [ref=e225] [cursor=pointer]:
+            - /url: "#lead-form"
+      - generic [ref=e229]:
+        - generic [ref=e230]:
+          - heading "Частые вопросы перед запуском" [level=2] [ref=e231]
+          - paragraph [ref=e232]: Короткие ответы о точности ответов, установке на Tilda и передаче заявок менеджерам.
+        - generic [ref=e233]:
+          - group [ref=e234]:
+            - generic "Не будет ли AI выдумывать цены и условия?" [ref=e235] [cursor=pointer]:
+              - generic [aria-hidden] [ref=e237]: +
+            - paragraph [ref=e238]: Нет. Консультант отвечает только по страницам вашего сайта, загруженному прайсу и регламентам. Если ответа в базе нет или клиент просит нестандартную скидку, диалог сразу уходит живому менеджеру.
+          - group [ref=e239]:
+            - generic "Подойдёт ли виджет для сайта на Tilda, WordPress или 1С-Битрикс?" [ref=e240] [cursor=pointer]:
+              - generic [aria-hidden] [ref=e242]: +
+          - group [ref=e243]:
+            - generic "Что происходит, если посетитель закрыл сайт посреди переписки?" [ref=e244] [cursor=pointer]:
+              - generic [aria-hidden] [ref=e246]: +
+          - group [ref=e247]:
+            - generic "Сколько времени занимает запуск под наш сайт?" [ref=e248] [cursor=pointer]:
+              - generic [aria-hidden] [ref=e250]: +
+          - group [ref=e251]:
+            - generic "Как заявки попадают к менеджерам?" [ref=e252] [cursor=pointer]:
+              - generic [aria-hidden] [ref=e254]: +
+      - generic [ref=e256]:
+        - generic [ref=e257]:
+          - generic [ref=e258]:
+            - link "GETVOXLY" [ref=e259] [cursor=pointer]:
+              - /url: /
+            - generic [ref=e266]: AI-виджет онлайн-консультанта для сайта и CRM
+          - generic [ref=e267]:
+            - link "+7 (985) 501-40-40" [ref=e268] [cursor=pointer]:
+              - /url: tel:+79855014040
+            - link "anton@genadich.com" [ref=e269] [cursor=pointer]:
+              - /url: mailto:anton@genadich.com
+        - generic [ref=e270]:
+          - paragraph [ref=e271]:
+            - text: ИП Сагайдак Антон Геннадьевич ·
+            - generic [ref=e272]: ИНН 505030516451
+            - text: ·
+            - generic [ref=e273]: ОГРНИП 320508100357911
+          - paragraph [ref=e274]: "Адрес: 143923, Россия, Московская обл, г Балашиха, ул Демин луг, 6/5"
+        - navigation "Юридическая информация" [ref=e275]:
+          - link "Политика конфиденциальности" [ref=e276] [cursor=pointer]:
+            - /url: /privacy/
+          - link "Согласие на обработку ПДн" [ref=e277] [cursor=pointer]:
+            - /url: /consent/
+          - link "Согласие на рассылки" [ref=e278] [cursor=pointer]:
+            - /url: /marketing-consent/
+          - link "Политика Cookie" [ref=e279] [cursor=pointer]:
+            - /url: /cookies/
+          - link "Пользовательское соглашение" [ref=e280] [cursor=pointer]:
+            - /url: /terms/
+        - paragraph [ref=e281]: "*WhatsApp - принадлежит компании Meta Platforms Inc., признанной экстремистской организацией и запрещённой на территории РФ"
+  - complementary "Уведомление об использовании файлов Cookie" [ref=e282]:
+    - paragraph [ref=e283]:
+      - text: Мы используем технические файлы cookie и сервис аналитики Яндекс.Метрика для корректной работы формы заявки и оценки рекламы. Подробнее — в
+      - link "Политике Cookie" [ref=e284] [cursor=pointer]:
+        - /url: /cookies/
+      - text: и
+      - link "Политике конфиденциальности" [ref=e285] [cursor=pointer]:
+        - /url: /privacy/
+      - text: .
+    - generic [ref=e286]:
+      - button "Принять все" [ref=e287]
+      - button "Только необходимые" [ref=e288]
+  - alert [ref=e289]
