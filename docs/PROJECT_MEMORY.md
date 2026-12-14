@@ -11,6 +11,15 @@
 - Внешний домен: https://getvoxly.com / https://vibecode.team-big.ru/.
 - Интеграции: Telegram bot / user api, CRM deals & contacts pipeline.
 
+## 2026-12-14: Устранение дубля приветствия при автооткрытии виджета и мужского рода в тексте
+- **Root Cause:**
+  1. В `frontend/public/widget.js` (`proactiveTimer`) при срабатывании автооткрытия проверялось только `lastMsg.text !== proMsg`. Поскольку в `initSession` уже рендерилось `data.greeting`, через 10 секунд в чат добавлялось второе приветствие `data.proactiveMessage`.
+  2. Текст по умолчанию `proactiveMessage` содержал мужской род («готов вам помочь») при женском имени консультанта «Ева».
+- **Что изменено:**
+  1. `frontend/public/widget.js` и `backend/src/modules/channels/widget-script.ts`: при срабатывании `proactiveTimer` сообщение `proactiveMessage` добавляется только если история чата пуста (`hist.length === 0`); дефолт `proactiveDefaultMsg` заменён на гендерно-нейтральный (`'Здравствуйте! Я онлайн, спрашивайте — с радостью помогу вам.'`).
+  2. `backend/src/modules/channels/webchat.service.ts` и `frontend/src/components/integrations/WebchatAppearanceSettings.tsx`: дефолтный `proactiveMessage` заменён на `"Здравствуйте! Я онлайн, спрашивайте — с радостью помогу вам."`, а также добавлена нормализация старой дефолтной строки из БД на нейтральную.
+- **Проверка:** `node --check frontend/public/widget.js` (0 ошибок), `tsc --noEmit` по изменённым файлам. Деплой не выполнялся.
+
 ## 2026-12-13: Универсальный HTTPS CSV-фид Google Ads (3 события, IANA tz, валюта, сайт) и сбор `_gcl_aw`/`_gcl_gb`
 - **Что изменено (мультитенантно для любых стран/таймзон/валют/сайтов):**
   - `backend/src/modules/analytics/analytics-oauth.service.ts`: переработан `generateGoogleAdsCsv` и `getGoogleAdsFeedUrl` (идемпотентная выгрузка за настраиваемое окно `days=1..90` с уникальным `Order ID` `<deal_id>_chat|_lead|_purchase` вместо одноразового сжигания строк в `google_ads_feed_exports`); поддержка 3 конверсий в одном фиде (`CRM Chat`, `CRM Lead`, `CRM Purchase`), фильтрация по домену `?site=`, любой IANA-таймзоны `?tz=` (с `Parameters:TimeZone=...` и форматом `yyyy-MM-dd HH:mm:ss±HHMM` с учётом DST), валюты `?currency=` (с fallback на `deal.currency`), опционального `?events=`, `?includeBraid=1` (отдельные колонки `GBRAID,WBRAID`, не смешиваемые с `Google Click ID`) и `?sample=1` для первичного определения схемы; извлечение `gclid`/`gbraid`/`wbraid` изо всех хранилищ (`custom_fields->click_ids`, `source_metadata->clickIds`, `analytics`, `form_data`, `contacts`).
