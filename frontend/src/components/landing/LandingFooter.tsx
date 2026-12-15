@@ -12,7 +12,7 @@ export function LandingFooter() {
           <div className="md:col-span-4">
             <Logo size="sm" href="/" />
             <p className="mt-3 max-w-xs text-xs leading-relaxed text-[#666666]">
-              Модульная CRM-платформа для бизнеса в РФ: продажи, сервисный центр, склад, мессенджеры MAX/Telegram/WhatsApp*, ИИ-менеджер, финансы и сквозная аналитика.
+              Разработка, внедрение и сопровождение CRM с ИИ, мессенджерами MAX/Telegram/WhatsApp* и сквозной аналитикой под ключ. Выделенный контур в РФ по 152-ФЗ.
             </p>
             <div className="mt-4 space-y-1 text-xs text-[#666666]">
               <div>{LANDING_CONTACTS.legalEntity}</div>
@@ -25,7 +25,7 @@ export function LandingFooter() {
 
           <div className="md:col-span-3">
             <div className="text-xs font-semibold uppercase tracking-wide text-[#111111]">
-              Решения
+              Направления
             </div>
             <ul className="mt-3 space-y-2 text-xs text-[#666666]">
               {SOLUTION_LIST.map((sol) => (
@@ -103,7 +103,7 @@ export function LandingFooter() {
                     className="inline-flex items-center gap-2 text-[#111111] hover:text-[#4a38f5]"
                   >
                     <Send className="h-3.5 w-3.5 text-[#4a38f5]" />
-                    Отдел продаж в Telegram
+                    Написать в Telegram
                   </a>
                 </li>
               )}
@@ -116,7 +116,7 @@ export function LandingFooter() {
                     className="inline-flex items-center gap-2 text-[#111111] hover:text-[#4a38f5]"
                   >
                     <MessageCircle className="h-3.5 w-3.5 text-[#4a38f5]" />
-                    Отдел продаж в MAX
+                    Написать в MAX
                   </a>
                 </li>
               )}

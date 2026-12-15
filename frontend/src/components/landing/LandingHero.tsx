@@ -1,6 +1,5 @@
 "use client";
 
-import Link from "next/link";
 import { ArrowRight, CheckCircle2 } from "lucide-react";
 import { ProductShowcase, type ShowcaseItem } from "./ProductShowcase";
 import { trackLandingGoal } from "@/lib/landing-analytics";
@@ -19,15 +18,15 @@ interface LandingHeroProps {
 }
 
 export function LandingHero({
-  badge = "Для бизнеса в РФ · MAX · Telegram · WhatsApp* · 152-ФЗ",
+  badge = "Внедрение под ключ · Выделенный контур 152-ФЗ · Берём до 3 проектов в месяц",
   h1,
   subtitle,
   bullets,
   primaryCtaLabel,
-  primaryCtaHref = "/register",
+  primaryCtaHref = "#lead-form",
   secondaryCtaLabel,
-  secondaryCtaHref = "#lead-form",
-  trustLine = "14 дней бесплатно без привязки карты · Серверы в РФ (152-ФЗ) · Оплата по счёту с закрывающими в ЭДО",
+  secondaryCtaHref = "#packages",
+  trustLine = "Запуск за 2–4 недели на базе готового ядра · Договор с ИП/ООО и закрывающие в ЭДО · Серверы в РФ",
   showcaseItems,
 }: LandingHeroProps) {
   return (
@@ -46,37 +45,37 @@ export function LandingHero({
             {subtitle}
           </p>
 
+          <ul className="mx-auto mt-6 grid max-w-4xl grid-cols-1 gap-2.5 text-left md:grid-cols-3">
+            {bullets.map((item) => (
+              <li
+                key={item}
+                className="flex items-start gap-2 rounded-[10px] border border-[#e5e5e5] bg-[#fbfbfb] px-3.5 py-2.5 text-[13px] leading-snug text-[#111111]"
+              >
+                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[#15803d]" />
+                <span>{item}</span>
+              </li>
+            ))}
+          </ul>
+
           <div className="mt-7 flex flex-col items-stretch justify-center gap-3 sm:flex-row sm:items-center">
-            <Link
+            <a
               href={primaryCtaHref}
-              onClick={() => trackLandingGoal("cta_register_click", { source: "hero" })}
+              onClick={() => trackLandingGoal("cta_audit_click", { source: "hero" })}
               className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-[8px] bg-[#4a38f5] px-6 py-2.5 text-sm font-semibold text-white transition-colors duration-150 hover:bg-[#3d2ee0] active:scale-[0.98]"
             >
               {primaryCtaLabel}
               <ArrowRight className="h-4 w-4" />
-            </Link>
+            </a>
 
-            <Link
+            <a
               href={secondaryCtaHref}
-              className="inline-flex min-h-[44px] items-center justify-center rounded-[8px] border border-[#e5e5e5] bg-white px-6 py-2.5 text-sm font-medium text-[#111111] transition-colors duration-150 hover:border-[#cccccc] hover:bg-[#fbfbfb] active:scale-[0.98]"
+              className="inline-flex min-h-[44px] items-center justify-center rounded-[8px] border border-[#e5e5e5] bg-white px-6 py-2.5 text-sm font-medium text-[#111111] transition-colors duration-150 hover:border-[#cccccc] hover:bg-[#fbfbfb]"
             >
               {secondaryCtaLabel}
-            </Link>
+            </a>
           </div>
 
-          <p className="mt-3 text-xs text-[#666666]">{trustLine}</p>
-
-          <ul className="mx-auto mt-7 grid max-w-4xl grid-cols-1 gap-2.5 text-left md:grid-cols-3">
-            {bullets.map((bullet) => (
-              <li
-                key={bullet}
-                className="flex items-start gap-2 rounded-[10px] border border-[#e5e5e5] bg-[#fbfbfb] px-3.5 py-2.5 text-[13px] leading-snug text-[#111111]"
-              >
-                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[#15803d]" />
-                <span>{bullet}</span>
-              </li>
-            ))}
-          </ul>
+          <p className="mt-4 text-xs text-[#888888]">{trustLine}</p>
         </div>
 
         <ProductShowcase items={showcaseItems} />

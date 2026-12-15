@@ -8,19 +8,31 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { ArrowRight, Check, Loader2, MessageCircle, Send } from "lucide-react";
 import {
   DEMAND_FOCUS_OPTIONS,
+  LEAD_PACKAGE_OPTIONS,
   landingLeadSchema,
   type LandingLeadFormValues,
+  type LeadPackageChoice,
 } from "@/schemas/landing-lead.schema";
 import { LANDING_CONTACTS } from "@/config/landing-contacts";
-import { formatRub } from "@/config/landing-pricing";
+import {
+  TEAM_SIZE_OPTIONS,
+  estimateSetupFromRub,
+  formatRub,
+  getEngagementPackage,
+  type EngagementTierSlug,
+  type ScopeContourSlug,
+  type TeamSizeSlug,
+} from "@/config/landing-pricing";
 import { captureAttribution, submitLandingLead, trackLandingGoal } from "@/lib/landing-analytics";
 
 interface DemandLeadFormProps {
   landingVariant: string;
   initialFocus?: readonly string[];
-  selectedModules?: readonly string[];
-  calculatedPriceRub?: number | null;
-  usersCount?: number | null;
+  selectedTier?: EngagementTierSlug;
+  selectedContours?: readonly ScopeContourSlug[];
+  teamSize?: TeamSizeSlug;
+  setupFromRub?: number | null;
+  monthlyRub?: number | null;
   title?: string;
   subtitle?: string;
 }
@@ -28,11 +40,13 @@ interface DemandLeadFormProps {
 export function DemandLeadForm({
   landingVariant,
   initialFocus = [],
-  selectedModules = [],
-  calculatedPriceRub = null,
-  usersCount = null,
-  title = "Подключим GETVOXLY за 15 минут — 14 дней бесплатно",
-  subtitle = "Отметьте, какие задачи нужно закрыть в первую очередь. Покажем живой стенд под вашу нишу и поможем перенести базу.",
+  selectedTier = "growth",
+  selectedContours = ["core_crm", "messengers", "ai_bots"],
+  teamSize = "15_to_40",
+  setupFromRub = null,
+  monthlyRub = null,
+  title = "Запишитесь на аудит процессов и расчёт внедрения",
+  subtitle = "Разберём ваши воронки, мессенджеры и учёт, покажем живую систему под вашу нишу и подготовим точную смету запуска и план сопровождения.",
 }: DemandLeadFormProps) {
   const router = useRouter();
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -43,6 +57,9 @@ export function DemandLeadForm({
       name: "",
       contact: "",
       siteUrl: "",
+      teamSize,
+      packageTier: selectedTier,
+      comment: "",
       selectedFocus: [...initialFocus],
       consentPd: false,
       consentMarketing: false,
@@ -54,7 +71,32 @@ export function DemandLeadForm({
     captureAttribution(landingVariant);
   }, [landingVariant]);
 
+  useEffect(() => {
+    form.setValue("packageTier", selectedTier);
+  }, [form, selectedTier]);
+
+  useEffect(() => {
+    form.setValue("teamSize", teamSize);
+  }, [form, teamSize]);
+
   const currentFocus = form.watch("selectedFocus");
+  const currentTeamSize = form.watch("teamSize");
+  const currentPackageTier = form.watch("packageTier");
+
+  const activePackageTitle =
+    currentPackageTier === "need_audit"
+      ? "Индивидуальная оценка после аудита"
+      : getEngagementPackage(currentPackageTier).name;
+
+  const computedMonthly =
+    currentPackageTier === "need_audit"
+      ? monthlyRub
+      : getEngagementPackage(currentPackageTier).monthlyRub;
+
+  const computedSetupFrom =
+    currentPackageTier === "need_audit"
+      ? setupFromRub
+      : estimateSetupFromRub(currentPackageTier, selectedContours);
 
   const toggleFocus = (label: string) => {
     const next = currentFocus.includes(label)
@@ -65,15 +107,22 @@ export function DemandLeadForm({
 
   const onSubmit = form.handleSubmit(async (values) => {
     setSubmitError(null);
+    const chosenPackage = LEAD_PACKAGE_OPTIONS.find((opt) => opt.value === values.packageTier);
+    const tierForCalc = values.packageTier === "need_audit" ? null : values.packageTier;
+
     try {
       await submitLandingLead({
         name: values.name,
         contact: values.contact,
         siteUrl: values.siteUrl,
+        comment: values.comment,
         selectedFocus: values.selectedFocus,
-        selectedModules: [...selectedModules],
-        calculatedPriceRub,
-        usersCount,
+        selectedContours: [...selectedContours],
+        teamSize: values.teamSize,
+        packageTier: values.packageTier,
+        packageLabel: chosenPackage?.label ?? values.packageTier,
+        setupPriceRub: tierForCalc ? estimateSetupFromRub(tierForCalc, selectedContours) : null,
+        monthlyPriceRub: tierForCalc ? getEngagementPackage(tierForCalc).monthlyRub : null,
         landingVariant,
         consentPd: values.consentPd,
         consentMarketing: values.consentMarketing,
@@ -93,41 +142,48 @@ export function DemandLeadForm({
         <div className="flex flex-col justify-between lg:col-span-5">
           <div>
             <span className="inline-flex rounded-full border border-[#e5e5e5] bg-white px-3 py-1 text-xs font-medium text-[#666666]">
-              Запуск и перенос за 1 день
+              Личный аудит с архитектором · Смета за 1 рабочий день
             </span>
             <h2 className="mt-4 text-2xl font-bold tracking-tight text-[#111111] sm:text-3xl">
               {title}
             </h2>
             <p className="mt-3 text-sm leading-relaxed text-[#666666] sm:text-base">{subtitle}</p>
 
-            {calculatedPriceRub !== null && (
-              <div className="mt-5 rounded-[12px] border border-[#4a38f5]/30 bg-white p-4">
-                <div className="text-xs font-medium text-[#666666]">
-                  Конфигурация из калькулятора
-                </div>
-                <div className="mt-1 flex items-baseline justify-between">
-                  <span className="text-sm font-semibold text-[#111111]">
-                    {selectedModules.length} модул. · {usersCount ?? 6} сотр.
+            <div className="mt-5 rounded-[12px] border border-[#4a38f5]/30 bg-white p-4">
+              <div className="text-xs font-medium text-[#666666]">Выбранный ориентир проекта</div>
+              <div className="mt-1 flex flex-wrap items-baseline justify-between gap-2">
+                <span className="text-sm font-semibold text-[#111111]">
+                  {activePackageTitle}
+                </span>
+                {computedMonthly !== null && (
+                  <span className="text-base font-bold tabular-nums text-[#4a38f5]">
+                    {currentPackageTier === "enterprise" ? "от " : ""}
+                    {formatRub(computedMonthly)}/мес
                   </span>
-                  <span className="font-mono text-lg font-bold tabular-nums text-[#4a38f5]">
-                    {formatRub(calculatedPriceRub)}/мес
-                  </span>
-                </div>
+                )}
               </div>
-            )}
+              {computedSetupFrom !== null && (
+                <div className="mt-1.5 text-xs text-[#666666]">
+                  Разовый запуск и перенос базы:{" "}
+                  <span className="font-semibold tabular-nums text-[#111111]">
+                    от {formatRub(computedSetupFrom)}
+                  </span>
+                </div>
+              )}
+            </div>
 
             <ul className="mt-6 space-y-2.5 text-sm text-[#111111]">
               <li className="flex items-start gap-2.5">
                 <Check className="mt-0.5 h-4 w-4 shrink-0 text-[#15803d]" />
-                <span>Настроим MAX, Telegram, WhatsApp* и ИИ-менеджера под ваш прайс</span>
+                <span>Покажем живой портал на примерах вашей ниши и прайсов</span>
               </li>
               <li className="flex items-start gap-2.5">
                 <Check className="mt-0.5 h-4 w-4 shrink-0 text-[#15803d]" />
-                <span>Перенесём клиентов, сделки и остатки из RemOnline, LiveSklad, amoCRM или Excel</span>
+                <span>Зафиксируем в договоре перенос базы, перечень доработок и SLA</span>
               </li>
               <li className="flex items-start gap-2.5">
                 <Check className="mt-0.5 h-4 w-4 shrink-0 text-[#15803d]" />
-                <span>Выдадим закрывающие документы в ЭДО для юрлиц и ИП в РФ</span>
+                <span>Безналичная оплата от ИП/ООО и закрывающие документы в ЭДО</span>
               </li>
             </ul>
           </div>
@@ -135,7 +191,7 @@ export function DemandLeadForm({
           {(LANDING_CONTACTS.telegramUrl || LANDING_CONTACTS.maxUrl) && (
             <div className="mt-8 border-t border-[#e5e5e5] pt-5">
               <div className="text-xs font-medium text-[#666666]">
-                Или задайте вопрос напрямую в мессенджере:
+                Или обсудите задачу напрямую в мессенджере:
               </div>
               <div className="mt-2.5 flex flex-wrap gap-2.5">
                 {LANDING_CONTACTS.telegramUrl && (
@@ -172,23 +228,31 @@ export function DemandLeadForm({
           noValidate
           className="rounded-[16px] border border-[#e5e5e5] bg-white p-5 sm:p-7 lg:col-span-7"
         >
+          <input
+            type="text"
+            tabIndex={-1}
+            autoComplete="off"
+            aria-hidden="true"
+            className="hidden"
+            {...form.register("companyFax")}
+          />
+
           <div>
-            <div className="text-sm font-semibold text-[#111111]">
-              Что нужно запустить в первую очередь?
+            <div className="text-xs font-semibold text-[#111111]">
+              Какие направления нужно внедрить в первую очередь
             </div>
-            <div className="mt-2.5 flex flex-wrap gap-2">
+            <div className="mt-2 flex flex-wrap gap-2">
               {DEMAND_FOCUS_OPTIONS.map((option) => {
                 const active = currentFocus.includes(option);
                 return (
                   <button
                     key={option}
                     type="button"
-                    aria-pressed={active}
                     onClick={() => toggleFocus(option)}
-                    className={`min-h-[38px] rounded-[8px] border px-3 py-1.5 text-xs font-medium transition-colors duration-150 ${
+                    className={`min-h-[38px] rounded-[8px] px-3 py-1.5 text-xs font-medium transition-colors duration-150 ${
                       active
-                        ? "border-[#4a38f5] bg-[#f4f3ff] text-[#4a38f5]"
-                        : "border-[#e5e5e5] bg-[#fbfbfb] text-[#111111] hover:border-[#cccccc]"
+                        ? "border border-[#4a38f5] bg-[#4a38f5] text-white"
+                        : "border border-[#e5e5e5] bg-[#fbfbfb] text-[#111111] hover:border-[#cccccc]"
                     }`}
                   >
                     {option}
@@ -198,16 +262,47 @@ export function DemandLeadForm({
             </div>
           </div>
 
-          {/* Honeypot от спам-ботов */}
-          <div className="hidden" aria-hidden="true">
-            <label htmlFor="lead-company-fax">Company Fax</label>
-            <input
-              id="lead-company-fax"
-              type="text"
-              tabIndex={-1}
-              autoComplete="off"
-              {...form.register("companyFax")}
-            />
+          <div className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div>
+              <div className="text-xs font-semibold text-[#111111]">Размер команды</div>
+              <div className="mt-2 flex flex-wrap gap-2">
+                {TEAM_SIZE_OPTIONS.map((opt) => {
+                  const active = currentTeamSize === opt.slug;
+                  return (
+                    <button
+                      key={opt.slug}
+                      type="button"
+                      onClick={() => form.setValue("teamSize", opt.slug)}
+                      className={`min-h-[38px] rounded-[8px] px-3 py-1.5 text-xs font-medium transition-colors duration-150 ${
+                        active
+                          ? "border border-[#111111] bg-[#111111] text-white"
+                          : "border border-[#e5e5e5] bg-[#fbfbfb] text-[#111111] hover:border-[#cccccc]"
+                      }`}
+                    >
+                      {opt.shortLabel}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div>
+              <label htmlFor="lead-package" className="block text-xs font-semibold text-[#111111]">
+                Формат сопровождения
+              </label>
+              <select
+                id="lead-package"
+                value={currentPackageTier}
+                onChange={(e) => form.setValue("packageTier", e.target.value as LeadPackageChoice)}
+                className="mt-2 h-[38px] w-full rounded-[8px] border border-[#e5e5e5] bg-white px-3 text-xs font-medium text-[#111111] focus:border-[#4a38f5] focus:outline-none"
+              >
+                {LEAD_PACKAGE_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
 
           <div className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -218,7 +313,7 @@ export function DemandLeadForm({
               <input
                 id="lead-name"
                 type="text"
-                placeholder="Алексей"
+                placeholder="Например, Алексей"
                 {...form.register("name")}
                 className="mt-1.5 h-11 w-full rounded-[8px] border border-[#e5e5e5] bg-white px-3.5 text-sm text-[#111111] placeholder:text-[#888888] focus:border-[#4a38f5] focus:outline-none"
               />
@@ -248,14 +343,27 @@ export function DemandLeadForm({
 
           <div className="mt-4">
             <label htmlFor="lead-site" className="block text-xs font-semibold text-[#111111]">
-              Сайт или профиль на Авито / Яндекс.Картах (по желанию)
+              Компания или сайт (по желанию)
             </label>
             <input
               id="lead-site"
               type="text"
-              placeholder="https://ваш-сайт.рф — чтобы сразу показать демо ИИ под ваш прайс"
+              placeholder="https://ваш-сайт.рф или название компании"
               {...form.register("siteUrl")}
               className="mt-1.5 h-11 w-full rounded-[8px] border border-[#e5e5e5] bg-white px-3.5 text-sm text-[#111111] placeholder:text-[#888888] focus:border-[#4a38f5] focus:outline-none"
+            />
+          </div>
+
+          <div className="mt-4">
+            <label htmlFor="lead-comment" className="block text-xs font-semibold text-[#111111]">
+              Коротко о задаче или текущей CRM (по желанию)
+            </label>
+            <textarea
+              id="lead-comment"
+              rows={2}
+              placeholder="Например: переезд с Битрикс24, 25 сотрудников, нужны MAX, Авито, ИИ-менеджер и склад"
+              {...form.register("comment")}
+              className="mt-1.5 w-full rounded-[8px] border border-[#e5e5e5] bg-white px-3.5 py-2.5 text-sm text-[#111111] placeholder:text-[#888888] focus:border-[#4a38f5] focus:outline-none"
             />
           </div>
 
@@ -289,7 +397,7 @@ export function DemandLeadForm({
                 className="mt-0.5 h-4 w-4 shrink-0 accent-[#4a38f5]"
               />
               <span>
-                Соглашаюсь получать материалы о внедрении и обновлениях ({" "}
+                Соглашаюсь получать кейсы и материалы о внедрении ({" "}
                 <Link href="/legal/marketing-consent" className="underline hover:text-[#111111]">
                   условия рассылки
                 </Link>
@@ -317,18 +425,15 @@ export function DemandLeadForm({
                 </>
               ) : (
                 <>
-                  Получить демо и доступ на 14 дней
+                  Запросить аудит и смету
                   <ArrowRight className="h-4 w-4" />
                 </>
               )}
             </button>
 
-            <Link
-              href="/register"
-              className="text-center text-xs font-medium text-[#666666] underline hover:text-[#111111]"
-            >
-              Или зарегистрироваться самостоятельно
-            </Link>
+            <span className="text-xs text-[#888888]">
+              Работаем с компаниями по договору и ЭДО
+            </span>
           </div>
         </form>
       </div>

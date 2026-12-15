@@ -3,9 +3,14 @@
 import { useState } from "react";
 import { CheckCircle2 } from "lucide-react";
 import type { SolutionPageConfig } from "@/config/landing-solutions";
-import type { LandingModuleSlug } from "@/config/landing-pricing";
+import type {
+  EngagementTierSlug,
+  ScopeContourSlug,
+  TeamSizeSlug,
+} from "@/config/landing-pricing";
 import { LandingHeader } from "./LandingHeader";
 import { LandingHero } from "./LandingHero";
+import { ProcessSection } from "./ProcessSection";
 import { PricingCalculator } from "./PricingCalculator";
 import { ComparisonTable } from "./ComparisonTable";
 import { DemandLeadForm } from "./DemandLeadForm";
@@ -20,15 +25,13 @@ interface SolutionPageViewProps {
 }
 
 export function SolutionPageView({ config }: SolutionPageViewProps) {
-  const initialSelected = (
-    Object.entries(config.defaultModules) as [LandingModuleSlug, number][]
-  )
-    .filter(([, q]) => q > 0)
-    .map(([slug]) => slug);
-
-  const [leadModules, setLeadModules] = useState<LandingModuleSlug[]>(initialSelected);
-  const [leadPrice, setLeadPrice] = useState<number | null>(null);
-  const [leadUsers, setLeadUsers] = useState<number | null>(null);
+  const [selectedTier, setSelectedTier] = useState<EngagementTierSlug>(config.defaultTier);
+  const [selectedContours, setSelectedContours] = useState<ScopeContourSlug[]>([
+    ...config.defaultContours,
+  ]);
+  const [teamSize, setTeamSize] = useState<TeamSizeSlug>("15_to_40");
+  const [setupFromRub, setSetupFromRub] = useState<number | null>(null);
+  const [monthlyRub, setMonthlyRub] = useState<number | null>(null);
 
   const showcaseItems: readonly ShowcaseItem[] = [
     {
@@ -69,7 +72,7 @@ export function SolutionPageView({ config }: SolutionPageViewProps) {
         <section className="border-b border-[#e5e5e5] bg-[#fbfbfb] px-4 py-16 sm:px-6">
           <div className="mx-auto max-w-6xl">
             <h2 className="text-2xl font-bold tracking-tight text-[#111111] sm:text-3xl">
-              Какие проблемы закрывает модуль
+              Какие задачи закрывает внедрение
             </h2>
             <div className="mt-8 grid grid-cols-1 gap-5 lg:grid-cols-3">
               {config.pains.map((pain) => (
@@ -83,7 +86,7 @@ export function SolutionPageView({ config }: SolutionPageViewProps) {
                   </div>
                   <div className="mt-4 border-t border-[#e5e5e5] pt-4">
                     <div className="text-xs font-semibold uppercase tracking-wide text-[#4a38f5]">
-                      Решение в GETVOXLY
+                      Как делаем под ключ
                     </div>
                     <p className="mt-1.5 text-[13px] leading-relaxed text-[#111111]">{pain.after}</p>
                   </div>
@@ -96,7 +99,7 @@ export function SolutionPageView({ config }: SolutionPageViewProps) {
         <section className="border-b border-[#e5e5e5] bg-white px-4 py-16 sm:px-6">
           <div className="mx-auto max-w-6xl">
             <h2 className="text-2xl font-bold tracking-tight text-[#111111] sm:text-3xl">
-              Ключевые функции из коробки
+              Что вы получаете в работе
             </h2>
             <div className="mt-8 grid grid-cols-1 gap-5 md:grid-cols-2">
               {config.capabilities.map((cap) => (
@@ -115,12 +118,17 @@ export function SolutionPageView({ config }: SolutionPageViewProps) {
           </div>
         </section>
 
+        <ProcessSection />
+
         <PricingCalculator
-          initialModules={config.defaultModules}
-          onApplyToLeadForm={(slugs, priceRub, users) => {
-            setLeadModules(slugs);
-            setLeadPrice(priceRub);
-            setLeadUsers(users);
+          initialTier={config.defaultTier}
+          initialContours={config.defaultContours}
+          onApplyToLeadForm={(selection) => {
+            setSelectedTier(selection.tier);
+            setSelectedContours(selection.contours);
+            setTeamSize(selection.teamSize);
+            setSetupFromRub(selection.setupFromRub);
+            setMonthlyRub(selection.monthlyRub);
           }}
         />
 
@@ -129,9 +137,11 @@ export function SolutionPageView({ config }: SolutionPageViewProps) {
         <DemandLeadForm
           landingVariant={config.slug}
           initialFocus={config.defaultFocusChips}
-          selectedModules={leadModules}
-          calculatedPriceRub={leadPrice}
-          usersCount={leadUsers}
+          selectedTier={selectedTier}
+          selectedContours={selectedContours}
+          teamSize={teamSize}
+          setupFromRub={setupFromRub}
+          monthlyRub={monthlyRub}
         />
 
         <FaqSection items={config.faq} />

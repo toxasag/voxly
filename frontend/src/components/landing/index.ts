@@ -2,6 +2,7 @@ export { LandingHeader } from "./LandingHeader";
 export { ProductShowcase } from "./ProductShowcase";
 export { LandingHero } from "./LandingHero";
 export { SituationsSection } from "./SituationsSection";
+export { ProcessSection } from "./ProcessSection";
 export { PricingCalculator } from "./PricingCalculator";
 export { ModulesTabsSection } from "./ModulesTabsSection";
 export { ComparisonTable } from "./ComparisonTable";

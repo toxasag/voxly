@@ -1,243 +1,228 @@
-export type LandingModuleSlug =
+export type EngagementTierSlug = "launch" | "growth" | "enterprise";
+
+export type ScopeContourSlug =
   | "core_crm"
-  | "service_center"
-  | "finance"
+  | "messengers"
   | "ai_bots"
-  | "max"
-  | "telegram"
-  | "whatsapp"
-  | "avito";
+  | "service_center"
+  | "analytics"
+  | "custom_dev";
 
-export interface LandingModulePriceItem {
-  slug: LandingModuleSlug;
+export type TeamSizeSlug = "up_to_15" | "15_to_40" | "40_plus";
+
+export interface EngagementPackage {
+  slug: EngagementTierSlug;
   name: string;
-  shortNote: string;
-  billingKind: "per_seat" | "flat" | "per_unit";
-  basePrice: number;
-  unitPrice: number;
-  includedUnits: number;
-  unitLabel: string;
-  maxQuantity: number;
-  required?: boolean;
-  defaultQuantity: number;
+  badge?: string;
+  tagline: string;
+  setupFromRub: number;
+  setupIsFrom: boolean;
+  monthlyRub: number;
+  monthlyIsFrom: boolean;
+  launchTimeline: string;
+  includedDevHours: string;
+  usersLimitNote: string;
+  recommended?: boolean;
+  features: readonly string[];
 }
 
-export const TRIAL_DAYS = 14;
-export const EXTRA_SEAT_PRICE = 200;
-export const INCLUDED_SEATS = 10;
-export const BASE_CRM_PRICE = 600;
-
-export const LANDING_PRICING_MODULES: readonly LandingModulePriceItem[] = [
-  {
-    slug: "core_crm",
-    name: "Базовая CRM + 1 сайт онлайн-чата",
-    shortNote: "Сделки, контакты, ИНН (DaData/ФНС), задачи, 10 сотрудников и 1 виджет на сайт",
-    billingKind: "per_seat",
-    basePrice: BASE_CRM_PRICE,
-    unitPrice: EXTRA_SEAT_PRICE,
-    includedUnits: INCLUDED_SEATS,
-    unitLabel: "сотр.",
-    maxQuantity: 1,
-    required: true,
-    defaultQuantity: 1,
-  },
-  {
-    slug: "service_center",
-    name: "Сервисный центр и склад запчастей",
-    shortNote: "Приёмка, наряды, серийники, партии FIFO, печать A4/80мм, QR-статус, ЗП мастерам",
-    billingKind: "flat",
-    basePrice: 500,
-    unitPrice: 0,
-    includedUnits: 0,
-    unitLabel: "",
-    maxQuantity: 1,
-    defaultQuantity: 1,
-  },
-  {
-    slug: "finance",
-    name: "Финансы, P&L и Контур.Эльба",
-    shortNote: "Кассы, ДДС, отчёт P&L, счета с ГОСТ-QR, 54-ФЗ, СБП и выгрузка в Эльбу",
-    billingKind: "flat",
-    basePrice: 500,
-    unitPrice: 0,
-    includedUnits: 0,
-    unitLabel: "",
-    maxQuantity: 1,
-    defaultQuantity: 1,
-  },
-  {
-    slug: "ai_bots",
-    name: "ИИ-менеджер 24/7",
-    shortNote: "Ответы по прайсу и складу, голос и фото, запись на слот, дообучение на сделках",
-    billingKind: "per_unit",
-    basePrice: 0,
-    unitPrice: 500,
-    includedUnits: 0,
-    unitLabel: "агент",
-    maxQuantity: 5,
-    defaultQuantity: 1,
-  },
-  {
-    slug: "max",
-    name: "Мессенджер MAX (личный и бот)",
-    shortNote: "Нативное подключение, расшифровка голосовых, каскадные уведомления",
-    billingKind: "per_unit",
-    basePrice: 0,
-    unitPrice: 500,
-    includedUnits: 0,
-    unitLabel: "канал",
-    maxQuantity: 5,
-    defaultQuantity: 1,
-  },
-  {
-    slug: "telegram",
-    name: "Telegram (личный аккаунт и бот)",
-    shortNote: "Возможность писать первым по номеру телефона и приём заявок в бота",
-    billingKind: "per_unit",
-    basePrice: 0,
-    unitPrice: 500,
-    includedUnits: 0,
-    unitLabel: "канал",
-    maxQuantity: 5,
-    defaultQuantity: 1,
-  },
-  {
-    slug: "whatsapp",
-    name: "WhatsApp*",
-    shortNote: "Рабочая переписка из карточки сделки с сохранением всей истории",
-    billingKind: "per_unit",
-    basePrice: 0,
-    unitPrice: 500,
-    includedUnits: 0,
-    unitLabel: "канал",
-    maxQuantity: 5,
-    defaultQuantity: 1,
-  },
-  {
-    slug: "avito",
-    name: "Авито (чаты и расходы)",
-    shortNote: "Заявки с объявлений прямо в CRM и передача расходов в сквозную аналитику",
-    billingKind: "per_unit",
-    basePrice: 0,
-    unitPrice: 500,
-    includedUnits: 0,
-    unitLabel: "аккаунт",
-    maxQuantity: 5,
-    defaultQuantity: 0,
-  },
-] as const;
-
-export interface PricingPreset {
-  id: string;
+export interface ScopeContourItem {
+  slug: ScopeContourSlug;
   label: string;
-  description: string;
-  usersCount: number;
-  quantities: Record<LandingModuleSlug, number>;
+  note: string;
+  extraSetupRub: number;
 }
 
-export const PRICING_PRESETS: readonly PricingPreset[] = [
-  {
-    id: "sc_full",
-    label: "Сервисный центр под ключ",
-    description: "До 10 чел., СЦ, склад, финансы, ИИ-агент, MAX, Telegram и WhatsApp*",
-    usersCount: 6,
-    quantities: {
-      core_crm: 1,
-      service_center: 1,
-      finance: 1,
-      ai_bots: 1,
-      max: 1,
-      telegram: 1,
-      whatsapp: 1,
-      avito: 0,
-    },
-  },
-  {
-    id: "sales_max",
-    label: "Отдел продаж с MAX и ИИ",
-    description: "CRM, MAX, Telegram, Авито, ИИ-менеджер 24/7 и сквозная аналитика",
-    usersCount: 5,
-    quantities: {
-      core_crm: 1,
-      service_center: 0,
-      finance: 1,
-      ai_bots: 1,
-      max: 1,
-      telegram: 1,
-      whatsapp: 0,
-      avito: 1,
-    },
-  },
-  {
-    id: "widget_ai",
-    label: "Виджет на сайт и ИИ-бот",
-    description: "1 сайт онлайн-чата бесплатно в базе, ИИ-менеджер и Telegram",
-    usersCount: 3,
-    quantities: {
-      core_crm: 1,
-      service_center: 0,
-      finance: 0,
-      ai_bots: 1,
-      max: 0,
-      telegram: 1,
-      whatsapp: 0,
-      avito: 0,
-    },
-  },
-] as const;
+export interface TeamSizeOption {
+  slug: TeamSizeSlug;
+  label: string;
+  shortLabel: string;
+}
 
-export interface CompetitorStackItem {
+export interface InhouseAlternativeItem {
   id: string;
   label: string;
   example: string;
   monthlyRub: number;
 }
 
-export const COMPETITOR_STACK_ITEMS: readonly CompetitorStackItem[] = [
+export const TEAM_SIZE_OPTIONS: readonly TeamSizeOption[] = [
+  { slug: "up_to_15", label: "5–15 сотрудников", shortLabel: "5–15 чел." },
+  { slug: "15_to_40", label: "15–40 сотрудников", shortLabel: "15–40 чел." },
+  { slug: "40_plus", label: "40+ сотрудников / сеть", shortLabel: "40+ чел." },
+] as const;
+
+export const ENGAGEMENT_PACKAGES: readonly EngagementPackage[] = [
   {
-    id: "crm_base",
-    label: "CRM или учёт СЦ на 5 сотрудников",
-    example: "Битрикс24 / amoCRM / LiveSklad",
-    monthlyRub: 4500,
+    slug: "launch",
+    name: "Запуск и сопровождение",
+    tagline: "Быстрое внедрение ядра CRM, мессенджеров и ИИ-менеджеров под ваш отдел продаж или сервис.",
+    setupFromRub: 150000,
+    setupIsFrom: true,
+    monthlyRub: 75000,
+    monthlyIsFrom: false,
+    launchTimeline: "10–14 дней",
+    includedDevHours: "до 10 ч/мес",
+    usersLimitNote: "До 30 сотрудников без доплат за места",
+    features: [
+      "Выделенный изолированный портал на сервере в РФ (152-ФЗ)",
+      "Перенос базы клиентов и сделок из старой CRM или таблиц",
+      "Подключение MAX, Telegram, WhatsApp*, Авито и чата на сайт",
+      "1–2 ИИ-менеджера 24/7 по вашему прайсу и базе знаний",
+      "Мониторинг серверов, стабильности каналов и резервное копирование",
+      "До 10 часов доработок и настроек воронок каждый месяц",
+      "Договор с ИП/ООО и закрывающие документы в ЭДО",
+    ],
   },
   {
-    id: "messengers",
-    label: "Агрегатор MAX, Telegram и WhatsApp*",
-    example: "Wazzup / Radist / ChatApp (2–3 канала)",
-    monthlyRub: 7500,
+    slug: "growth",
+    name: "Полная автоматизация и развитие",
+    badge: "Основной формат",
+    tagline: "Индивидуальная доработка под процессы, учёт СЦ/склада, P&L и постоянное развитие команды.",
+    setupFromRub: 250000,
+    setupIsFrom: true,
+    monthlyRub: 100000,
+    monthlyIsFrom: false,
+    launchTimeline: "2–4 недели",
+    includedDevHours: "до 25 ч/мес",
+    usersLimitNote: "Без ограничений по сотрудникам и филиалам",
+    recommended: true,
+    features: [
+      "Всё из формата «Запуск и сопровождение» без лимита сотрудников",
+      "Адаптация модулей: СЦ и склад FIFO, P&L, Контур.Эльба, аналитика",
+      "До 5 ИИ-агентов: продажи, квалификация, статус заказа, контроль качества",
+      "Регулярное дообучение ИИ на реальных успешных сделках команды",
+      "До 25 часов индивидуальной разработки в месяц (модули, отчёты, API)",
+      "Синхронизация с Яндекс.Директом, Метрикой и выгрузка в 1С / по API",
+      "Прямой чат с архитектором проекта и выделенным инженером",
+    ],
   },
   {
-    id: "ai_widget",
-    label: "ИИ-бот и онлайн-чат на сайт",
-    example: "Jivo AI / Carrot quest / Suvvy",
-    monthlyRub: 9000,
-  },
-  {
-    id: "analytics",
-    label: "Сквозная аналитика рекламы",
-    example: "Roistat / Calltouch / UIS",
-    monthlyRub: 8500,
+    slug: "enterprise",
+    name: "Выделенный контур / On-Premise",
+    tagline: "Развёртывание на инфраструктуре компании, глубокие интеграции с ERP/1С и выделенный SLA.",
+    setupFromRub: 450000,
+    setupIsFrom: true,
+    monthlyRub: 150000,
+    monthlyIsFrom: true,
+    launchTimeline: "4–6 недель",
+    includedDevHours: "выделенный пул по SLA",
+    usersLimitNote: "Закрытый контур On-Premise без лимитов",
+    features: [
+      "Развёртывание на ваших серверах или в выделенном облаке компании",
+      "Проектирование нестандартной логики, ролей доступа и филиалов",
+      "Двусторонние интеграции с 1С, ERP, кассами 54-ФЗ и телефонией",
+      "Кастомные ИИ-сценарии, голосовой разбор и проверка качества отдела",
+      "Дорожная карта доработок на квартал вперёд с фиксированным SLA",
+      "Обучение руководителей и регламенты работы для новых сотрудников",
+      "Юридический контур под требования службы безопасности компании",
+    ],
   },
 ] as const;
 
-export function calculateLandingMonthlyPrice(
-  quantities: Record<LandingModuleSlug, number>,
-  usersCount: number,
-): number {
-  let total = BASE_CRM_PRICE + Math.max(0, usersCount - INCLUDED_SEATS) * EXTRA_SEAT_PRICE;
+export const SCOPE_CONTOURS: readonly ScopeContourItem[] = [
+  {
+    slug: "core_crm",
+    label: "CRM, воронки и перенос базы",
+    note: "Сделки, карточки, роли, переезд с amoCRM / Битрикс24 / Excel",
+    extraSetupRub: 0,
+  },
+  {
+    slug: "messengers",
+    label: "MAX, Telegram, WhatsApp*, Авито",
+    note: "Единое окно диалогов, АОН на Android SIM, виджет на сайт",
+    extraSetupRub: 0,
+  },
+  {
+    slug: "ai_bots",
+    label: "ИИ-менеджеры 24/7",
+    note: "Обучение по прайсу и складу, голос и фото, регулярное дообучение",
+    extraSetupRub: 25000,
+  },
+  {
+    slug: "service_center",
+    label: "Сервисный центр и склад",
+    note: "Приёмка, наряды, партии FIFO, QR-статус, зарплата мастеров",
+    extraSetupRub: 45000,
+  },
+  {
+    slug: "analytics",
+    label: "Сквозная аналитика и P&L",
+    note: "Директ, Метрика, Авито, маржа по сделке, счета и Контур.Эльба",
+    extraSetupRub: 35000,
+  },
+  {
+    slug: "custom_dev",
+    label: "Свои модули, 1С и On-Premise",
+    note: "Нестандартные процессы, интеграции по API и свой сервер",
+    extraSetupRub: 120000,
+  },
+] as const;
 
-  for (const mod of LANDING_PRICING_MODULES) {
-    if (mod.slug === "core_crm") continue;
-    const qty = Math.max(0, Math.min(mod.maxQuantity, quantities[mod.slug] ?? 0));
-    if (qty === 0) continue;
-    if (mod.billingKind === "flat") {
-      total += mod.basePrice;
-    } else if (mod.billingKind === "per_unit") {
-      total += qty * mod.unitPrice;
-    }
+export const INHOUSE_ALTERNATIVE_ITEMS: readonly InhouseAlternativeItem[] = [
+  {
+    id: "inhouse_dev",
+    label: "Штатный fullstack-разработчик (с налогами)",
+    example: "Оклад 200 тыс. ₽ + взносы и найм",
+    monthlyRub: 260000,
+  },
+  {
+    id: "saas_zoo",
+    label: "Зоопарк подписок на 15–25 человек",
+    example: "CRM + Wazzup + ИИ-бот + Roistat",
+    monthlyRub: 55000,
+  },
+  {
+    id: "integrator_retainer",
+    label: "Интегратор и поддержка связок",
+    example: "Почасовые доработки и починка коннекторов",
+    monthlyRub: 50000,
+  },
+] as const;
+
+export function getEngagementPackage(slug: EngagementTierSlug): EngagementPackage {
+  return ENGAGEMENT_PACKAGES.find((item) => item.slug === slug) ?? ENGAGEMENT_PACKAGES[1];
+}
+
+export function recommendEngagementPackage(
+  contours: readonly ScopeContourSlug[],
+  teamSize: TeamSizeSlug,
+): EngagementPackage {
+  const hasCustom = contours.includes("custom_dev");
+  const hasServiceOrAnalytics =
+    contours.includes("service_center") || contours.includes("analytics");
+
+  if (teamSize === "40_plus" || (hasCustom && contours.length >= 4)) {
+    return getEngagementPackage("enterprise");
   }
+  if (
+    teamSize === "15_to_40" ||
+    hasCustom ||
+    hasServiceOrAnalytics ||
+    contours.length >= 4
+  ) {
+    return getEngagementPackage("growth");
+  }
+  return getEngagementPackage("launch");
+}
 
-  return total;
+export function estimateSetupFromRub(
+  tier: EngagementTierSlug,
+  contours: readonly ScopeContourSlug[],
+): number {
+  const pkg = getEngagementPackage(tier);
+  const contourExtra = SCOPE_CONTOURS.reduce((sum, item) => {
+    if (!contours.includes(item.slug)) return sum;
+    return sum + item.extraSetupRub;
+  }, 0);
+
+  if (tier === "enterprise") {
+    return Math.max(pkg.setupFromRub, 450000 + Math.max(0, contourExtra - 120000));
+  }
+  if (tier === "growth") {
+    return Math.max(pkg.setupFromRub, 250000 + Math.max(0, contourExtra - 110000));
+  }
+  return pkg.setupFromRub;
 }
 
 export function formatRub(amount: number): string {
