@@ -1,10 +1,15 @@
 "use client";
 
 import { useState } from "react";
-import { PRICING_PRESETS, type LandingModuleSlug } from "@/config/landing-pricing";
+import {
+  type EngagementTierSlug,
+  type ScopeContourSlug,
+  type TeamSizeSlug,
+} from "@/config/landing-pricing";
 import { LandingHeader } from "./LandingHeader";
 import { LandingHero } from "./LandingHero";
 import { SituationsSection } from "./SituationsSection";
+import { ProcessSection } from "./ProcessSection";
 import { PricingCalculator } from "./PricingCalculator";
 import { ModulesTabsSection } from "./ModulesTabsSection";
 import { ComparisonTable } from "./ComparisonTable";
@@ -15,19 +20,23 @@ import { CookieBanner } from "./CookieBanner";
 import { YandexMetrikaScript } from "./YandexMetrikaScript";
 
 const HERO_BULLETS = [
-  "Переписки из MAX, Telegram, WhatsApp* и Авито в карточке клиента, а не в личных телефонах",
-  "ИИ-менеджер отвечает за 5 секунд по прайсу, знает остатки склада и передаёт готовую заявку",
-  "Видно чистую прибыль по каждой сделке, ремонту и рекламной кампании в Яндекс.Директе",
+  "Запускаем выделенный контур на базе готового ядра за 2–4 недели вместо полугода разработки с нуля",
+  "В сопровождение входят сервер 152-ФЗ, поддержка MAX/TG/WA*, дообучение ИИ и до 10–25 ч доработок в месяц",
+  "Один ответственный подрядчик по договору и ЭДО вместо зоопарка сервисов и найма программиста в штат",
 ] as const;
 
 export function HomeLandingClient() {
-  const defaultModules = Object.entries(PRICING_PRESETS[0].quantities)
-    .filter(([, q]) => q > 0)
-    .map(([slug]) => slug as LandingModuleSlug);
-
-  const [leadModules, setLeadModules] = useState<LandingModuleSlug[]>(defaultModules);
-  const [leadPrice, setLeadPrice] = useState<number | null>(null);
-  const [leadUsers, setLeadUsers] = useState<number | null>(null);
+  const [selectedTier, setSelectedTier] = useState<EngagementTierSlug>("growth");
+  const [selectedContours, setSelectedContours] = useState<ScopeContourSlug[]>([
+    "core_crm",
+    "messengers",
+    "ai_bots",
+    "service_center",
+    "analytics",
+  ]);
+  const [teamSize, setTeamSize] = useState<TeamSizeSlug>("15_to_40");
+  const [setupFromRub, setSetupFromRub] = useState<number | null>(null);
+  const [monthlyRub, setMonthlyRub] = useState<number | null>(null);
 
   return (
     <div className="min-h-screen bg-white text-[#111111]">
@@ -36,20 +45,25 @@ export function HomeLandingClient() {
 
       <main>
         <LandingHero
-          h1="CRM, мессенджеры, ИИ-бот и сквозная аналитика в одном кабинете"
-          subtitle="Соберите заявки из MAX, Telegram, WhatsApp*, Авито и сайта, ведите заказы и склад запчастей, считайте реальную прибыль по каналам рекламы без оплаты четырёх разрозненных сервисов."
+          h1="Разработка, внедрение и сопровождение CRM с ИИ под ваш бизнес"
+          subtitle="Адаптируем готовое ядро GETVOXLY под ваши процессы за 2–4 недели: единое окно MAX, Telegram, WhatsApp* и Авито, ИИ-менеджеры 24/7, учёт СЦ/склада и сквозная аналитика. Выделенный контур и техническая команда от 75 000 ₽/мес."
           bullets={HERO_BULLETS}
-          primaryCtaLabel="Попробовать 14 дней бесплатно"
-          secondaryCtaLabel="Запросить перенос и настройку"
+          primaryCtaLabel="Запросить аудит и смету"
+          secondaryCtaLabel="Форматы и стоимость"
         />
 
         <SituationsSection />
+        <ProcessSection />
 
         <PricingCalculator
-          onApplyToLeadForm={(slugs, priceRub, users) => {
-            setLeadModules(slugs);
-            setLeadPrice(priceRub);
-            setLeadUsers(users);
+          initialTier={selectedTier}
+          initialContours={selectedContours}
+          onApplyToLeadForm={(selection) => {
+            setSelectedTier(selection.tier);
+            setSelectedContours(selection.contours);
+            setTeamSize(selection.teamSize);
+            setSetupFromRub(selection.setupFromRub);
+            setMonthlyRub(selection.monthlyRub);
           }}
         />
 
@@ -58,9 +72,11 @@ export function HomeLandingClient() {
 
         <DemandLeadForm
           landingVariant="main"
-          selectedModules={leadModules}
-          calculatedPriceRub={leadPrice}
-          usersCount={leadUsers}
+          selectedTier={selectedTier}
+          selectedContours={selectedContours}
+          teamSize={teamSize}
+          setupFromRub={setupFromRub}
+          monthlyRub={monthlyRub}
         />
 
         <FaqSection />

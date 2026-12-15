@@ -20,8 +20,12 @@ export interface StoredLeadSummary {
   name: string;
   contact: string;
   selectedFocus: string[];
-  selectedModules: string[];
-  calculatedPriceRub: number | null;
+  selectedContours: string[];
+  teamSize: string;
+  packageTier: string;
+  packageLabel: string;
+  setupPriceRub: number | null;
+  monthlyPriceRub: number | null;
   landingVariant: string;
   submittedAt: string;
   deliveredMode: "webhook" | "local";
@@ -31,7 +35,12 @@ const COOKIE_CONSENT_KEY = "voxly_cookie_consent";
 const ATTRIBUTION_KEY = "voxly_landing_attribution";
 const LAST_LEAD_KEY = "voxly_last_lead";
 
-type YmFn = (counterId: number, action: string, target: string, params?: Record<string, string | number | boolean>) => void;
+type YmFn = (
+  counterId: number,
+  action: string,
+  target: string,
+  params?: Record<string, string | number | boolean>,
+) => void;
 
 function getYm(): YmFn | null {
   if (typeof window === "undefined") return null;
@@ -119,10 +128,14 @@ export interface SubmitLeadInput {
   name: string;
   contact: string;
   siteUrl: string;
+  comment: string;
   selectedFocus: string[];
-  selectedModules: string[];
-  calculatedPriceRub: number | null;
-  usersCount: number | null;
+  selectedContours: string[];
+  teamSize: string;
+  packageTier: string;
+  packageLabel: string;
+  setupPriceRub: number | null;
+  monthlyPriceRub: number | null;
   landingVariant: string;
   consentPd: boolean;
   consentMarketing: boolean;
@@ -158,10 +171,14 @@ export async function submitLandingLead(
         name: input.name,
         contact: input.contact,
         site_url: input.siteUrl || undefined,
+        comment: input.comment || undefined,
         selected_focus: input.selectedFocus,
-        selected_modules: input.selectedModules,
-        calculated_price_rub: input.calculatedPriceRub,
-        users_count: input.usersCount,
+        selected_contours: input.selectedContours,
+        team_size: input.teamSize,
+        package_tier: input.packageTier,
+        package_label: input.packageLabel,
+        setup_price_rub: input.setupPriceRub,
+        monthly_price_rub: input.monthlyPriceRub,
         consent_pd: input.consentPd,
         consent_marketing: input.consentMarketing,
         idempotency_key: idempotencyKey,
@@ -179,8 +196,12 @@ export async function submitLandingLead(
     name: input.name,
     contact: input.contact,
     selectedFocus: input.selectedFocus,
-    selectedModules: input.selectedModules,
-    calculatedPriceRub: input.calculatedPriceRub,
+    selectedContours: input.selectedContours,
+    teamSize: input.teamSize,
+    packageTier: input.packageTier,
+    packageLabel: input.packageLabel,
+    setupPriceRub: input.setupPriceRub,
+    monthlyPriceRub: input.monthlyPriceRub,
     landingVariant: input.landingVariant,
     submittedAt: new Date().toISOString(),
     deliveredMode: mode,
@@ -194,8 +215,9 @@ export async function submitLandingLead(
 
   trackLandingGoal("lead_submit", {
     landing_variant: input.landingVariant,
-    calculated_price_rub: input.calculatedPriceRub ?? 0,
-    modules_count: input.selectedModules.length,
+    package_tier: input.packageTier,
+    monthly_price_rub: input.monthlyPriceRub ?? 0,
+    setup_price_rub: input.setupPriceRub ?? 0,
   });
 
   return { ok: true, mode };

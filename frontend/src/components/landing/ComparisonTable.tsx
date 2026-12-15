@@ -4,61 +4,68 @@ type CellValue = boolean | string;
 
 interface ComparisonRow {
   criterion: string;
-  voxly: CellValue;
-  bitrixStack: CellValue;
-  amoStack: CellValue;
-  scLegacy: CellValue;
+  voxlyTurnkey: CellValue;
+  studioCustom: CellValue;
+  inhouseTeam: CellValue;
+  boxIntegrator: CellValue;
 }
 
 const ROWS: readonly ComparisonRow[] = [
   {
-    criterion: "Нативный MAX (личный и бот) без внешнего агрегатора",
-    voxly: true,
-    bitrixStack: "Через доп. сервис",
-    amoStack: "Через доп. сервис",
-    scLegacy: false,
+    criterion: "Срок запуска в продакшн",
+    voxlyTurnkey: "2–4 недели",
+    studioCustom: "6–12 месяцев",
+    inhouseTeam: "3–6 месяцев",
+    boxIntegrator: "1–2 месяца",
   },
   {
-    criterion: "Единое окно: Telegram, WhatsApp*, Авито, Email, веб-чат",
-    voxly: true,
-    bitrixStack: "Доплата за каналы",
-    amoStack: "Доплата за каналы",
-    scLegacy: "Только уведомления",
+    criterion: "Адаптация и ежемесячные доработки под ваши процессы",
+    voxlyTurnkey: true,
+    studioCustom: "По доп. смете",
+    inhouseTeam: true,
+    boxIntegrator: "Ограничено коробкой",
   },
   {
-    criterion: "ИИ-продавец знает прайс, склад и статусы ремонтов",
-    voxly: true,
-    bitrixStack: "Только по FAQ",
-    amoStack: "Через интеграцию",
-    scLegacy: false,
+    criterion: "Нативный MAX, Telegram, WhatsApp*, Авито и АОН на SIM",
+    voxlyTurnkey: true,
+    studioCustom: "Писать с нуля",
+    inhouseTeam: "Внешние шлюзы",
+    boxIntegrator: "Отдельный агрегатор",
   },
   {
-    criterion: "Учёт СЦ: наряды, серийники, склад FIFO, QR-статус, ЗП мастерам",
-    voxly: true,
-    bitrixStack: "Платные модули",
-    amoStack: false,
-    scLegacy: true,
+    criterion: "ИИ-менеджеры с постоянным дообучением на сделках",
+    voxlyTurnkey: true,
+    studioCustom: "Отдельная разработка",
+    inhouseTeam: "Нужен ML-инженер",
+    boxIntegrator: "Простой конструктор",
   },
   {
-    criterion: "Сквозная аналитика по чистой марже (Директ, Метрика, Авито)",
-    voxly: true,
-    bitrixStack: "Без себестоимости",
-    amoStack: "Отдельный сервис",
-    scLegacy: false,
+    criterion: "Учёт СЦ, склад FIFO, P&L и сквозная аналитика в одном ядре",
+    voxlyTurnkey: true,
+    studioCustom: "Долго и дорого",
+    inhouseTeam: "Разные сервисы",
+    boxIntegrator: "4 отдельные подписки",
   },
   {
-    criterion: "P&L, счета с ГОСТ-QR, 54-ФЗ, СБП и Контур.Эльба",
-    voxly: true,
-    bitrixStack: "Через модули/1С",
-    amoStack: false,
-    scLegacy: "Без P&L и Эльбы",
+    criterion: "Без доплат за каждого нового сотрудника и филиал",
+    voxlyTurnkey: true,
+    studioCustom: true,
+    inhouseTeam: "Нет (SaaS-тарифы)",
+    boxIntegrator: false,
   },
   {
-    criterion: "Итоговая стоимость стека на команду 5–10 человек",
-    voxly: "от 3 600 ₽ / мес",
-    bitrixStack: "от 22 000 ₽ / мес",
-    amoStack: "от 18 000 ₽ / мес",
-    scLegacy: "от 2 200 ₽ + внешние",
+    criterion: "Один ответственный подрядчик и SLA по договору",
+    voxlyTurnkey: true,
+    studioCustom: "Разрыв после сдачи",
+    inhouseTeam: "Риск ухода человека",
+    boxIntegrator: "4 разных саппорта",
+  },
+  {
+    criterion: "Бюджет запуска и ежемесячного сопровождения",
+    voxlyTurnkey: "от 150 тыс. ₽ · 75–100 тыс. ₽/мес",
+    studioCustom: "1,5–3 млн ₽ · от 120 тыс. ₽/мес",
+    inhouseTeam: "от 300–400 тыс. ₽/мес",
+    boxIntegrator: "200–400 тыс. ₽ · 50–80 тыс. ₽/мес",
   },
 ];
 
@@ -79,8 +86,8 @@ function renderCell(val: CellValue, emphasize = false) {
   }
   return (
     <span
-      className={`whitespace-nowrap text-xs font-medium ${
-        emphasize ? "font-mono font-bold text-[#4a38f5]" : "text-[#666666]"
+      className={`whitespace-nowrap text-xs font-medium tabular-nums ${
+        emphasize ? "font-bold text-[#4a38f5]" : "text-[#666666]"
       }`}
     >
       {val}
@@ -94,10 +101,10 @@ export function ComparisonTable() {
       <div className="mx-auto max-w-6xl">
         <div className="max-w-2xl">
           <h2 className="text-2xl font-bold tracking-tight text-[#111111] sm:text-3xl">
-            Сравнение с привычными связками на рынке РФ
+            Сравнение с разработкой с нуля, наймом в штат и коробками
           </h2>
           <p className="mt-3 text-sm leading-relaxed text-[#666666] sm:text-base">
-            Сравнили полный рабочий контур для команды 5–10 человек с учётом доплат за каналы, ИИ-бота и аналитику.
+            Почему компании на 10–50+ человек выбирают внедрение на готовом ядре GETVOXLY с ежемесячным сопровождением.
           </p>
         </div>
 
@@ -106,19 +113,19 @@ export function ComparisonTable() {
             <thead>
               <tr className="border-b border-[#e5e5e5] bg-[#fbfbfb]">
                 <th className="px-4 py-3.5 text-xs font-semibold uppercase tracking-wide text-[#666666]">
-                  Возможность или условие
+                  Параметр проекта
                 </th>
                 <th className="bg-[#f4f3ff]/60 px-4 py-3.5 text-xs font-bold uppercase tracking-wide text-[#4a38f5]">
-                  GETVOXLY
+                  GETVOXLY под ключ
                 </th>
                 <th className="px-4 py-3.5 text-xs font-semibold uppercase tracking-wide text-[#666666]">
-                  Битрикс24 + Wazzup + Roistat
+                  Студия с нуля
                 </th>
                 <th className="px-4 py-3.5 text-xs font-semibold uppercase tracking-wide text-[#666666]">
-                  amoCRM + ChatApp + Suvvy
+                  Штатный разработчик + SaaS
                 </th>
                 <th className="px-4 py-3.5 text-xs font-semibold uppercase tracking-wide text-[#666666]">
-                  LiveSklad / HelloClient
+                  Битрикс24 / amoCRM + интегратор
                 </th>
               </tr>
             </thead>
@@ -126,10 +133,10 @@ export function ComparisonTable() {
               {ROWS.map((row) => (
                 <tr key={row.criterion}>
                   <td className="px-4 py-3.5 font-medium text-[#111111]">{row.criterion}</td>
-                  <td className="bg-[#f4f3ff]/30 px-4 py-3.5">{renderCell(row.voxly, true)}</td>
-                  <td className="px-4 py-3.5">{renderCell(row.bitrixStack)}</td>
-                  <td className="px-4 py-3.5">{renderCell(row.amoStack)}</td>
-                  <td className="px-4 py-3.5">{renderCell(row.scLegacy)}</td>
+                  <td className="bg-[#f4f3ff]/30 px-4 py-3.5">{renderCell(row.voxlyTurnkey, true)}</td>
+                  <td className="px-4 py-3.5">{renderCell(row.studioCustom)}</td>
+                  <td className="px-4 py-3.5">{renderCell(row.inhouseTeam)}</td>
+                  <td className="px-4 py-3.5">{renderCell(row.boxIntegrator)}</td>
                 </tr>
               ))}
             </tbody>
