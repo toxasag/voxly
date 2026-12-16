@@ -96,4 +96,31 @@ describe("DealAnalyticsTab Geolocation View", () => {
       screen.getByText("Геолокационные данные не зафиксированы (посетитель не передал координаты или IP скрыт)."),
     ).toBeDefined();
   });
+
+  it("renders flat site sourceMetadata (UTM, yclid, ym_client_id, page_url) even when customFields are empty", () => {
+    const deal = createDealWithGeo(undefined);
+    deal.customFields = {};
+    deal.sourceMetadata = {
+      channel: "site",
+      site_id: "679444d2-503b-4f50-af6b-c266b0117148",
+      site_url: "serviceru.ru",
+      page_url: "https://serviceru.ru/?utm_source=yandex_search&yclid=8620982529033502719",
+      form_name: "Лендинг AI-виджет",
+      utm_source: "yandex_search",
+      utm_medium: "aividzhet",
+      utm_campaign: "text1",
+      ym_client_id: "1797086916696848402",
+      yclid: "8620982529033502719",
+    };
+
+    render(<DealAnalyticsTab deal={deal} />);
+
+    expect(screen.getByText("Форма на сайте")).toBeDefined();
+    expect(screen.getByText("serviceru.ru")).toBeDefined();
+    expect(screen.getByText("yandex_search")).toBeDefined();
+    expect(screen.getByText("aividzhet")).toBeDefined();
+    expect(screen.getByText("text1")).toBeDefined();
+    expect(screen.getByText("8620982529033502719")).toBeDefined();
+    expect(screen.getByText("1797086916696848402")).toBeDefined();
+  });
 });

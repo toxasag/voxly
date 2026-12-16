@@ -73,6 +73,7 @@ import { DealAnalyticsTab } from "./DealAnalyticsTab";
 import { DealProductsServicesTab } from "./DealProductsServicesTab";
 import { DealEconomicsCard } from "./DealEconomicsCard";
 import { SourceMetadataTab } from "@/components/crm/shared/SourceMetadataTab";
+import { resolveSourceMetadata } from "@/lib/utils/source-metadata";
 import { CrmChatView } from "@/components/crm/shared/CrmChatView";
 import type { DealDTO, PipelineDTO } from "@/lib/api/use-deals";
 import type { TenantUserDTO } from "@/lib/api/use-tenant-users";
@@ -1056,19 +1057,28 @@ function HomeTab({
       {/* Accordion Group: Данные визита и аналитика (Twenty CRM Light Canvas) */}
       {(() => {
         const customFields = (deal.customFields ?? {}) as Record<string, unknown>;
+        const resolvedMeta = resolveSourceMetadata({
+          sourceMetadata: deal.sourceMetadata,
+          customFields: deal.customFields,
+          createdAt: deal.createdAt,
+        });
         const deviceInfo = (customFields.device_info ?? {}) as Record<string, string | number | undefined>;
-        const clickIds = (customFields.click_ids ?? {}) as Record<string, string | undefined>;
-        const utmTags = (customFields.utm_tags ?? {}) as Record<string, string | undefined>;
+        const clickIds = resolvedMeta.clickIds as Record<string, string | undefined>;
+        const utmTags = resolvedMeta.utm as Record<string, string | undefined>;
+        const ymUid = (customFields.ym_uid as string | undefined) || resolvedMeta.analytics.ymUid;
+        const yandexuid = (customFields.yandexuid as string | undefined) || resolvedMeta.analytics.yandexuid;
+        const gaId = (customFields.ga_id as string | undefined) || resolvedMeta.analytics.gaId;
+        const resolvedPageUrl = (customFields.page_url as string | undefined) || resolvedMeta.page.url;
         const pageHistory = (Array.isArray(customFields.page_history) ? customFields.page_history : []) as Array<{ step: number; time: string; url: string }>;
 
         const hasVisitorData = Boolean(
           customFields.webchat_visitor_id ||
           customFields.device_fingerprint ||
-          customFields.ym_uid ||
-          customFields.yandexuid ||
-          customFields.ga_id ||
+          ymUid ||
+          yandexuid ||
+          gaId ||
           customFields.tmr_lvid ||
-          customFields.page_url ||
+          resolvedPageUrl ||
           Object.keys(deviceInfo).length > 0 ||
           Object.keys(utmTags).length > 0 ||
           Object.keys(clickIds).length > 0
@@ -1078,12 +1088,12 @@ function HomeTab({
 
         const hasDevice = Boolean(deviceInfo.os || deviceInfo.browser || deviceInfo.deviceType);
         const hasNetwork = Boolean(deviceInfo.ip || deviceInfo.timezone);
-        const hasYandex = Boolean(customFields.yandexuid || customFields.ym_uid);
-        const hasGoogle = Boolean(customFields.ga_id);
+        const hasYandex = Boolean(yandexuid || ymUid);
+        const hasGoogle = Boolean(gaId);
         const hasTmr = Boolean(customFields.tmr_lvid);
         const hasClickIds = Object.keys(clickIds).length > 0;
         const hasUtm = Object.keys(utmTags).length > 0;
-        const hasVisits = Boolean(customFields.page_url || customFields.visit_count);
+        const hasVisits = Boolean(resolvedPageUrl || customFields.visit_count);
 
         return (
           <div className="mt-2">
@@ -1125,16 +1135,16 @@ function HomeTab({
                 {hasYandex && (
                   <FieldRow icon={Activity} label="Яндекс">
                     <div className="flex flex-wrap items-center gap-1 text-xs">
-                      {customFields.yandexuid ? (
+                      {yandexuid ? (
                         <span title="Идентификатор авторизованного пользователя в экосистеме Яндекса">
                           <TagPill color="emerald">
-                            {`Яндекс ID: ${String(customFields.yandexuid).slice(-8)}`}
+                            {`Яндекс ID: ${String(yandexuid).slice(-8)}`}
                           </TagPill>
                         </span>
                       ) : null}
-                      {customFields.ym_uid ? (
+                      {ymUid ? (
                         <span className="text-[#666666] font-mono text-[11px]" title="ID посетителя Яндекс.Метрики">
-                          YM: {String(customFields.ym_uid)}
+                          YM: {String(ymUid)}
                         </span>
                       ) : null}
                     </div>
@@ -1145,7 +1155,7 @@ function HomeTab({
                 {hasGoogle && (
                   <FieldRow icon={Search} label="Google">
                     <span className="text-[#666666] font-mono text-[11px]" title="Google Analytics Client ID">
-                      GA: {String(customFields.ga_id)}
+                      GA: {String(gaId)}
                     </span>
                   </FieldRow>
                 )}
@@ -1186,9 +1196,9 @@ function HomeTab({
                 {/* Страница и визиты */}
                 {hasVisits && (
                   <FieldRow icon={Compass} label="Визиты">
-                    <span className="text-[#111111] text-xs truncate max-w-[280px]" title={String(customFields.page_url || "")}>
+                    <span className="text-[#111111] text-xs truncate max-w-[280px]" title={String(resolvedPageUrl || "")}>
                       {customFields.visit_count ? <TagPill color="sky">{`Визит №${String(customFields.visit_count)}`}</TagPill> : null}
-                      {customFields.page_url ? <span className="text-[#666666] ml-1">{String(customFields.page_url).replace(/^https?:\/\/[^/]+/, "") || "/"}</span> : null}
+                      {resolvedPageUrl ? <span className="text-[#666666] ml-1">{String(resolvedPageUrl).replace(/^https?:\/\/[^/]+/, "") || "/"}</span> : null}
                     </span>
                   </FieldRow>
                 )}

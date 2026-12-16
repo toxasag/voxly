@@ -37,6 +37,8 @@ export interface ChannelAccountDTO {
   hasCredentials: boolean;
   /** Провайдер транспорта (например, 'native-ts' | 'max-bridge' для MAX). */
   provider?: string | null;
+  /** Ссылка на профиль или бота MAX (https://max.ru/u/...). */
+  maxLink?: string | null;
   credentials?: Record<string, unknown>;
   /** Числовой id аккаунта на стороне канала; у Telegram — id пользователя. */
   remoteUserId: string | null;

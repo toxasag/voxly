@@ -11,6 +11,7 @@ import {
   upsertAgencyYandexConnection,
   type PlatformOAuthStatus,
 } from "./platform-oauth.store.js";
+import { ensureYandexDefaultGoals } from "./yandex-goals.utils.js";
 
 export type AnalyticsOAuthProvider = "google" | "yandex";
 
@@ -59,9 +60,86 @@ interface SignedStatePayload {
   userId?: string;
 }
 
+export type GoogleAdsFeedEventType = "chat" | "lead" | "purchase";
+
+export interface GoogleAdsFeedOptions {
+  site?: string;
+  tz?: string;
+  timezone?: string;
+  currency?: string;
+  days?: number;
+  chatName?: string;
+  leadName?: string;
+  purchaseName?: string;
+  events?: GoogleAdsFeedEventType[];
+  includeBraid?: boolean;
+  sample?: boolean;
+}
+
+export interface ResolvedGoogleAdsFeedOptions {
+  site: string;
+  timeZone: string;
+  currency?: string;
+  days: number;
+  chatName: string;
+  leadName: string;
+  purchaseName: string;
+  events: Set<GoogleAdsFeedEventType>;
+  includeBraid: boolean;
+  sample: boolean;
+}
+
+export interface GoogleAdsDealCandidateRow {
+  deal_id: string;
+  gclid: string | null;
+  gbraid?: string | null;
+  wbraid?: string | null;
+  budget: string | number | null;
+  currency: string | null;
+  is_won: boolean;
+  stage_name: string;
+  created_at: Date | string;
+  updated_at?: Date | string | null;
+  closed_at?: Date | string | null;
+  has_widget?: boolean | null;
+  contact_channel?: string | null;
+  source_channel?: string | null;
+  has_contact?: boolean | null;
+  webchat_inbound_count?: number | string | null;
+  first_webchat_msg_at?: Date | string | null;
+  first_lead_stage_at?: Date | string | null;
+  won_stage_at?: Date | string | null;
+  site_url?: string | null;
+  page_url?: string | null;
+  meta_url?: string | null;
+  page_domain?: string | null;
+  page_meta_url?: string | null;
+  deal_page_url?: string | null;
+  contact_page_url?: string | null;
+  click_ts_ms?: number | string | null;
+}
+
+export interface GoogleAdsCsvConversionRow {
+  orderId: string;
+  gclid: string;
+  gbraid: string;
+  wbraid: string;
+  conversionName: string;
+  conversionTime: string;
+  conversionValue: string;
+  currency: string;
+}
+
 interface SignedFeedTokenPayload {
   tenantId: string;
-  conversionName: string;
+  conversionName?: string;
+  site?: string;
+  tz?: string;
+  currency?: string;
+  days?: number;
+  chatName?: string;
+  leadName?: string;
+  purchaseName?: string;
 }
 
 const OAUTH_SESSION_TTL_SEC = 600;
@@ -75,16 +153,6 @@ const GA4_KEY_EVENTS = [
   "WhatsApp",
   "VK",
   "MAX",
-] as const;
-
-const YANDEX_DEFAULT_GOALS = [
-  { name: "Лид (CRM)", identifier: "lead" },
-  { name: "Продажа (CRM)", identifier: "purchase" },
-  { name: "Чат на сайте", identifier: "chat" },
-  { name: "Telegram", identifier: "telegram" },
-  { name: "WhatsApp", identifier: "whatsapp" },
-  { name: "VK", identifier: "vk" },
-  { name: "MAX", identifier: "max" },
 ] as const;
 
 function getHmacSecret(): string {
@@ -141,10 +209,322 @@ function sanitizeReturnUrl(raw?: string | null): string {
   }
 }
 
-function formatGoogleAdsCsvTime(dateInput: Date | string): string {
+export function normalizeFeedSiteHost(raw?: string | null): string {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return "";
+
+  const candidate = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(candidate);
+    return parsed.hostname.replace(/^www\./i, "").toLowerCase();
+  } catch {
+    const withoutProto = trimmed.replace(/^https?:\/\//i, "").replace(/^www\./i, "");
+    const hostPart = (withoutProto.split(/[/?#]/)[0] || "").split(":")[0] || "";
+    return hostPart.trim().toLowerCase();
+  }
+}
+
+export function resolveValidTimeZone(raw?: string | null): string {
+  const candidate = (raw || "").trim();
+  if (!candidate) return "UTC";
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: candidate }).format(new Date(0));
+    return candidate;
+  } catch {
+    return "UTC";
+  }
+}
+
+export function normalizeCurrencyCode(raw?: string | null): string | undefined {
+  const trimmed = (raw || "").trim().toUpperCase();
+  if (/^[A-Z]{3}$/.test(trimmed)) {
+    return trimmed;
+  }
+  return undefined;
+}
+
+export function formatGoogleAdsCsvTimeInZone(dateInput: Date | string, timeZone: string): string {
+  const validZone = resolveValidTimeZone(timeZone);
   const d = new Date(dateInput);
   const valid = Number.isNaN(d.getTime()) ? new Date() : d;
-  return valid.toISOString();
+
+  const formatter = new Intl.DateTimeFormat("en-GB", {
+    timeZone: validZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+    timeZoneName: "longOffset",
+  });
+
+  const parts = formatter.formatToParts(valid);
+  const lookup = (type: Intl.DateTimeFormatPartTypes): string =>
+    parts.find((part) => part.type === type)?.value || "";
+
+  const year = lookup("year") || "1970";
+  const month = lookup("month") || "01";
+  const day = lookup("day") || "01";
+  const rawHour = lookup("hour") || "00";
+  const hour = rawHour === "24" ? "00" : rawHour.padStart(2, "0");
+  const minute = (lookup("minute") || "00").padStart(2, "0");
+  const second = (lookup("second") || "00").padStart(2, "0");
+
+  const tzPart = lookup("timeZoneName").trim();
+  let offset = "+0000";
+  if (tzPart && tzPart !== "GMT" && tzPart !== "UTC") {
+    const match = tzPart.match(/([+-])(\d{1,2})(?::?(\d{2}))?/);
+    if (match && match[1] && match[2]) {
+      const sign = match[1];
+      const offHours = match[2].padStart(2, "0");
+      const offMins = (match[3] || "00").padStart(2, "0");
+      offset = `${sign}${offHours}${offMins}`;
+    }
+  }
+
+  return `${year}-${month}-${day} ${hour}:${minute}:${second}${offset}`;
+}
+
+export function formatGoogleAdsValue(rawBudget: string | number | null | undefined): string {
+  if (rawBudget === null || rawBudget === undefined) return "0";
+  const num = typeof rawBudget === "number" ? rawBudget : Number.parseFloat(String(rawBudget));
+  if (!Number.isFinite(num) || num <= 0) return "0";
+  const rounded = Math.round(num * 100) / 100;
+  return Number.isInteger(rounded) ? String(rounded) : String(rounded);
+}
+
+function isFirstContactStageName(stageName?: string | null): boolean {
+  const lower = (stageName || "").trim().toLowerCase();
+  return lower.includes("первый контакт") || lower === "first_contact";
+}
+
+function parseTimestampMs(raw?: Date | string | number | null): number | null {
+  if (raw === null || raw === undefined || raw === "") return null;
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) ? raw : null;
+  }
+  const d = new Date(raw);
+  const ms = d.getTime();
+  return Number.isNaN(ms) ? null : ms;
+}
+
+export function resolveGoogleAdsFeedOptions(
+  payload: Partial<SignedFeedTokenPayload>,
+  options?: GoogleAdsFeedOptions,
+): ResolvedGoogleAdsFeedOptions {
+  const legacyLeadName =
+    payload.conversionName && payload.conversionName !== "GetVoxly Lead"
+      ? payload.conversionName
+      : undefined;
+
+  const rawDays = options?.days ?? payload.days ?? 30;
+  const days = Math.min(90, Math.max(1, Math.round(Number(rawDays) || 30)));
+
+  const allowedEvents = new Set<GoogleAdsFeedEventType>(
+    options?.events && options.events.length > 0
+      ? options.events
+      : ["chat", "lead", "purchase"],
+  );
+
+  return {
+    site: normalizeFeedSiteHost(options?.site ?? payload.site),
+    timeZone: resolveValidTimeZone(options?.tz ?? options?.timezone ?? payload.tz),
+    currency: normalizeCurrencyCode(options?.currency ?? payload.currency),
+    days,
+    chatName: (options?.chatName || payload.chatName || "CRM Chat").trim() || "CRM Chat",
+    leadName:
+      (options?.leadName || payload.leadName || legacyLeadName || "CRM Lead").trim() ||
+      "CRM Lead",
+    purchaseName:
+      (options?.purchaseName || payload.purchaseName || "CRM Purchase").trim() || "CRM Purchase",
+    events: allowedEvents,
+    includeBraid: Boolean(options?.includeBraid),
+    sample: Boolean(options?.sample),
+  };
+}
+
+export function buildGoogleAdsConversionRows(
+  candidates: GoogleAdsDealCandidateRow[],
+  options: ResolvedGoogleAdsFeedOptions,
+  nowMs: number = Date.now(),
+): GoogleAdsCsvConversionRow[] {
+  const windowStartMs = nowMs - options.days * 24 * 60 * 60 * 1000;
+  const exported: GoogleAdsCsvConversionRow[] = [];
+
+  for (const row of candidates) {
+    if (options.site) {
+      const candidateHosts = [
+        row.site_url,
+        row.page_url,
+        row.meta_url,
+        row.page_domain,
+        row.page_meta_url,
+        row.deal_page_url,
+        row.contact_page_url,
+      ]
+        .map((url) => normalizeFeedSiteHost(url))
+        .filter((host) => host.length > 0);
+
+      if (!candidateHosts.includes(options.site)) {
+        continue;
+      }
+    }
+
+    const gclid = (row.gclid || "").trim();
+    const gbraid = gclid ? "" : (row.gbraid || "").trim();
+    const wbraid = gclid || gbraid ? "" : (row.wbraid || "").trim();
+
+    if (!options.includeBraid && !gclid) {
+      continue;
+    }
+    if (options.includeBraid && !gclid && !gbraid && !wbraid) {
+      continue;
+    }
+
+    const createdMs = parseTimestampMs(row.created_at) ?? nowMs;
+    const clickTsRaw = parseTimestampMs(row.click_ts_ms);
+    const validClickMs =
+      clickTsRaw !== null && clickTsRaw > 0 && clickTsRaw <= nowMs ? clickTsRaw + 1000 : 0;
+    const anchorMs = Math.max(createdMs, validClickMs);
+
+    const webchatCount = Number(row.webchat_inbound_count || 0);
+    const isChatDeal = Boolean(
+      row.has_widget ||
+        row.contact_channel === "webchat" ||
+        row.source_channel === "webchat" ||
+        webchatCount > 0,
+    );
+
+    const currency = options.currency || normalizeCurrencyCode(row.currency) || "USD";
+    let chatMs: number | null = null;
+    let leadMs: number | null = null;
+
+    if (isChatDeal) {
+      const firstMsgMs = parseTimestampMs(row.first_webchat_msg_at);
+      chatMs = Math.max(firstMsgMs ?? createdMs, anchorMs);
+      if (options.events.has("chat") && chatMs >= windowStartMs) {
+        exported.push({
+          orderId: `${row.deal_id}_chat`,
+          gclid,
+          gbraid,
+          wbraid,
+          conversionName: options.chatName,
+          conversionTime: formatGoogleAdsCsvTimeInZone(new Date(chatMs), options.timeZone),
+          conversionValue: "0",
+          currency,
+        });
+      }
+    }
+
+    const leadStageMs = parseTimestampMs(row.first_lead_stage_at);
+    const qualifiedLead =
+      Boolean(row.has_contact) &&
+      (!isChatDeal ||
+        !isFirstContactStageName(row.stage_name) ||
+        leadStageMs !== null ||
+        Boolean(row.is_won));
+
+    if (qualifiedLead) {
+      const updatedMs = parseTimestampMs(row.updated_at);
+      const rawLeadMs = leadStageMs ?? (isChatDeal ? (updatedMs ?? createdMs) : createdMs);
+      leadMs = Math.max(rawLeadMs, chatMs ?? anchorMs);
+      if (options.events.has("lead") && leadMs >= windowStartMs) {
+        exported.push({
+          orderId: `${row.deal_id}_lead`,
+          gclid,
+          gbraid,
+          wbraid,
+          conversionName: options.leadName,
+          conversionTime: formatGoogleAdsCsvTimeInZone(new Date(leadMs), options.timeZone),
+          conversionValue: "0",
+          currency,
+        });
+      }
+    }
+
+    if (row.is_won) {
+      const wonMsRaw =
+        parseTimestampMs(row.closed_at) ??
+        parseTimestampMs(row.won_stage_at) ??
+        parseTimestampMs(row.updated_at) ??
+        createdMs;
+      const purchaseMs = Math.max(wonMsRaw, leadMs ?? chatMs ?? anchorMs);
+      if (options.events.has("purchase") && purchaseMs >= windowStartMs) {
+        exported.push({
+          orderId: `${row.deal_id}_purchase`,
+          gclid,
+          gbraid,
+          wbraid,
+          conversionName: options.purchaseName,
+          conversionTime: formatGoogleAdsCsvTimeInZone(new Date(purchaseMs), options.timeZone),
+          conversionValue: formatGoogleAdsValue(row.budget),
+          currency,
+        });
+      }
+    }
+  }
+
+  return exported;
+}
+
+export function renderGoogleAdsCsv(
+  rows: GoogleAdsCsvConversionRow[],
+  options: ResolvedGoogleAdsFeedOptions,
+  nowMs: number = Date.now(),
+): string {
+  const sampleCurrency = options.currency || "USD";
+  const effectiveRows: GoogleAdsCsvConversionRow[] =
+    rows.length > 0
+      ? rows
+      : options.sample
+        ? [
+            {
+              orderId: "sample-deal-0001_lead",
+              gclid: "EAIaIQobChMI00000000000000000000000000",
+              gbraid: "",
+              wbraid: "",
+              conversionName: options.leadName,
+              conversionTime: formatGoogleAdsCsvTimeInZone(new Date(nowMs), options.timeZone),
+              conversionValue: "0",
+              currency: sampleCurrency,
+            },
+          ]
+        : [];
+
+  const header = options.includeBraid
+    ? "Google Click ID,GBRAID,WBRAID,Conversion Name,Conversion Time,Conversion Value,Conversion Currency,Order ID"
+    : "Google Click ID,Conversion Name,Conversion Time,Conversion Value,Conversion Currency,Order ID";
+
+  const lines = [
+    `Parameters:TimeZone=${options.timeZone}`,
+    header,
+    ...effectiveRows.map((r) => {
+      const cols = options.includeBraid
+        ? [
+            r.gclid,
+            r.gbraid,
+            r.wbraid,
+            r.conversionName,
+            r.conversionTime,
+            r.conversionValue,
+            r.currency,
+            r.orderId,
+          ]
+        : [
+            r.gclid,
+            r.conversionName,
+            r.conversionTime,
+            r.conversionValue,
+            r.currency,
+            r.orderId,
+          ];
+      return cols.map((cell) => escapeCsvCell(cell)).join(",");
+    }),
+  ];
+
+  return lines.join("\n");
 }
 
 function escapeCsvCell(value: string): string {
@@ -699,65 +1079,6 @@ export class AnalyticsOAuthService {
     };
   }
 
-  private async ensureYandexDefaultGoals(
-    counterId: string,
-    oauthToken: string,
-  ): Promise<string[]> {
-    const headers = {
-      Authorization: `OAuth ${oauthToken}`,
-      "Content-Type": "application/json",
-    };
-
-    const createdGoals: string[] = [];
-    const existingIdentifiers = new Set<string>();
-    try {
-      const goalsRes = await fetch(
-        `https://api-metrika.yandex.net/management/v1/counter/${encodeURIComponent(counterId)}/goals`,
-        { headers, signal: AbortSignal.timeout(6000) },
-      );
-      if (goalsRes.ok) {
-        const goalsJson = (await goalsRes.json()) as {
-          goals?: Array<{ conditions?: Array<{ url?: string }> }>;
-        };
-        for (const g of goalsJson.goals || []) {
-          for (const cond of g.conditions || []) {
-            if (cond.url) existingIdentifiers.add(cond.url);
-          }
-        }
-      }
-    } catch {
-      // Продолжаем создание целей
-    }
-
-    for (const goal of YANDEX_DEFAULT_GOALS) {
-      if (existingIdentifiers.has(goal.identifier)) continue;
-      try {
-        const createRes = await fetch(
-          `https://api-metrika.yandex.net/management/v1/counter/${encodeURIComponent(counterId)}/goals`,
-          {
-            method: "POST",
-            headers,
-            body: JSON.stringify({
-              goal: {
-                name: goal.name,
-                type: "action",
-                conditions: [{ type: "exact", url: goal.identifier }],
-              },
-            }),
-            signal: AbortSignal.timeout(5000),
-          },
-        );
-        if (createRes.ok) {
-          createdGoals.push(goal.identifier);
-        }
-      } catch {
-        // Игнорируем ошибку отдельной цели
-      }
-    }
-
-    return createdGoals;
-  }
-
   async saveAgencyYandexToken(input: {
     oauthToken: string;
     accountLogin?: string | null;
@@ -853,7 +1174,7 @@ export class AnalyticsOAuthService {
 
     let createdGoals: string[] = [];
     if (canWrite && createGoals) {
-      createdGoals = await this.ensureYandexDefaultGoals(cleanCounterId, token);
+      createdGoals = await ensureYandexDefaultGoals(cleanCounterId, token);
     }
 
     return {
@@ -891,7 +1212,7 @@ export class AnalyticsOAuthService {
     const session = await this.loadOAuthSession(tenantId, "yandex", sessionId);
     const createdGoals =
       input.createGoals !== false
-        ? await this.ensureYandexDefaultGoals(input.counterId, session.accessToken)
+        ? await ensureYandexDefaultGoals(input.counterId, session.accessToken)
         : [];
 
     const integration = await analyticsIntegrationsService.createIntegration(tenantId, {
@@ -910,138 +1231,201 @@ export class AnalyticsOAuthService {
     return { integration, createdGoals };
   }
 
-  getGoogleAdsFeedUrl(tenantId: string, conversionName = "GetVoxly Lead"): {
+  getGoogleAdsFeedUrl(
+    tenantId: string,
+    optionsOrConversionName: string | GoogleAdsFeedOptions = {},
+  ): {
     feedUrl: string;
     conversionName: string;
   } {
-    const cleanName = conversionName.trim() || "GetVoxly Lead";
+    const opts: GoogleAdsFeedOptions =
+      typeof optionsOrConversionName === "string"
+        ? {
+            leadName:
+              optionsOrConversionName.trim() && optionsOrConversionName.trim() !== "GetVoxly Lead"
+                ? optionsOrConversionName.trim()
+                : undefined,
+          }
+        : optionsOrConversionName;
+
+    const cleanName = (opts.leadName || "CRM Lead").trim() || "CRM Lead";
     const token = signBase64Payload({
       tenantId,
       conversionName: cleanName,
     } satisfies SignedFeedTokenPayload);
 
+    const url = new URL(`${getPublicApiBase()}/api/v1/analytics/google-ads-feed/${token}.csv`);
+    const cleanSite = normalizeFeedSiteHost(opts.site);
+    if (cleanSite) url.searchParams.set("site", cleanSite);
+    if (opts.tz?.trim()) url.searchParams.set("tz", resolveValidTimeZone(opts.tz));
+    const cleanCurrency = normalizeCurrencyCode(opts.currency);
+    if (cleanCurrency) url.searchParams.set("currency", cleanCurrency);
+    if (opts.days && Number.isFinite(opts.days)) {
+      url.searchParams.set("days", String(Math.min(90, Math.max(1, Math.round(opts.days)))));
+    }
+    if (opts.chatName?.trim()) url.searchParams.set("chatName", opts.chatName.trim());
+    if (opts.leadName?.trim()) url.searchParams.set("leadName", opts.leadName.trim());
+    if (opts.purchaseName?.trim()) url.searchParams.set("purchaseName", opts.purchaseName.trim());
+    if (opts.events && opts.events.length > 0 && opts.events.length < 3) {
+      url.searchParams.set("events", opts.events.join(","));
+    }
+    if (opts.includeBraid) url.searchParams.set("includeBraid", "1");
+
     return {
-      feedUrl: `${getPublicApiBase()}/api/v1/analytics/google-ads-feed/${token}.csv`,
+      feedUrl: url.toString(),
       conversionName: cleanName,
     };
   }
 
-  async generateGoogleAdsCsv(rawToken: string): Promise<string> {
+  async generateGoogleAdsCsv(
+    rawToken: string,
+    options: GoogleAdsFeedOptions = {},
+  ): Promise<string> {
     const cleanToken = rawToken.replace(/\.csv$/i, "");
     const payload = verifyBase64Payload<SignedFeedTokenPayload>(cleanToken);
     if (!payload || !payload.tenantId) {
       throw new ValidationError("Недействительная ссылка CSV-фида Google Ads");
     }
 
-    const rows = await withTenant(payload.tenantId, async (tx) => {
-      const candidates = await tx.query<{
-        deal_id: string;
-        gclid: string;
-        budget: string;
-        currency: string;
-        is_won: boolean;
-        stage_name: string;
-        created_at: Date | string;
-      }>(
+    const resolved = resolveGoogleAdsFeedOptions(payload, options);
+
+    const candidates = await withTenant(payload.tenantId, async (tx) => {
+      return tx.query<GoogleAdsDealCandidateRow>(
         `SELECT d.id AS deal_id,
                 COALESCE(
-                  NULLIF(d.custom_fields->>'gclid', ''),
-                  NULLIF(d.source_metadata->>'gclid', ''),
-                  NULLIF(d.source_metadata->'analytics'->>'gclid', ''),
-                  NULLIF(c.custom_fields->>'gclid', '')
+                  NULLIF(TRIM(d.custom_fields->>'gclid'), ''),
+                  NULLIF(TRIM(d.custom_fields->'click_ids'->>'gclid'), ''),
+                  NULLIF(TRIM(d.source_metadata->>'gclid'), ''),
+                  NULLIF(TRIM(d.source_metadata->'clickIds'->>'gclid'), ''),
+                  NULLIF(TRIM(d.source_metadata->'click_ids'->>'gclid'), ''),
+                  NULLIF(TRIM(d.source_metadata->'analytics'->>'gclid'), ''),
+                  NULLIF(TRIM(d.source_metadata->'form_data'->>'gclid'), ''),
+                  NULLIF(TRIM(c.custom_fields->>'gclid'), ''),
+                  NULLIF(TRIM(c.custom_fields->'click_ids'->>'gclid'), '')
                 ) AS gclid,
+                COALESCE(
+                  NULLIF(TRIM(d.custom_fields->>'gbraid'), ''),
+                  NULLIF(TRIM(d.custom_fields->'click_ids'->>'gbraid'), ''),
+                  NULLIF(TRIM(d.source_metadata->>'gbraid'), ''),
+                  NULLIF(TRIM(d.source_metadata->'clickIds'->>'gbraid'), ''),
+                  NULLIF(TRIM(d.source_metadata->'click_ids'->>'gbraid'), ''),
+                  NULLIF(TRIM(d.source_metadata->'analytics'->>'gbraid'), ''),
+                  NULLIF(TRIM(d.source_metadata->'form_data'->>'gbraid'), ''),
+                  NULLIF(TRIM(c.custom_fields->>'gbraid'), ''),
+                  NULLIF(TRIM(c.custom_fields->'click_ids'->>'gbraid'), '')
+                ) AS gbraid,
+                COALESCE(
+                  NULLIF(TRIM(d.custom_fields->>'wbraid'), ''),
+                  NULLIF(TRIM(d.custom_fields->'click_ids'->>'wbraid'), ''),
+                  NULLIF(TRIM(d.source_metadata->>'wbraid'), ''),
+                  NULLIF(TRIM(d.source_metadata->'clickIds'->>'wbraid'), ''),
+                  NULLIF(TRIM(d.source_metadata->'click_ids'->>'wbraid'), ''),
+                  NULLIF(TRIM(d.source_metadata->'analytics'->>'wbraid'), ''),
+                  NULLIF(TRIM(d.source_metadata->'form_data'->>'wbraid'), ''),
+                  NULLIF(TRIM(c.custom_fields->>'wbraid'), ''),
+                  NULLIF(TRIM(c.custom_fields->'click_ids'->>'wbraid'), '')
+                ) AS wbraid,
                 d.budget::text AS budget,
                 COALESCE(NULLIF(d.currency, ''), 'USD') AS currency,
                 s.is_won,
                 s.name AS stage_name,
-                d.created_at
+                d.created_at,
+                d.updated_at,
+                d.closed_at,
+                (d.source_widget_id IS NOT NULL) AS has_widget,
+                c.channel AS contact_channel,
+                d.source_metadata->>'channel' AS source_channel,
+                (NULLIF(TRIM(COALESCE(c.phone, '')), '') IS NOT NULL
+                  OR NULLIF(TRIM(COALESCE(c.email, '')), '') IS NOT NULL) AS has_contact,
+                (
+                  SELECT COUNT(*)::int
+                  FROM deal_messages m
+                  WHERE m.tenant_id = $1
+                    AND m.deal_id = d.id
+                    AND m.channel = 'webchat'
+                    AND m.direction = 'inbound'
+                ) AS webchat_inbound_count,
+                (
+                  SELECT MIN(m.created_at)
+                  FROM deal_messages m
+                  WHERE m.tenant_id = $1
+                    AND m.deal_id = d.id
+                    AND m.channel = 'webchat'
+                    AND m.direction = 'inbound'
+                ) AS first_webchat_msg_at,
+                (
+                  SELECT MIN(h.created_at)
+                  FROM deal_stage_history h
+                  JOIN stages hs ON hs.id = h.to_stage_id
+                  WHERE h.tenant_id = $1
+                    AND h.deal_id = d.id
+                    AND (hs.name ILIKE '%лид%' OR hs.name ILIKE '%lead%' OR hs.name ILIKE '%квалифиц%')
+                ) AS first_lead_stage_at,
+                (
+                  SELECT MAX(h.created_at)
+                  FROM deal_stage_history h
+                  JOIN stages hs ON hs.id = h.to_stage_id
+                  WHERE h.tenant_id = $1
+                    AND h.deal_id = d.id
+                    AND hs.is_won = true
+                ) AS won_stage_at,
+                d.source_metadata->>'site_url' AS site_url,
+                d.source_metadata->>'page_url' AS page_url,
+                d.source_metadata->>'url' AS meta_url,
+                d.source_metadata->'page'->>'domain' AS page_domain,
+                d.source_metadata->'page'->>'url' AS page_meta_url,
+                d.custom_fields->>'page_url' AS deal_page_url,
+                c.custom_fields->>'page_url' AS contact_page_url
          FROM deals d
          JOIN stages s ON s.id = d.stage_id
          LEFT JOIN contacts c ON c.id = d.contact_id AND c.deleted_at IS NULL
          WHERE d.tenant_id = $1
            AND d.deleted_at IS NULL
-           AND COALESCE(
-                 NULLIF(d.custom_fields->>'gclid', ''),
-                 NULLIF(d.source_metadata->>'gclid', ''),
-                 NULLIF(d.source_metadata->'analytics'->>'gclid', ''),
-                 NULLIF(c.custom_fields->>'gclid', '')
-               ) IS NOT NULL
+           AND GREATEST(d.created_at, d.updated_at, COALESCE(d.closed_at, d.created_at)) >= now() - make_interval(days => $2)
            AND (
-             s.is_won = true
+             COALESCE(
+               NULLIF(TRIM(d.custom_fields->>'gclid'), ''),
+               NULLIF(TRIM(d.custom_fields->'click_ids'->>'gclid'), ''),
+               NULLIF(TRIM(d.source_metadata->>'gclid'), ''),
+               NULLIF(TRIM(d.source_metadata->'clickIds'->>'gclid'), ''),
+               NULLIF(TRIM(d.source_metadata->'click_ids'->>'gclid'), ''),
+               NULLIF(TRIM(d.source_metadata->'analytics'->>'gclid'), ''),
+               NULLIF(TRIM(d.source_metadata->'form_data'->>'gclid'), ''),
+               NULLIF(TRIM(c.custom_fields->>'gclid'), ''),
+               NULLIF(TRIM(c.custom_fields->'click_ids'->>'gclid'), '')
+             ) IS NOT NULL
              OR (
-               (s.name ILIKE '%лид%' OR s.name ILIKE '%lead%' OR s.name ILIKE '%квалифиц%')
-               AND (NULLIF(TRIM(COALESCE(c.phone, '')), '') IS NOT NULL OR NULLIF(TRIM(COALESCE(c.email, '')), '') IS NOT NULL)
+               $3::boolean = true
+               AND COALESCE(
+                 NULLIF(TRIM(d.custom_fields->>'gbraid'), ''),
+                 NULLIF(TRIM(d.custom_fields->'click_ids'->>'gbraid'), ''),
+                 NULLIF(TRIM(d.source_metadata->>'gbraid'), ''),
+                 NULLIF(TRIM(d.source_metadata->'clickIds'->>'gbraid'), ''),
+                 NULLIF(TRIM(d.source_metadata->'click_ids'->>'gbraid'), ''),
+                 NULLIF(TRIM(d.source_metadata->'analytics'->>'gbraid'), ''),
+                 NULLIF(TRIM(d.source_metadata->'form_data'->>'gbraid'), ''),
+                 NULLIF(TRIM(c.custom_fields->>'gbraid'), ''),
+                 NULLIF(TRIM(c.custom_fields->'click_ids'->>'gbraid'), ''),
+                 NULLIF(TRIM(d.custom_fields->>'wbraid'), ''),
+                 NULLIF(TRIM(d.custom_fields->'click_ids'->>'wbraid'), ''),
+                 NULLIF(TRIM(d.source_metadata->>'wbraid'), ''),
+                 NULLIF(TRIM(d.source_metadata->'clickIds'->>'wbraid'), ''),
+                 NULLIF(TRIM(d.source_metadata->'click_ids'->>'wbraid'), ''),
+                 NULLIF(TRIM(d.source_metadata->'analytics'->>'wbraid'), ''),
+                 NULLIF(TRIM(d.source_metadata->'form_data'->>'wbraid'), ''),
+                 NULLIF(TRIM(c.custom_fields->>'wbraid'), ''),
+                 NULLIF(TRIM(c.custom_fields->'click_ids'->>'wbraid'), '')
+               ) IS NOT NULL
              )
            )
          ORDER BY d.created_at DESC
-         LIMIT 500`,
-        [payload.tenantId],
+         LIMIT 2000`,
+        [payload.tenantId, resolved.days, resolved.includeBraid],
       );
-
-      const exported: Array<{
-        dealId: string;
-        gclid: string;
-        conversionName: string;
-        conversionTime: string;
-        conversionValue: string;
-        currency: string;
-      }> = [];
-
-      for (const row of candidates) {
-        const eventName = row.is_won ? "Purchase" : "Lead";
-        const inserted = await tx.query<{ id: string }>(
-          `INSERT INTO google_ads_feed_exports (tenant_id, deal_id, event_name, conversion_name)
-           VALUES ($1, $2, $3, $4)
-           ON CONFLICT (tenant_id, deal_id, event_name) DO NOTHING
-           RETURNING id`,
-          [payload.tenantId, row.deal_id, eventName, payload.conversionName],
-        );
-
-        if (inserted.length > 0) {
-          exported.push({
-            dealId: row.deal_id,
-            gclid: row.gclid,
-            conversionName: payload.conversionName,
-            conversionTime: formatGoogleAdsCsvTime(row.created_at),
-            conversionValue: String(Math.max(0, Math.round(parseFloat(row.budget) || 0))),
-            currency: row.currency || "USD",
-          });
-        }
-      }
-
-      return exported;
     });
 
-    // Менеджер данных Google Рекламы требует хотя бы 1 строку данных для определения схемы и типов колонок.
-    const effectiveRows =
-      rows.length > 0
-        ? rows
-        : [
-            {
-              dealId: "schema-sample-0001",
-              gclid: "EAIaIQobChMI00000000000000000000000000",
-              conversionName: payload.conversionName,
-              conversionTime: new Date().toISOString(),
-              conversionValue: "0",
-              currency: "USD",
-            },
-          ];
-
-    const lines = [
-      "Google Click ID,Conversion Name,Conversion Time,Conversion Value,Conversion Currency,Transaction ID",
-      ...effectiveRows.map((r) =>
-        [
-          escapeCsvCell(r.gclid),
-          escapeCsvCell(r.conversionName),
-          escapeCsvCell(r.conversionTime),
-          escapeCsvCell(r.conversionValue),
-          escapeCsvCell(r.currency),
-          escapeCsvCell(r.dealId),
-        ].join(","),
-      ),
-    ];
-
-    return lines.join("\n");
+    const rows = buildGoogleAdsConversionRows(candidates, resolved);
+    return renderGoogleAdsCsv(rows, resolved);
   }
 }
 

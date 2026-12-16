@@ -1,5 +1,8 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
-import { YandexConversionProvider } from "../modules/analytics/providers/yandex-conversion.provider.js";
+import {
+  resolveOfflineConversionTimestamp,
+  YandexConversionProvider,
+} from "../modules/analytics/providers/yandex-conversion.provider.js";
 import type { ConversionEventPayload } from "../modules/analytics/analytics.types.js";
 
 describe("YandexConversionProvider", () => {
@@ -154,5 +157,89 @@ describe("YandexConversionProvider", () => {
     expect(bodyStr).toContain("ym_client_12345");
     expect(bodyStr).toContain("lead");
     expect(bodyStr).toContain("15000");
+  });
+
+  it("maps built-in channel events to lowercase and preserves case for custom channelGoals", async () => {
+    const uploadedTargets: string[] = [];
+
+    globalThis.fetch = vi.fn().mockImplementation(async (_url: string | URL | Request, init?: RequestInit) => {
+      const bodyStr = Buffer.isBuffer(init?.body) ? init.body.toString("utf-8") : String(init?.body ?? "");
+      uploadedTargets.push(bodyStr);
+      return new Response(JSON.stringify({ uploading: { id: 777, status: "UPLOADED" } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    for (const ev of ["WhatsApp", "Telegram", "MAX", "WA_Custom_Goal", "TG"]) {
+      const res = await provider.sendEvent(
+        {
+          tenantId: "tenant-1",
+          eventName: ev,
+          ymUid: "1794309270387294568",
+          isTest: false,
+        },
+        {
+          counterId: "114153352",
+          oauthToken: "test_oauth_token",
+        },
+      );
+      expect(res.success).toBe(true);
+    }
+
+    expect(uploadedTargets[0]).toContain('"whatsapp"');
+    expect(uploadedTargets[1]).toContain('"telegram"');
+    expect(uploadedTargets[2]).toContain('"max"');
+    expect(uploadedTargets[3]).toContain('"WA_Custom_Goal"');
+    expect(uploadedTargets[4]).toContain('"TG"');
+  });
+
+  it("uses createdAt >= _ym_uid birth time when deal is created within first minute of visit", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-12T14:48:55.000Z")); // 1797086935
+
+    let capturedCsv = "";
+    globalThis.fetch = vi.fn().mockImplementation(async (_url: string | URL | Request, init?: RequestInit) => {
+      capturedCsv = Buffer.isBuffer(init?.body) ? init.body.toString("utf-8") : String(init?.body ?? "");
+      return new Response(JSON.stringify({ uploading: { id: 1338142366, status: "UPLOADED" } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    try {
+      const res = await provider.sendEvent(
+        {
+          tenantId: "c0000000-0000-0000-0000-000000000001",
+          eventName: "Lead",
+          ymUid: "1797086916696848402", // birth = 1797086916 (14:48:36 UTC)
+          createdAt: "2026-12-12T14:48:54.917Z", // 1797086934
+          isTest: false,
+        },
+        {
+          counterId: "114652174",
+          oauthToken: "test_oauth_token",
+        },
+      );
+
+      expect(res.success).toBe(true);
+      const match = capturedCsv.match(/"1797086916696848402","lead",(\d+)/);
+      expect(match).not.toBeNull();
+      const sentTs = Number(match![1]);
+      expect(sentTs).toBeGreaterThanOrEqual(1797086917);
+      expect(sentTs).toBeLessThanOrEqual(1797086935);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("clamps offline conversion timestamp to at least _ym_uid birth + 1s if createdAt is earlier", () => {
+    const ts = resolveOfflineConversionTimestamp({
+      createdAt: "2026-12-12T14:48:30.000Z", // 1797086910 < 1797086916
+      idType: "CLIENT_ID",
+      idValue: "1797086916696848402",
+      nowSeconds: 1797086935,
+    });
+    expect(ts).toBe(1797086917);
   });
 });
