@@ -3,6 +3,7 @@ import {
   getUnbilledRepairItemsForOrders,
   recalculateRepairPaymentStatus,
 } from "../finance/invoice-allocations.service.js";
+import { COURIER_DESCRIPTION_SQL_CONDITION } from "../finance/repair-payment-split.js";
 import {
   appendExcludedIdsCondition,
   buildDigitMultisetPatterns,
@@ -2888,14 +2889,28 @@ export class RepairsService {
     if (paymentStatus === "paid" && current.paymentStatus !== "paid") {
       void (async () => {
         try {
-          const totals = await this.totals(tenantId, id);
+          const [totals, splitRow] = await Promise.all([
+            this.totals(tenantId, id),
+            queryOne<{ works_total: string; courier_total: string }>(
+              `SELECT
+                 COALESCE(SUM(cost) FILTER (WHERE NOT (${COURIER_DESCRIPTION_SQL_CONDITION})), 0)::text AS works_total,
+                 COALESCE(SUM(cost) FILTER (WHERE ${COURIER_DESCRIPTION_SQL_CONDITION}), 0)::text AS courier_total
+               FROM repair_works
+               WHERE tenant_id = $1 AND repair_order_id = $2`,
+              [tenantId, id],
+            ),
+          ]);
+          const worksAmount = splitRow ? Math.round(Number(splitRow.works_total || 0) * 100) / 100 : totals.worksTotal;
+          const courierAmount = splitRow ? Math.round(Number(splitRow.courier_total || 0) * 100) / 100 : 0;
           await financeService.recordRepairOrderPayment(
             tenantId,
             id,
             current.ticketNumber,
             current.customerName,
-            totals.worksTotal,
+            worksAmount,
             totals.partsRetailTotal,
+            undefined,
+            courierAmount,
           );
         } catch (err) {
           console.error("Failed to record ДДС payment in finance", { err, orderId: id });
@@ -4601,8 +4616,14 @@ export class RepairsService {
     });
 
     const orderIds = rows.map((r) => r.id);
-    const worksTotals = await query<{ repair_order_id: string; total: string }>(
-      `SELECT repair_order_id, COALESCE(SUM(cost), 0)::text AS total
+    const worksTotals = await query<{
+      repair_order_id: string;
+      works_total: string;
+      courier_total: string;
+    }>(
+      `SELECT repair_order_id,
+              COALESCE(SUM(cost) FILTER (WHERE NOT (${COURIER_DESCRIPTION_SQL_CONDITION})), 0)::text AS works_total,
+              COALESCE(SUM(cost) FILTER (WHERE ${COURIER_DESCRIPTION_SQL_CONDITION}), 0)::text AS courier_total
        FROM repair_works
        WHERE tenant_id = $1 AND repair_order_id = ANY($2)
        GROUP BY repair_order_id`,
@@ -4625,12 +4646,14 @@ export class RepairsService {
     const { unbilledByOrder } = await getUnbilledRepairItemsForOrders(tenantId, orderIds);
 
     const worksMap = new Map<string, number>();
+    const courierMap = new Map<string, number>();
     for (const w of worksTotals) {
-      worksMap.set(w.repair_order_id, Number(w.total));
+      worksMap.set(w.repair_order_id, Math.round(Number(w.works_total || 0) * 100) / 100);
+      courierMap.set(w.repair_order_id, Math.round(Number(w.courier_total || 0) * 100) / 100);
     }
     const partsMap = new Map<string, number>();
     for (const p of partsTotals) {
-      partsMap.set(p.repair_order_id, Number(p.total));
+      partsMap.set(p.repair_order_id, Math.round(Number(p.total || 0) * 100) / 100);
     }
     const paidMap = new Map<string, number>();
     for (const p of paidRows) {
@@ -4639,8 +4662,9 @@ export class RepairsService {
 
     return rows.map((r) => {
       const worksTotal = worksMap.get(r.id) ?? 0;
+      const courierTotal = courierMap.get(r.id) ?? 0;
       const partsTotal = partsMap.get(r.id) ?? 0;
-      let totalAmount = worksTotal + partsTotal;
+      let totalAmount = Math.round((worksTotal + courierTotal + partsTotal) * 100) / 100;
       if (totalAmount === 0) {
         totalAmount = Number(r.final_cost ?? r.estimated_cost ?? 0);
       }
@@ -4663,6 +4687,7 @@ export class RepairsService {
         status: r.status,
         paymentStatus: r.payment_status || "unpaid",
         worksTotal,
+        courierTotal,
         partsTotal,
         totalAmount,
         paidAmount,

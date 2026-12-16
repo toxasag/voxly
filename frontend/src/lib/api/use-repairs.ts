@@ -1709,6 +1709,7 @@ export interface DealActDTO {
   status: string;
   paymentStatus: string;
   worksTotal: number;
+  courierTotal?: number;
   partsTotal: number;
   totalAmount: number;
   paidAmount?: number;
