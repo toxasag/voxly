@@ -90,6 +90,14 @@ describe("identity-resolution - extractNameFromText", () => {
     expect(extractNameFromText("я ем")).toBeNull();
     expect(extractNameFromText("Около 500 тыс")).toBeNull();
     expect(extractNameFromText("Больше 700.000")).toBeNull();
+    expect(extractNameFromText("Я хотел узнать может какие то специальности нужны?")).toBeNull();
+    expect(extractNameFromText("Здравствуйте. Я пенсионерка из питера хочу пожить в квартире дочери в Аланье. Как получить ВНЖ?")).toBeNull();
+    expect(extractNameFromText("я гражданин снг")).toBeNull();
+    expect(extractNameFromText("я из азербайджана")).toBeNull();
+    expect(extractNameFromText("Можно не звонить. Можно написать\nПодхожу я или нет")).toBeNull();
+    expect(extractNameFromText("До 800000")).toBeNull();
+    expect(extractNameFromText("Я Наталья")).toEqual({ firstName: "Наталья", lastName: undefined });
+    expect(extractNameFromText("Я Иван Иванов")).toEqual({ firstName: "Иван", lastName: "Иванов" });
   });
 
   it("извлекает имя из инвертированных фраз («[Имя] я, ...» и «[Имя], [номер]»)", () => {

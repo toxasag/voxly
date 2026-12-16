@@ -375,6 +375,30 @@ const STOP_WORDS_SET = new Set([
   "дрлг",
   "нет",
   "да",
+  "хотел",
+  "хотела",
+  "хочу",
+  "хотели",
+  "хотим",
+  "узнать",
+  "гражданин",
+  "гражданка",
+  "подхожу",
+  "подходит",
+  "отправил",
+  "отправила",
+  "отправили",
+  "заявку",
+  "заявка",
+  "из",
+  "до",
+  "снг",
+  "примерно",
+  "дай",
+  "дайте",
+  "это",
+  "более",
+  "менее",
   "pak",
   "hello",
   "hi",
@@ -382,9 +406,19 @@ const STOP_WORDS_SET = new Set([
 ]);
 
 const NON_NAME_SUFFIX_RE =
-  /(?:ться|тись|ешь|ёшь|ишь|ете|ёте|ите|уют|юют|ать|ять|еть|ить|уть|оть|ыть|ала|яла|ела|ила|али|яли|ели|или|ого|его|ому|ему|ыми|ими|ую|юю|ая|яя|ое|ее|ые|ие)$/i;
+  /(?:ться|тись|ешь|ёшь|ишь|ете|ёте|ите|уют|юют|ать|ять|еть|ить|уть|оть|ыть|ала|яла|ела|ила|али|яли|ели|или|ел|ела|ели|ил|ула|ули|жу|чу|шу|щу|ует|юет|ого|его|ому|ему|ыми|ими|ую|юю|ая|яя|ое|ее|ые|ие)$/i;
 
-const KNOWN_SAFE_NAMES = new Set(Object.values(COMMON_NAMES_DICT).map((n) => n.toLowerCase()));
+const KNOWN_SAFE_NAMES = new Set([
+  ...Object.values(COMMON_NAMES_DICT).map((n) => n.toLowerCase()),
+  "даниил",
+  "кирилл",
+  "наиль",
+  "шамиль",
+  "камиль",
+  "эмиль",
+  "рафаил",
+  "самуил",
+]);
 
 /**
  * Отсекает явные не-имена (глаголы, прилагательные, наречия, местоимения, числительные)
@@ -555,12 +589,22 @@ export function extractNameFromText(text: string | null | undefined): {
   }
 
   // 4. «Я [Имя] [Фамилия]» в начале предложения (без «это», т.к. «это вроде...» — не представление)
+  // Если слово после «я» написано со строчной буквы («я хотел узнать», «я гражданин снг»),
+  // принимаем его только при точном совпадении со словарём известных имён KNOWN_SAFE_NAMES.
   const iAmMatch = text.match(
     /(?:^|[.!?\n]\s*)я\s+([А-ЯЁ][а-яё]+)(?:\s+([А-ЯЁ][а-яё]+))?(?:[,\.\s]|$)/i,
   );
   if (iAmMatch && iAmMatch[1]) {
     const rawFirst = iAmMatch[1].trim();
-    if (!stopWords.has(rawFirst.toLowerCase()) && !isLikelyNonNameWord(rawFirst) && rawFirst.length >= 2) {
+    const isFirstCapitalized = /^[А-ЯЁ]/.test(rawFirst);
+    const isSafeLowercaseName = KNOWN_SAFE_NAMES.has(rawFirst.toLowerCase());
+    if (
+      (isFirstCapitalized || isSafeLowercaseName) &&
+      !stopWords.has(rawFirst.toLowerCase()) &&
+      !isLikelyNonNameWord(rawFirst) &&
+      !isPlaceholderName(rawFirst, "") &&
+      rawFirst.length >= 2
+    ) {
       const firstName = rawFirst.charAt(0).toUpperCase() + rawFirst.slice(1).toLowerCase();
       let lastName: string | undefined;
       if (iAmMatch[2]) {
@@ -580,12 +624,20 @@ export function extractNameFromText(text: string | null | undefined): {
   }
 
   // 5. «[Имя] я» («антон я, мой номер...», «Иван я», «Наталья я»)
+  // В начале предложения первое слово всегда с заглавной («Подхожу я или нет»),
+  // поэтому для этой конструкции требуем наличие в словаре известных имён KNOWN_SAFE_NAMES.
   const invertedIAmMatch = text.match(
     /(?:^|[.!?\n]\s*)([А-ЯЁ][а-яё]+)\s+я(?:[,\.\s]|$)/i,
   );
   if (invertedIAmMatch && invertedIAmMatch[1]) {
     const rawFirst = invertedIAmMatch[1].trim();
-    if (!stopWords.has(rawFirst.toLowerCase()) && rawFirst.length >= 2) {
+    if (
+      KNOWN_SAFE_NAMES.has(rawFirst.toLowerCase()) &&
+      !stopWords.has(rawFirst.toLowerCase()) &&
+      !isLikelyNonNameWord(rawFirst) &&
+      !isPlaceholderName(rawFirst, "") &&
+      rawFirst.length >= 2
+    ) {
       const firstName = rawFirst.charAt(0).toUpperCase() + rawFirst.slice(1).toLowerCase();
       return { firstName };
     }
