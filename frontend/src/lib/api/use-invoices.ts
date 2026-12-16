@@ -926,6 +926,7 @@ export interface BatchPaymentPayload {
   category_id?: string;
   works_category_id?: string;
   parts_category_id?: string;
+  courier_category_id?: string;
   split_works_and_parts?: boolean;
   description?: string;
 }

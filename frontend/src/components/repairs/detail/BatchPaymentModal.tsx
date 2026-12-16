@@ -2,7 +2,7 @@
 
 import { memo, useState, useMemo, useEffect, useRef } from "react";
 import { toast } from "sonner";
-import { CheckCircle2, Wallet, Tag, Loader2, Check, Wrench, Package, Split } from "lucide-react";
+import { CheckCircle2, Wallet, Tag, Loader2, Check, Wrench, Package, Truck, Split } from "lucide-react";
 import { Sheet, SheetHeader, SheetContent } from "@/components/ui/sheet";
 import { useDealActs } from "@/lib/api/use-repairs";
 import {
@@ -22,22 +22,70 @@ interface BatchPaymentModalProps {
 }
 
 function formatCost(amount: number): string {
+  const hasKopeks = Math.round(amount * 100) % 100 !== 0;
   return new Intl.NumberFormat("ru-RU", {
     style: "currency",
     currency: "RUB",
-    maximumFractionDigits: 0,
+    minimumFractionDigits: hasKopeks ? 2 : 0,
+    maximumFractionDigits: hasKopeks ? 2 : 0,
   }).format(amount);
 }
 
 function pickDefaultCategory(
   categories: FinanceCategoryDTO[],
   patterns: string[],
+  excludePatterns: string[] = [],
+  fallbackId?: string,
 ): string {
+  const pool =
+    excludePatterns.length > 0
+      ? categories.filter(
+          (c) => !excludePatterns.some((ex) => c.name.toLowerCase().includes(ex)),
+        )
+      : categories;
   for (const p of patterns) {
-    const found = categories.find((c) => c.name.toLowerCase().includes(p));
+    const found = pool.find((c) => c.name.toLowerCase().includes(p));
     if (found) return found.id;
   }
-  return categories[0]?.id ?? "";
+  return fallbackId ?? pool[0]?.id ?? categories[0]?.id ?? "";
+}
+
+function splitActBuckets(
+  worksTotal: number,
+  partsTotal: number,
+  courierTotal: number,
+  remainingAmount: number,
+): { effWorks: number; effParts: number; effCourier: number } {
+  const wCents = Math.max(0, Math.round(worksTotal * 100));
+  const pCents = Math.max(0, Math.round(partsTotal * 100));
+  const cCents = Math.max(0, Math.round(courierTotal * 100));
+  const remCents = Math.max(0, Math.round(remainingAmount * 100));
+  const baseCents = wCents + pCents + cCents;
+
+  if (remCents === 0) return { effWorks: 0, effParts: 0, effCourier: 0 };
+  if (baseCents === 0) return { effWorks: remCents / 100, effParts: 0, effCourier: 0 };
+  if (remCents === baseCents) {
+    return { effWorks: wCents / 100, effParts: pCents / 100, effCourier: cCents / 100 };
+  }
+
+  const buckets: Array<{ key: "effWorks" | "effParts" | "effCourier"; cents: number }> = [];
+  if (wCents > 0) buckets.push({ key: "effWorks", cents: wCents });
+  if (pCents > 0) buckets.push({ key: "effParts", cents: pCents });
+  if (cCents > 0) buckets.push({ key: "effCourier", cents: cCents });
+
+  const out = { effWorks: 0, effParts: 0, effCourier: 0 };
+  let allocated = 0;
+  for (let i = 0; i < buckets.length; i += 1) {
+    const b = buckets[i];
+    if (i === buckets.length - 1) {
+      out[b.key] = Math.max(0, remCents - allocated) / 100;
+    } else {
+      const share = Math.round((b.cents * remCents) / baseCents);
+      allocated += share;
+      out[b.key] = share / 100;
+    }
+  }
+  return out;
 }
 
 export const BatchPaymentModal = memo(function BatchPaymentModal({
@@ -57,6 +105,7 @@ export const BatchPaymentModal = memo(function BatchPaymentModal({
   const [singleCategoryId, setSingleCategoryId] = useState<string>("");
   const [worksCategoryId, setWorksCategoryId] = useState<string>("");
   const [partsCategoryId, setPartsCategoryId] = useState<string>("");
+  const [courierCategoryId, setCourierCategoryId] = useState<string>("");
   const [description, setDescription] = useState<string>("");
 
   const masterCheckboxRef = useRef<HTMLInputElement>(null);
@@ -98,22 +147,40 @@ export const BatchPaymentModal = memo(function BatchPaymentModal({
   useEffect(() => {
     if (!open || incomeCategories.length === 0) return;
 
+    const worksCatId = pickDefaultCategory(
+      incomeCategories,
+      ["выполненн", "работ", "ремонт", "услуг"],
+      ["курьер", "доставк"],
+    );
+
     if (!worksCategoryId || !incomeCategories.some((c) => c.id === worksCategoryId)) {
-      setWorksCategoryId(
-        pickDefaultCategory(incomeCategories, ["выполненн", "работ", "услуг", "ремонт"]),
-      );
+      setWorksCategoryId(worksCatId);
     }
     if (!partsCategoryId || !incomeCategories.some((c) => c.id === partsCategoryId)) {
       setPartsCategoryId(
-        pickDefaultCategory(incomeCategories, ["запчаст", "товар", "оборудован"]),
+        pickDefaultCategory(
+          incomeCategories,
+          ["запчаст", "детал", "товар", "продаж", "оборудован"],
+          ["курьер", "доставк"],
+        ),
+      );
+    }
+    if (!courierCategoryId || !incomeCategories.some((c) => c.id === courierCategoryId)) {
+      setCourierCategoryId(
+        pickDefaultCategory(incomeCategories, ["курьер", "доставк"], [], worksCatId),
       );
     }
     if (!singleCategoryId || !incomeCategories.some((c) => c.id === singleCategoryId)) {
-      setSingleCategoryId(
-        pickDefaultCategory(incomeCategories, ["выполненн", "работ", "услуг"]),
-      );
+      setSingleCategoryId(worksCatId);
     }
-  }, [open, incomeCategories, worksCategoryId, partsCategoryId, singleCategoryId]);
+  }, [
+    open,
+    incomeCategories,
+    worksCategoryId,
+    partsCategoryId,
+    courierCategoryId,
+    singleCategoryId,
+  ]);
 
   const isAllSelected =
     selectableActs.length > 0 && selectedIds.length === selectableActs.length;
@@ -141,18 +208,38 @@ export const BatchPaymentModal = memo(function BatchPaymentModal({
     );
   };
 
-  const { worksSum, partsSum, totalSum } = useMemo(() => {
+  const { worksSum, partsSum, courierSum, totalSum } = useMemo(() => {
     const selected = acts.filter((a) => selectedIds.includes(a.id));
-    const works = selected.reduce((sum, a) => sum + (a.worksTotal || 0), 0);
-    const parts = selected.reduce((sum, a) => sum + (a.partsTotal || 0), 0);
-    const total = selected.reduce(
-      (sum, a) => sum + (a.remainingAmount ?? Math.max(0, a.totalAmount - (a.paidAmount ?? 0))),
-      0,
-    );
-    return { worksSum: works, partsSum: parts, totalSum: total };
+    let worksCents = 0;
+    let partsCents = 0;
+    let courierCents = 0;
+    let totalCents = 0;
+
+    for (const a of selected) {
+      const actRemaining =
+        a.remainingAmount ?? Math.max(0, a.totalAmount - (a.paidAmount ?? 0));
+      const { effWorks, effParts, effCourier } = splitActBuckets(
+        a.worksTotal || 0,
+        a.partsTotal || 0,
+        a.courierTotal || 0,
+        actRemaining,
+      );
+      worksCents += Math.round(effWorks * 100);
+      partsCents += Math.round(effParts * 100);
+      courierCents += Math.round(effCourier * 100);
+      totalCents += Math.round(actRemaining * 100);
+    }
+
+    return {
+      worksSum: worksCents / 100,
+      partsSum: partsCents / 100,
+      courierSum: courierCents / 100,
+      totalSum: totalCents / 100,
+    };
   }, [acts, selectedIds]);
 
-  const hasBothWorksAndParts = worksSum > 0 && partsSum > 0;
+  const activeBucketCount = [worksSum, partsSum, courierSum].filter((v) => v > 0).length;
+  const canSplit = activeBucketCount >= 2;
 
   const handleSubmit = async () => {
     if (!selectedAccountId) {
@@ -164,23 +251,34 @@ export const BatchPaymentModal = memo(function BatchPaymentModal({
       return;
     }
 
-    const useSplit = splitWorksAndParts && hasBothWorksAndParts;
+    const useSplit = splitWorksAndParts && canSplit;
 
     try {
       await batchPayment.mutateAsync({
         repair_order_ids: selectedIds,
         cash_account_id: selectedAccountId,
         category_id: useSplit
-          ? worksCategoryId || singleCategoryId || undefined
+          ? worksCategoryId || courierCategoryId || partsCategoryId || singleCategoryId || undefined
           : singleCategoryId || undefined,
         works_category_id: useSplit
-          ? worksCategoryId || undefined
-          : worksSum > 0 && partsSum === 0
+          ? worksSum > 0
+            ? worksCategoryId || undefined
+            : undefined
+          : worksSum > 0 && partsSum === 0 && courierSum === 0
             ? singleCategoryId || undefined
             : undefined,
         parts_category_id: useSplit
-          ? partsCategoryId || undefined
-          : partsSum > 0 && worksSum === 0
+          ? partsSum > 0
+            ? partsCategoryId || undefined
+            : undefined
+          : partsSum > 0 && worksSum === 0 && courierSum === 0
+            ? singleCategoryId || undefined
+            : undefined,
+        courier_category_id: useSplit
+          ? courierSum > 0
+            ? courierCategoryId || undefined
+            : undefined
+          : courierSum > 0 && worksSum === 0 && partsSum === 0
             ? singleCategoryId || undefined
             : undefined,
         split_works_and_parts: useSplit,
@@ -189,7 +287,7 @@ export const BatchPaymentModal = memo(function BatchPaymentModal({
 
       toast.success(
         useSplit
-          ? `Оплата ${formatCost(totalSum)} принята (работы и запчасти разнесены по статьям)`
+          ? `Оплата ${formatCost(totalSum)} принята (разнесена по статьям доходов)`
           : `Оплата на сумму ${formatCost(totalSum)} успешно принята`,
       );
       onClose();
@@ -321,6 +419,11 @@ export const BatchPaymentModal = memo(function BatchPaymentModal({
                                   Запчасти: {formatCost(act.partsTotal)}
                                 </span>
                               )}
+                              {(act.courierTotal ?? 0) > 0 && (
+                                <span className="text-[11px] text-[#888888]">
+                                  Курьер: {formatCost(act.courierTotal ?? 0)}
+                                </span>
+                              )}
                             </div>
                           </div>
                         </div>
@@ -371,7 +474,7 @@ export const BatchPaymentModal = memo(function BatchPaymentModal({
                 Статьи доходов (справочник «Финансы»)
               </span>
 
-              {hasBothWorksAndParts && (
+              {canSplit && (
                 <label className="flex items-center gap-1.5 text-xs text-[#666666] cursor-pointer select-none">
                   <input
                     type="checkbox"
@@ -380,7 +483,7 @@ export const BatchPaymentModal = memo(function BatchPaymentModal({
                     className="h-3.5 w-3.5 rounded border-[#cccccc] text-[#4a38f5] focus:ring-[#4a38f5]"
                   />
                   <Split className="h-3 w-3 text-[#4a38f5]" />
-                  <span>Разбить работы и запчасти</span>
+                  <span>Разбить по статьям</span>
                 </label>
               )}
             </div>
@@ -394,53 +497,85 @@ export const BatchPaymentModal = memo(function BatchPaymentModal({
               <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-[6px] px-2.5 py-2">
                 В разделе «Финансы → Статьи» пока нет статей доходов. Создайте статьи в модуле «Финансы».
               </p>
-            ) : splitWorksAndParts && hasBothWorksAndParts ? (
+            ) : splitWorksAndParts && canSplit ? (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                <div className="space-y-1">
-                  <label className="flex items-center justify-between text-xs font-medium text-[#666666]">
-                    <span className="inline-flex items-center gap-1">
-                      <Wrench className="h-3 w-3 text-[#4a38f5]" />
-                      Работы
-                    </span>
-                    <span className="font-mono font-semibold text-[#111111]">
-                      {formatCost(worksSum)}
-                    </span>
-                  </label>
-                  <select
-                    value={worksCategoryId}
-                    onChange={(e) => setWorksCategoryId(e.target.value)}
-                    className="w-full h-8 rounded-[8px] border border-[#e5e5e5] bg-white px-2.5 text-xs text-[#111111] focus:border-[#4a38f5] focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/20"
-                  >
-                    {incomeCategories.map((cat) => (
-                      <option key={cat.id} value={cat.id}>
-                        {cat.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+                {worksSum > 0 && (
+                  <div className="space-y-1">
+                    <label className="flex items-center justify-between text-xs font-medium text-[#666666]">
+                      <span className="inline-flex items-center gap-1">
+                        <Wrench className="h-3 w-3 text-[#4a38f5]" />
+                        Работы
+                      </span>
+                      <span className="font-mono font-semibold tabular-nums text-[#111111]">
+                        {formatCost(worksSum)}
+                      </span>
+                    </label>
+                    <select
+                      aria-label="Статья для работ"
+                      value={worksCategoryId}
+                      onChange={(e) => setWorksCategoryId(e.target.value)}
+                      className="w-full h-8 rounded-[8px] border border-[#e5e5e5] bg-white px-2.5 text-xs text-[#111111] focus:border-[#4a38f5] focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/20"
+                    >
+                      {incomeCategories.map((cat) => (
+                        <option key={cat.id} value={cat.id}>
+                          {cat.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
 
-                <div className="space-y-1">
-                  <label className="flex items-center justify-between text-xs font-medium text-[#666666]">
-                    <span className="inline-flex items-center gap-1">
-                      <Package className="h-3 w-3 text-emerald-600" />
-                      Запчасти
-                    </span>
-                    <span className="font-mono font-semibold text-[#111111]">
-                      {formatCost(partsSum)}
-                    </span>
-                  </label>
-                  <select
-                    value={partsCategoryId}
-                    onChange={(e) => setPartsCategoryId(e.target.value)}
-                    className="w-full h-8 rounded-[8px] border border-[#e5e5e5] bg-white px-2.5 text-xs text-[#111111] focus:border-[#4a38f5] focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/20"
-                  >
-                    {incomeCategories.map((cat) => (
-                      <option key={cat.id} value={cat.id}>
-                        {cat.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+                {partsSum > 0 && (
+                  <div className="space-y-1">
+                    <label className="flex items-center justify-between text-xs font-medium text-[#666666]">
+                      <span className="inline-flex items-center gap-1">
+                        <Package className="h-3 w-3 text-emerald-600" />
+                        Запчасти
+                      </span>
+                      <span className="font-mono font-semibold tabular-nums text-[#111111]">
+                        {formatCost(partsSum)}
+                      </span>
+                    </label>
+                    <select
+                      aria-label="Статья для запчастей"
+                      value={partsCategoryId}
+                      onChange={(e) => setPartsCategoryId(e.target.value)}
+                      className="w-full h-8 rounded-[8px] border border-[#e5e5e5] bg-white px-2.5 text-xs text-[#111111] focus:border-[#4a38f5] focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/20"
+                    >
+                      {incomeCategories.map((cat) => (
+                        <option key={cat.id} value={cat.id}>
+                          {cat.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                {courierSum > 0 && (
+                  <div className="space-y-1">
+                    <label className="flex items-center justify-between text-xs font-medium text-[#666666]">
+                      <span className="inline-flex items-center gap-1">
+                        <Truck className="h-3 w-3 text-[#4a38f5]" />
+                        Курьерские услуги
+                      </span>
+                      <span className="font-mono font-semibold tabular-nums text-[#111111]">
+                        {formatCost(courierSum)}
+                      </span>
+                    </label>
+                    <select
+                      aria-label="Статья для курьерских услуг"
+                      value={courierCategoryId}
+                      onChange={(e) => setCourierCategoryId(e.target.value)}
+                      className="w-full h-8 rounded-[8px] border border-[#e5e5e5] bg-white px-2.5 text-xs text-[#111111] focus:border-[#4a38f5] focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/20"
+                    >
+                      {incomeCategories.map((cat) => (
+                        <option key={cat.id} value={cat.id}>
+                          {cat.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
               </div>
             ) : (
               <div className="space-y-1">
@@ -474,15 +609,29 @@ export const BatchPaymentModal = memo(function BatchPaymentModal({
 
           {/* Total Bar */}
           <div className="rounded-[8px] border border-[#e5e5e5] bg-[#fafafa] px-4 py-3 space-y-1.5">
-            {hasBothWorksAndParts && (
-              <div className="flex items-center justify-between text-xs text-[#666666]">
+            {canSplit && (
+              <div className="flex items-center justify-between text-xs text-[#666666] gap-2 flex-wrap">
                 <span>
-                  Работы: <strong className="font-mono text-[#111111]">{formatCost(worksSum)}</strong>
-                  {" • "}
-                  Запчасти: <strong className="font-mono text-[#111111]">{formatCost(partsSum)}</strong>
+                  {[
+                    worksSum > 0 ? { label: "Работы", val: worksSum } : null,
+                    partsSum > 0 ? { label: "Запчасти", val: partsSum } : null,
+                    courierSum > 0 ? { label: "Курьер", val: courierSum } : null,
+                  ]
+                    .filter((b): b is { label: string; val: number } => b !== null)
+                    .map((b, idx) => (
+                      <span key={b.label}>
+                        {idx > 0 && " • "}
+                        {b.label}:{" "}
+                        <strong className="font-mono tabular-nums text-[#111111]">
+                          {formatCost(b.val)}
+                        </strong>
+                      </span>
+                    ))}
                 </span>
                 {splitWorksAndParts && (
-                  <span className="text-[11px] text-[#4a38f5] font-medium">2 операции в ДДС</span>
+                  <span className="text-[11px] text-[#4a38f5] font-medium">
+                    {activeBucketCount} операции в ДДС
+                  </span>
                 )}
               </div>
             )}

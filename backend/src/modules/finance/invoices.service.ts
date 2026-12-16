@@ -39,6 +39,11 @@ import {
   recalculateRepairPaymentStatus,
   type UnbilledItemLine,
 } from "./invoice-allocations.service.js";
+import {
+  isCourierWorkDescription,
+  pickIncomeCategoryByRole,
+  splitRepairPaymentAmounts,
+} from "./repair-payment-split.js";
 
 interface InvoiceRow {
   id: string;
@@ -1853,17 +1858,21 @@ export class InvoicesService {
          ORDER BY created_at ASC`,
         [tenant],
       );
-      const worksCategory = categories.find((c) => /работ|услуг/i.test(c.name)) ?? null;
-      const partsCategory = categories.find((c) => /запчаст|детал|продаж|товар/i.test(c.name)) ?? null;
+      const worksCategory = pickIncomeCategoryByRole(categories, "works");
+      const partsCategory = pickIncomeCategoryByRole(categories, "parts");
+      const courierCategory = pickIncomeCategoryByRole(categories, "courier");
       const defaultIncomeCategory = categories[0] ?? null;
 
       let worksSum = 0;
       let partsSum = 0;
+      let courierSum = 0;
       let otherSum = 0;
 
       for (const it of items) {
         const itemTotal = Number(it.total) || (Number(it.quantity) * Number(it.unit_price)) || 0;
-        if (it.source === "repair_work" || /работ|услуг|ремонт|диагностик/i.test(it.description)) {
+        if (isCourierWorkDescription(it.description)) {
+          courierSum += itemTotal;
+        } else if (it.source === "repair_work" || /работ|услуг|ремонт|диагностик/i.test(it.description)) {
           worksSum += itemTotal;
         } else if (it.source === "repair_part" || /запчаст|детал|товар|расходник/i.test(it.description)) {
           partsSum += itemTotal;
@@ -1872,16 +1881,20 @@ export class InvoicesService {
         }
       }
 
-      if (worksSum > 0 && partsSum === 0) {
-        worksSum += otherSum;
-      } else if (partsSum > 0 && worksSum === 0) {
-        partsSum += otherSum;
-      } else if (worksSum === 0 && partsSum === 0) {
-        if (inv.repair_order_id) {
+      if (otherSum > 0) {
+        if (worksSum > 0 && partsSum === 0 && courierSum === 0) {
+          worksSum += otherSum;
+        } else if (partsSum > 0 && worksSum === 0 && courierSum === 0) {
+          partsSum += otherSum;
+        } else if (courierSum > 0 && worksSum === 0 && partsSum === 0) {
+          courierSum += otherSum;
+        } else if (worksSum === 0 && partsSum === 0 && courierSum === 0 && inv.repair_order_id) {
           worksSum = Number(inv.total);
-        } else {
-          otherSum = Number(inv.total);
         }
+      }
+
+      if (worksSum === 0 && partsSum === 0 && courierSum === 0 && inv.repair_order_id) {
+        worksSum = Number(inv.total);
       }
 
       const counterpartyName = (inv.company_name?.trim() || inv.contact_name?.trim() || "");
@@ -1898,36 +1911,39 @@ export class InvoicesService {
 
       const baseDescription = p.description || `Оплата счёта №${inv.invoice_number}`;
 
-      if (worksSum > 0 && partsSum > 0) {
-        const rawWorks = Math.round(invTotal * (worksSum / (worksSum + partsSum)) * 100) / 100;
-        const rawParts = Math.round((invTotal - rawWorks) * 100) / 100;
+      if (worksSum > 0 || partsSum > 0 || courierSum > 0) {
+        const { effWorks, effParts, effCourier } = splitRepairPaymentAmounts({
+          worksTotal: worksSum,
+          partsTotal: partsSum,
+          courierTotal: courierSum,
+          remainingToCharge: invTotal,
+        });
 
-        txsToInsert.push({
-          amount: rawWorks,
-          categoryId: worksCategory?.id ?? null,
-          categoryName: worksCategory?.name ?? "Оплата выполненных работ",
-          description: baseDescription,
-        });
-        txsToInsert.push({
-          amount: rawParts,
-          categoryId: partsCategory?.id ?? null,
-          categoryName: partsCategory?.name ?? "Продажа запчастей",
-          description: baseDescription,
-        });
-      } else if (worksSum > 0) {
-        txsToInsert.push({
-          amount: invTotal,
-          categoryId: worksCategory?.id ?? defaultIncomeCategory?.id ?? null,
-          categoryName: worksCategory?.name ?? defaultIncomeCategory?.name ?? "Оплата выполненных работ",
-          description: baseDescription,
-        });
-      } else if (partsSum > 0) {
-        txsToInsert.push({
-          amount: invTotal,
-          categoryId: partsCategory?.id ?? defaultIncomeCategory?.id ?? null,
-          categoryName: partsCategory?.name ?? defaultIncomeCategory?.name ?? "Продажа запчастей",
-          description: baseDescription,
-        });
+        if (effWorks > 0) {
+          txsToInsert.push({
+            amount: effWorks,
+            categoryId: worksCategory?.id ?? defaultIncomeCategory?.id ?? null,
+            categoryName: worksCategory?.name ?? defaultIncomeCategory?.name ?? "Оплата выполненных работ",
+            description: baseDescription,
+          });
+        }
+        if (effParts > 0) {
+          txsToInsert.push({
+            amount: effParts,
+            categoryId: partsCategory?.id ?? defaultIncomeCategory?.id ?? null,
+            categoryName: partsCategory?.name ?? defaultIncomeCategory?.name ?? "Продажа запчастей",
+            description: baseDescription,
+          });
+        }
+        if (effCourier > 0) {
+          const targetCourierCat = courierCategory ?? worksCategory ?? defaultIncomeCategory;
+          txsToInsert.push({
+            amount: effCourier,
+            categoryId: targetCourierCat?.id ?? null,
+            categoryName: targetCourierCat?.name ?? "Курьерские услуги",
+            description: baseDescription,
+          });
+        }
       } else {
         txsToInsert.push({
           amount: invTotal,
