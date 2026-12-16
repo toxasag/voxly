@@ -29,6 +29,258 @@ const REAL_LEAD_PAYLOAD_KEYS = [
   "lead_stage", "leadStage",
 ];
 
+export interface SiteWebhookRequestMeta {
+  clientIp?: string;
+  userAgent?: string;
+  referer?: string;
+}
+
+const SITE_UTM_KEYS = [
+  "utm_source",
+  "utm_medium",
+  "utm_campaign",
+  "utm_content",
+  "utm_term",
+  "utm_id",
+] as const;
+
+const SITE_CLICK_KEYS = [
+  "yclid",
+  "gclid",
+  "fbclid",
+  "vkclid",
+  "ttclid",
+  "msclkid",
+  "gbraid",
+  "wbraid",
+  "openstat",
+  "_openstat",
+] as const;
+
+function extractSiteUrlAttribution(urlStr?: string | null): {
+  utmTags: Record<string, string>;
+  clickIds: Record<string, string>;
+} {
+  const utmTags: Record<string, string> = {};
+  const clickIds: Record<string, string> = {};
+  if (!urlStr || typeof urlStr !== "string") return { utmTags, clickIds };
+
+  try {
+    const normalized = /^https?:\/\//i.test(urlStr) ? urlStr : `https://${urlStr}`;
+    const url = new URL(normalized);
+    const paramsList: URLSearchParams[] = [url.searchParams];
+    if (url.hash && url.hash.includes("?")) {
+      paramsList.push(new URLSearchParams(url.hash.substring(url.hash.indexOf("?"))));
+    }
+
+    for (const sp of paramsList) {
+      for (const key of SITE_UTM_KEYS) {
+        if (!utmTags[key]) {
+          const val = sp.get(key) || sp.get(key.toUpperCase());
+          if (val && val.trim()) utmTags[key] = val.trim();
+        }
+      }
+      for (const key of SITE_CLICK_KEYS) {
+        const targetKey = key === "_openstat" ? "openstat" : key;
+        if (!clickIds[targetKey]) {
+          const val = sp.get(key) || sp.get(key.toUpperCase());
+          if (val && val.trim()) clickIds[targetKey] = val.trim();
+        }
+      }
+    }
+  } catch {
+    // ignore malformed URL
+  }
+
+  return { utmTags, clickIds };
+}
+
+function parseSiteUserAgent(ua: string): {
+  os: string;
+  browser: string;
+  deviceType: "desktop" | "mobile" | "tablet";
+} {
+  let os = "Неизвестно";
+  if (/windows/i.test(ua)) os = "Windows";
+  else if (/android/i.test(ua)) os = "Android";
+  else if (/iphone|ipad|ipod/i.test(ua)) os = "iOS";
+  else if (/mac os x|macintosh/i.test(ua)) os = "macOS";
+  else if (/linux/i.test(ua)) os = "Linux";
+
+  let browser = "Неизвестно";
+  if (/yabrowser/i.test(ua)) browser = "Яндекс Браузер";
+  else if (/edg\//i.test(ua)) browser = "Edge";
+  else if (/opr\/|opera/i.test(ua)) browser = "Opera";
+  else if (/chrome|crios/i.test(ua)) browser = "Chrome";
+  else if (/firefox|fxios/i.test(ua)) browser = "Firefox";
+  else if (/safari/i.test(ua)) browser = "Safari";
+
+  let deviceType: "desktop" | "mobile" | "tablet" = "desktop";
+  if (/mobile|iphone|ipod|android.*mobile/i.test(ua)) deviceType = "mobile";
+  else if (/ipad|tablet|android(?!.*mobile)/i.test(ua)) deviceType = "tablet";
+
+  return { os, browser, deviceType };
+}
+
+export interface ParsedWebhookCookies {
+  ymClientId: string;
+  gaClientId: string;
+  yandexuid: string;
+  fbId: string;
+  tmrLvid: string;
+  visitorId: string;
+  utmTags: Record<string, string>;
+  clickIds: Record<string, string>;
+}
+
+function safeDecodeCookieValue(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function normalizeGaClientId(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const match = trimmed.match(/^GA\d+\.\d+\.(.+)$/i);
+  return (match?.[1] || trimmed).trim();
+}
+
+function extractGclCookieClickId(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const parts = trimmed.split(".");
+  if (parts.length >= 3 && parts[0]?.toUpperCase() === "GCL") {
+    return parts.slice(2).join(".").trim();
+  }
+  return "";
+}
+
+function isSameSiteHost(urlA?: string | null, urlB?: string | null): boolean {
+  if (!urlA || !urlB) return false;
+  try {
+    const a = new URL(/^https?:\/\//i.test(urlA) ? urlA : `https://${urlA}`);
+    const b = new URL(/^https?:\/\//i.test(urlB) ? urlB : `https://${urlB}`);
+    return (
+      a.hostname.replace(/^www\./i, "").toLowerCase() ===
+      b.hostname.replace(/^www\./i, "").toLowerCase()
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Разбирает строку cookie (например, поле `COOKIES` из вебхука Tilda) и извлекает
+ * идентификаторы счётчиков, visitor_id виджета GetVoxly, а также UTM/ClickID.
+ */
+export function parseWebhookCookies(rawCookieStr?: string | null): ParsedWebhookCookies {
+  const result: ParsedWebhookCookies = {
+    ymClientId: "",
+    gaClientId: "",
+    yandexuid: "",
+    fbId: "",
+    tmrLvid: "",
+    visitorId: "",
+    utmTags: {},
+    clickIds: {},
+  };
+  if (!rawCookieStr || typeof rawCookieStr !== "string") return result;
+
+  let fbp = "";
+  let fbc = "";
+  let gclAwId = "";
+  let gclGbId = "";
+
+  for (const part of rawCookieStr.split(";")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eqIdx = trimmed.indexOf("=");
+    if (eqIdx <= 0) continue;
+
+    const name = trimmed.slice(0, eqIdx).trim();
+    const val = safeDecodeCookieValue(trimmed.slice(eqIdx + 1).trim());
+    if (!val) continue;
+
+    if (name === "_ym_uid" && !result.ymClientId) {
+      result.ymClientId = val;
+    } else if (name === "_ga" && !result.gaClientId) {
+      result.gaClientId = normalizeGaClientId(val);
+    } else if (name === "yandexuid" && !result.yandexuid) {
+      result.yandexuid = val;
+    } else if (name === "_fbp" && !fbp) {
+      fbp = val;
+    } else if (name === "_fbc" && !fbc) {
+      fbc = val;
+    } else if (name === "_gcl_aw" && !gclAwId) {
+      gclAwId = extractGclCookieClickId(val);
+    } else if (name === "_gcl_gb" && !gclGbId) {
+      gclGbId = extractGclCookieClickId(val);
+    } else if (name === "tmr_lvid" && !result.tmrLvid) {
+      result.tmrLvid = val;
+    } else if (
+      (name.startsWith("getvoxly_vid_") || name === "getvoxly_visitor_id") &&
+      !result.visitorId
+    ) {
+      result.visitorId = val;
+    } else if (name === "getvoxly_utm") {
+      try {
+        const parsed = JSON.parse(val) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+            if (typeof v === "string" && v.trim() && !result.utmTags[k]) {
+              result.utmTags[k] = v.trim();
+            }
+          }
+        }
+      } catch {
+        // ignore invalid JSON cookie
+      }
+    } else if (name === "getvoxly_clicks") {
+      try {
+        const parsed = JSON.parse(val) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+            if (typeof v === "string" && v.trim()) {
+              const normKey = k === "_openstat" ? "openstat" : k;
+              if (!result.clickIds[normKey]) result.clickIds[normKey] = v.trim();
+            }
+          }
+        }
+      } catch {
+        // ignore invalid JSON cookie
+      }
+    } else if (name === "TILDAUTM") {
+      for (const seg of val.split("|||")) {
+        const segIdx = seg.indexOf("=");
+        if (segIdx <= 0) continue;
+        const k = seg.slice(0, segIdx).trim();
+        const v = safeDecodeCookieValue(seg.slice(segIdx + 1).trim());
+        if (!v) continue;
+        const lower = k.toLowerCase();
+        if ((SITE_UTM_KEYS as readonly string[]).includes(lower) && !result.utmTags[lower]) {
+          result.utmTags[lower] = v;
+        } else if ((SITE_CLICK_KEYS as readonly string[]).includes(lower)) {
+          const normKey = lower === "_openstat" ? "openstat" : lower;
+          if (!result.clickIds[normKey]) result.clickIds[normKey] = v;
+        }
+      }
+    }
+  }
+
+  if (gclAwId && !result.clickIds.gclid) {
+    result.clickIds.gclid = gclAwId;
+  }
+  if (gclGbId && !result.clickIds.gbraid) {
+    result.clickIds.gbraid = gclGbId;
+  }
+
+  result.fbId = fbp || fbc;
+  return result;
+}
+
 function nonEmptyString(val: unknown): string {
   return typeof val === "string" ? val.trim() : typeof val === "number" ? String(val) : "";
 }
@@ -323,6 +575,7 @@ export class SitesService {
   async processWebhook(
     token: string,
     rawPayload: Record<string, unknown>,
+    requestMeta?: SiteWebhookRequestMeta,
   ): Promise<{ status: "ok"; message?: string; deal_id?: string; contact_id?: string; is_test?: boolean; deduplicated?: boolean }> {
     // 1. Проверка существования и активности сайта по токену (в platform scope до RLS-транзакции)
     const site = await runWithPlatformScope(() =>
@@ -347,7 +600,8 @@ export class SitesService {
     const leadStage = normalizeLeadStage(rawPayload);
     const idempotencyKey = extractIdempotencyKey(rawPayload);
     const leadSessionId = nonEmptyString(rawPayload.lead_session_id ?? rawPayload.leadSessionId) || null;
-    const rawVisitorId = nonEmptyString(rawPayload.visitor_id ?? rawPayload.visitorId) || null;
+    const cookieData = parseWebhookCookies(nonEmptyString(rawPayload.COOKIES ?? rawPayload.cookies));
+    const rawVisitorId = nonEmptyString(rawPayload.visitor_id ?? rawPayload.visitorId) || cookieData.visitorId || null;
 
     // 2. Выполнение логики в RLS-контексте владельца сайта
     const txOutcome = await withTenant(site.tenant_id, async (tx) => {
@@ -429,33 +683,156 @@ export class SitesService {
         rawPayload["форма"] ||
         "") as string;
 
-      // Извлечение UTM-меток
-      const utmSource = (rawPayload.utm_source || rawPayload.utmSource || "") as string;
-      const utmMedium = (rawPayload.utm_medium || rawPayload.utmMedium || "") as string;
-      const utmCampaign = (rawPayload.utm_campaign || rawPayload.utmCampaign || "") as string;
-      const utmContent = (rawPayload.utm_content || rawPayload.utmContent || "") as string;
-      const utmTerm = (rawPayload.utm_term || rawPayload.utmTerm || "") as string;
+      // Извлечение URL страницы, точки входа и реферера (для Tilda same-domain Referer — это URL страницы формы)
+      const explicitPageUrl = nonEmptyString(
+        rawPayload.page_url ?? rawPayload.pageUrl ?? rawPayload.url ?? rawPayload.landing_page_url,
+      );
+      const landingPageUrl = nonEmptyString(rawPayload.landing_page_url ?? rawPayload.landingPageUrl);
+      const payloadReferrer = nonEmptyString(rawPayload.referrer ?? rawPayload.referer);
+      const httpReferer = nonEmptyString(requestMeta?.referer);
+      const sameSiteHttpReferer = Boolean(
+        !explicitPageUrl && httpReferer && site.site_url && isSameSiteHost(httpReferer, site.site_url),
+      );
 
-      // Извлечение идентификаторов счетчиков аналитики
-      const ymClientId = (rawPayload.ym_client_id ||
-        rawPayload.ymClientId ||
-        rawPayload._ym_uid ||
-        rawPayload.yandex_client_id ||
-        "") as string;
-      const gaClientId = (rawPayload.ga_client_id ||
-        rawPayload.gaClientId ||
-        rawPayload._ga ||
-        rawPayload.google_client_id ||
-        "") as string;
+      let pageUrl = sameSiteHttpReferer ? httpReferer : explicitPageUrl || site.site_url || "";
+      const rawReferrer = sameSiteHttpReferer
+        ? (payloadReferrer && !isSameSiteHost(payloadReferrer, site.site_url) ? payloadReferrer : "")
+        : payloadReferrer || httpReferer;
+      let referrer = rawReferrer && rawReferrer !== pageUrl ? rawReferrer : "";
 
-      // Извлечение URL страницы и реферера
-      const pageUrl = (rawPayload.page_url ||
-        rawPayload.pageUrl ||
-        rawPayload.url ||
-        rawPayload.referer ||
-        rawPayload.referrer ||
-        site.site_url ||
-        "") as string;
+      // Извлечение UTM-меток и ClickID (COOKIES -> landing_page_url -> page_url -> плоские поля payload)
+      const fromLanding = extractSiteUrlAttribution(landingPageUrl);
+      const fromPage = extractSiteUrlAttribution(pageUrl);
+
+      const utmTags: Record<string, string> = {
+        ...cookieData.utmTags,
+        ...fromLanding.utmTags,
+        ...fromPage.utmTags,
+      };
+      const payloadUtmPairs: Array<[string, unknown]> = [
+        ["utm_source", rawPayload.utm_source ?? rawPayload.utmSource],
+        ["utm_medium", rawPayload.utm_medium ?? rawPayload.utmMedium],
+        ["utm_campaign", rawPayload.utm_campaign ?? rawPayload.utmCampaign],
+        ["utm_content", rawPayload.utm_content ?? rawPayload.utmContent],
+        ["utm_term", rawPayload.utm_term ?? rawPayload.utmTerm],
+        ["utm_id", rawPayload.utm_id ?? rawPayload.utmId],
+      ];
+      for (const [key, rawVal] of payloadUtmPairs) {
+        const val = nonEmptyString(rawVal);
+        if (val) utmTags[key] = val;
+      }
+
+      const clickIds: Record<string, string> = {
+        ...cookieData.clickIds,
+        ...fromLanding.clickIds,
+        ...fromPage.clickIds,
+      };
+      for (const key of SITE_CLICK_KEYS) {
+        const val = nonEmptyString(rawPayload[key]);
+        if (val) {
+          clickIds[key === "_openstat" ? "openstat" : key] = val;
+        }
+      }
+
+      // Извлечение идентификаторов счетчиков аналитики (payload -> COOKIES)
+      const ymClientId =
+        nonEmptyString(
+          rawPayload.ym_client_id ?? rawPayload.ymClientId ?? rawPayload._ym_uid ?? rawPayload.yandex_client_id,
+        ) || cookieData.ymClientId;
+      const rawGaId = nonEmptyString(
+        rawPayload.ga_client_id ?? rawPayload.gaClientId ?? rawPayload._ga ?? rawPayload.google_client_id,
+      );
+      const gaClientId = (rawGaId ? normalizeGaClientId(rawGaId) : "") || cookieData.gaClientId;
+      const yandexuid = nonEmptyString(rawPayload.yandexuid ?? rawPayload.yandex_uid) || cookieData.yandexuid;
+      const fbId = nonEmptyString(rawPayload.fb_id ?? rawPayload._fbp ?? rawPayload._fbc) || cookieData.fbId;
+      const tmrLvid = nonEmptyString(rawPayload.tmr_lvid) || cookieData.tmrLvid;
+
+      // Обогащение гео, экрана, визитов и рекламных меток из последнего визита виджета (через tx.query, не меняя порядок tx.queryOne)
+      let widgetGeo: Record<string, unknown> | null = null;
+      let widgetScreen = "";
+      let widgetVisitCount: number | undefined;
+      const visitorCandidates = [
+        rawVisitorId,
+        ymClientId ? `ym_${ymClientId}` : null,
+        ymClientId || null,
+      ].filter((v): v is string => Boolean(v));
+
+      if (visitorCandidates.length > 0) {
+        try {
+          const visitRows = await tx.query<{ metadata: Record<string, unknown> | null }>(
+            `SELECT metadata FROM widget_analytics_events
+             WHERE tenant_id = $1 AND event_type = 'VISIT' AND visitor_id = ANY($2::text[])
+             ORDER BY created_at DESC
+             LIMIT 1`,
+            [site.tenant_id, visitorCandidates],
+          );
+          const visitMeta = visitRows[0]?.metadata;
+          if (visitMeta && typeof visitMeta === "object") {
+            if (visitMeta.geo && typeof visitMeta.geo === "object") {
+              widgetGeo = visitMeta.geo as Record<string, unknown>;
+            }
+            if (typeof visitMeta.screen === "string" && visitMeta.screen.trim()) {
+              widgetScreen = visitMeta.screen.trim();
+            }
+            if (typeof visitMeta.visitCount === "number" && Number.isFinite(visitMeta.visitCount)) {
+              widgetVisitCount = visitMeta.visitCount;
+            }
+            if (typeof visitMeta.pageUrl === "string" && visitMeta.pageUrl.trim()) {
+              const visitPageAttr = extractSiteUrlAttribution(visitMeta.pageUrl);
+              for (const [k, v] of Object.entries(visitPageAttr.utmTags)) {
+                if (!utmTags[k]) utmTags[k] = v;
+              }
+              for (const [k, v] of Object.entries(visitPageAttr.clickIds)) {
+                if (!clickIds[k]) clickIds[k] = v;
+              }
+              if (!explicitPageUrl && !sameSiteHttpReferer) {
+                pageUrl = visitMeta.pageUrl.trim();
+                if (referrer === pageUrl) referrer = "";
+              }
+            }
+            if (visitMeta.utm && typeof visitMeta.utm === "object") {
+              for (const [k, v] of Object.entries(visitMeta.utm as Record<string, unknown>)) {
+                if (typeof v === "string" && v.trim() && !utmTags[k]) {
+                  utmTags[k] = v.trim();
+                }
+              }
+            }
+            if (visitMeta.clickIds && typeof visitMeta.clickIds === "object") {
+              for (const [k, v] of Object.entries(visitMeta.clickIds as Record<string, unknown>)) {
+                if (typeof v === "string" && v.trim() && !clickIds[k]) {
+                  clickIds[k] = v.trim();
+                }
+              }
+            }
+          }
+        } catch {
+          // non-blocking enrichment
+        }
+      }
+
+      const utmSource = utmTags.utm_source || "";
+      const utmMedium = utmTags.utm_medium || "";
+      const utmCampaign = utmTags.utm_campaign || "";
+      const utmContent = utmTags.utm_content || "";
+      const utmTerm = utmTags.utm_term || "";
+
+      const parsedUa = requestMeta?.userAgent ? parseSiteUserAgent(requestMeta.userAgent) : null;
+      const widgetGeoIp =
+        widgetGeo && typeof widgetGeo.ip === "string" && widgetGeo.ip.trim() ? widgetGeo.ip.trim() : "";
+      const effectiveIp = widgetGeoIp || requestMeta?.clientIp || "";
+      const widgetTimezone =
+        widgetGeo && typeof widgetGeo.timezone === "string" && widgetGeo.timezone.trim()
+          ? widgetGeo.timezone.trim()
+          : "";
+      const deviceInfo: Record<string, unknown> = {
+        ...(parsedUa ? { os: parsedUa.os, browser: parsedUa.browser, deviceType: parsedUa.deviceType } : {}),
+        ...(effectiveIp ? { ip: effectiveIp } : {}),
+        ...(widgetScreen ? { screen: widgetScreen } : {}),
+        ...(widgetTimezone ? { timezone: widgetTimezone } : {}),
+      };
+      const hasDeviceInfo = Object.keys(deviceInfo).length > 0;
+      const hasUtmTags = Object.keys(utmTags).length > 0;
+      const hasClickIds = Object.keys(clickIds).length > 0;
 
       // Сумма платежа / заказа, если форма платёжная
       const rawAmount = rawPayload.amount || rawPayload.sum || rawPayload.payment_amount;
@@ -585,6 +962,8 @@ export class SitesService {
         parsedLastName = parts.slice(1).join(" ");
       }
 
+      let pendingContactUpdate: { sql: string; params: SqlParam[] } | null = null;
+
       if (existingContact) {
         // Обогащаем недостающие поля контакта (телефон, email, имя вместо заглушки, метки веб-аналитики)
         const updates: string[] = [];
@@ -613,17 +992,37 @@ export class SitesService {
         const currentCf = existingContact.custom_fields ?? {};
         if (ymClientId && !currentCf.ym_uid) analyticsPatch.ym_uid = ymClientId;
         if (gaClientId && !currentCf.ga_id) analyticsPatch.ga_id = gaClientId;
+        if (yandexuid && !currentCf.yandexuid) analyticsPatch.yandexuid = yandexuid;
+        if (fbId && !currentCf.fb_id) analyticsPatch.fb_id = fbId;
+        if (tmrLvid && !currentCf.tmr_lvid) analyticsPatch.tmr_lvid = tmrLvid;
         if (rawVisitorId && !currentCf.webchat_visitor_id) analyticsPatch.webchat_visitor_id = rawVisitorId;
+        if (pageUrl && !currentCf.page_url) analyticsPatch.page_url = pageUrl;
+        if (referrer && !currentCf.referrer) analyticsPatch.referrer = referrer;
+        if (widgetVisitCount !== undefined && !currentCf.visit_count) analyticsPatch.visit_count = widgetVisitCount;
+        if (
+          hasUtmTags &&
+          (!currentCf.utm_tags || Object.keys(currentCf.utm_tags as Record<string, unknown>).length === 0)
+        ) {
+          analyticsPatch.utm_tags = utmTags;
+        }
+        if (
+          hasClickIds &&
+          (!currentCf.click_ids || Object.keys(currentCf.click_ids as Record<string, unknown>).length === 0)
+        ) {
+          analyticsPatch.click_ids = clickIds;
+        }
+        if (widgetGeo && !currentCf.geo) analyticsPatch.geo = widgetGeo;
+        if (hasDeviceInfo && !currentCf.device_info) analyticsPatch.device_info = deviceInfo;
         if (Object.keys(analyticsPatch).length > 0) {
           params.push(JSON.stringify(analyticsPatch));
           updates.push(`custom_fields = COALESCE(custom_fields, '{}'::jsonb) || $${params.length}::jsonb`);
         }
 
         if (updates.length > 0) {
-          await tx.query(
-            `UPDATE contacts SET ${updates.join(", ")}, updated_at = now() WHERE tenant_id = $1 AND id = $2`,
+          pendingContactUpdate = {
+            sql: `UPDATE contacts SET ${updates.join(", ")}, updated_at = now() WHERE tenant_id = $1 AND id = $2`,
             params,
-          );
+          };
         }
       } else {
         // Создание нового контакта
@@ -649,14 +1048,35 @@ export class SitesService {
           utm_campaign: utmCampaign || null,
           utm_content: utmContent || null,
           utm_term: utmTerm || null,
+          yclid: clickIds.yclid || null,
+          gclid: clickIds.gclid || null,
+          fbclid: clickIds.fbclid || null,
+          vkclid: clickIds.vkclid || null,
+          gbraid: clickIds.gbraid || null,
+          wbraid: clickIds.wbraid || null,
           ym_client_id: ymClientId || null,
           ga_client_id: gaClientId || null,
+          yandexuid: yandexuid || null,
           page_url: pageUrl || null,
+          referrer: referrer || null,
+          ...(hasUtmTags ? { utm: utmTags } : {}),
+          ...(hasClickIds ? { clickIds } : {}),
+          ...(widgetGeo ? { geo: widgetGeo } : {}),
         };
 
         const contactCustomFields: Record<string, unknown> = {};
         if (ymClientId) contactCustomFields.ym_uid = ymClientId;
         if (gaClientId) contactCustomFields.ga_id = gaClientId;
+        if (yandexuid) contactCustomFields.yandexuid = yandexuid;
+        if (fbId) contactCustomFields.fb_id = fbId;
+        if (tmrLvid) contactCustomFields.tmr_lvid = tmrLvid;
+        if (pageUrl) contactCustomFields.page_url = pageUrl;
+        if (referrer) contactCustomFields.referrer = referrer;
+        if (widgetVisitCount !== undefined) contactCustomFields.visit_count = widgetVisitCount;
+        if (hasUtmTags) contactCustomFields.utm_tags = utmTags;
+        if (hasClickIds) contactCustomFields.click_ids = clickIds;
+        if (widgetGeo) contactCustomFields.geo = widgetGeo;
+        if (hasDeviceInfo) contactCustomFields.device_info = deviceInfo;
         if (rawVisitorId) {
           contactCustomFields.webchat_visitor_id = rawVisitorId;
           contactCustomFields.visitor_ids = [rawVisitorId];
@@ -670,13 +1090,13 @@ export class SitesService {
           [
             site.tenant_id,
             firstName,
-            lastName || null,
-            canonicalPhone || null,
+            lastName || "",
+            canonicalPhone || "",
             canonicalEmail || null,
             "web_form",
             JSON.stringify(contactCustomFields),
             JSON.stringify(sourceMetadata),
-            rawComment ? `Комментарий: ${rawComment}` : null,
+            rawComment ? `Комментарий: ${rawComment}` : "",
             systemUserId,
           ],
         );
@@ -744,11 +1164,15 @@ export class SitesService {
         "email", "Email", "e-mail", "E-mail", "mail", "Почта", "почта",
         "comment", "COMMENT", "comments", "message", "msg", "Комментарий", "комментарий", "Сообщение",
         "formname", "form_name", "formid", "form_id", "Форма", "форма",
-        "utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term",
-        "utmSource", "utmMedium", "utmCampaign", "utmContent", "utmTerm",
-        "ym_client_id", "ymClientId", "_ym_uid", "yandex_client_id",
+        "utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term", "utm_id",
+        "utmSource", "utmMedium", "utmCampaign", "utmContent", "utmTerm", "utmId",
+        "yclid", "gclid", "fbclid", "vkclid", "ttclid", "msclkid", "gbraid", "wbraid", "openstat", "_openstat",
+        "ym_client_id", "ymClientId", "_ym_uid", "yandex_client_id", "yandexuid", "yandex_uid",
         "ga_client_id", "gaClientId", "_ga", "google_client_id",
-        "page_url", "pageUrl", "url", "referer", "referrer",
+        "fb_id", "_fbp", "_fbc", "tmr_lvid",
+        "page_url", "pageUrl", "url", "landing_page_url", "landingPageUrl", "referer", "referrer",
+        "visitor_id", "visitorId",
+        "COOKIES", "cookies", "tranid", "tildauid",
         "test", "amount", "sum", "payment_amount",
       ]);
 
@@ -777,6 +1201,17 @@ export class SitesService {
       if (idempotencyKey) extraFields.idempotency_key = idempotencyKey;
       if (ymClientId) extraFields.ym_uid = ymClientId;
       if (gaClientId) extraFields.ga_id = gaClientId;
+      if (yandexuid) extraFields.yandexuid = yandexuid;
+      if (fbId) extraFields.fb_id = fbId;
+      if (tmrLvid) extraFields.tmr_lvid = tmrLvid;
+      if (rawVisitorId) extraFields.webchat_visitor_id = rawVisitorId;
+      if (pageUrl) extraFields.page_url = pageUrl;
+      if (referrer) extraFields.referrer = referrer;
+      if (widgetVisitCount !== undefined) extraFields.visit_count = widgetVisitCount;
+      if (hasUtmTags) extraFields.utm_tags = utmTags;
+      if (hasClickIds) extraFields.click_ids = clickIds;
+      if (widgetGeo) extraFields.geo = widgetGeo;
+      if (hasDeviceInfo) extraFields.device_info = deviceInfo;
 
       const dealSourceMetadata = {
         channel: "site",
@@ -789,9 +1224,20 @@ export class SitesService {
         utm_campaign: utmCampaign || null,
         utm_content: utmContent || null,
         utm_term: utmTerm || null,
+        yclid: clickIds.yclid || null,
+        gclid: clickIds.gclid || null,
+        fbclid: clickIds.fbclid || null,
+        vkclid: clickIds.vkclid || null,
+        gbraid: clickIds.gbraid || null,
+        wbraid: clickIds.wbraid || null,
         ym_client_id: ymClientId || null,
         ga_client_id: gaClientId || null,
+        yandexuid: yandexuid || null,
         page_url: pageUrl || null,
+        referrer: referrer || null,
+        ...(hasUtmTags ? { utm: utmTags } : {}),
+        ...(hasClickIds ? { clickIds } : {}),
+        ...(widgetGeo ? { geo: widgetGeo } : {}),
         form_data: rawPayload,
       };
 
@@ -851,6 +1297,10 @@ export class SitesService {
             }
           }
         }
+      }
+
+      if (pendingContactUpdate) {
+        await tx.query(pendingContactUpdate.sql, pendingContactUpdate.params);
       }
 
       if (!deal && contactId) {

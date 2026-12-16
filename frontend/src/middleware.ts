@@ -199,5 +199,5 @@ export const config = {
    * sign-in form both need to know which portal they belong to), and /login now
    * needs the signed-in check that breaks the loop.
    */
-  matcher: ["/((?!_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico)$).*)"],
+  matcher: ["/((?!_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico|mp4|webm)$).*)"],
 };

@@ -2,6 +2,40 @@ import type { IConversionProvider } from "../conversion-provider.interface.js";
 import type { ConversionEventPayload, ConversionResult } from "../analytics.types.js";
 
 /**
+ * Вычисляет корректный Unix timestamp (в секундах) для офлайн-конверсии Яндекс.Метрики:
+ * не в будущем (запас 2 с от дрифта часов) и не раньше времени рождения ClientId (_ym_uid).
+ */
+export function resolveOfflineConversionTimestamp(params: {
+  createdAt?: string | Date | null;
+  idType: "CLIENT_ID" | "YCLID";
+  idValue: string;
+  nowSeconds?: number;
+}): number {
+  const nowSec = params.nowSeconds ?? Math.floor(Date.now() / 1000);
+  const maxAllowed = nowSec - 2;
+
+  let timestampSeconds = maxAllowed;
+  if (params.createdAt) {
+    const parsedTime = Math.floor(new Date(params.createdAt).getTime() / 1000);
+    if (!Number.isNaN(parsedTime) && Number.isFinite(parsedTime)) {
+      timestampSeconds = Math.min(parsedTime, maxAllowed);
+    }
+  }
+
+  if (params.idType === "CLIENT_ID" && /^\d{10}/.test(params.idValue)) {
+    const birthTs = Number(params.idValue.slice(0, 10));
+    if (birthTs >= 1_400_000_000 && birthTs <= nowSec) {
+      const minAfterVisit = Math.min(nowSec, birthTs + 1);
+      if (timestampSeconds < minAfterVisit) {
+        timestampSeconds = minAfterVisit;
+      }
+    }
+  }
+
+  return timestampSeconds;
+}
+
+/**
  * Провайдер серверных конверсий Яндекс.Метрики.
  * Поддерживает:
  * 1. Проверку подключения и прав доступа к счётчику через Yandex Metrika Management API v1.
@@ -260,8 +294,16 @@ export class YandexConversionProvider implements IConversionProvider {
       target = "lead";
     } else if (rawTarget === "Chat") {
       target = "chat";
-    } else {
+    } else if (
+      rawTarget === "Telegram" ||
+      rawTarget === "WhatsApp" ||
+      rawTarget === "VK" ||
+      rawTarget === "MAX"
+    ) {
       target = rawTarget.toLowerCase();
+    } else {
+      // Кастомные имена целей из channelGoals/stageEvents сохраняют точный регистр
+      target = rawTarget;
     }
 
     // Определение типа идентификатора: ClientId или Yclid
@@ -286,14 +328,11 @@ export class YandexConversionProvider implements IConversionProvider {
     const price = Math.round((payload.budget || 0) * 100) / 100;
     const currency = (payload.currency || "RUB").toUpperCase();
 
-    // Безопасный таймстамп строго в прошлом с запасом на дрифт серверного времени
-    let timestampSeconds = Math.floor(Date.now() / 1000) - 60;
-    if (payload.createdAt) {
-      const parsedTime = Math.floor(new Date(payload.createdAt).getTime() / 1000);
-      if (!isNaN(parsedTime) && parsedTime < timestampSeconds) {
-        timestampSeconds = parsedTime;
-      }
-    }
+    const timestampSeconds = resolveOfflineConversionTimestamp({
+      createdAt: payload.createdAt,
+      idType,
+      idValue,
+    });
 
     if (!oauthToken) {
       return {

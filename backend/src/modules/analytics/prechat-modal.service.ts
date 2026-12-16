@@ -1,5 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { query, queryOne } from "../../db/client.js";
+import { normalizeMaxUrl } from "../channels/channel-links.service.js";
+import { encodeZeroWidth, generateZwToken, stripZeroWidth } from "./zero-width.utils.js";
 import type {
   PreChatABMode,
   PreChatABStatsDTO,
@@ -11,6 +13,16 @@ import type {
 } from "./analytics.types.js";
 
 const SAFE_ALPHABET = "23456789abcdefghkmnpqrstuvwxyz";
+
+function normalizePrechatPhone(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  let digits = raw.replace(/\D/g, "");
+  if (digits.length === 11 && digits.startsWith("8")) {
+    digits = `7${digits.slice(1)}`;
+  }
+  if (digits.length < 10) return null;
+  return digits.slice(-15);
+}
 
 export class PreChatModalService {
   /**
@@ -63,8 +75,10 @@ export class PreChatModalService {
     }
 
     // Если запись ещё не создана, возвращаем значения по умолчанию и инспектируем каналы
-    const channels = await query<{ channel: string; credentials: Record<string, unknown> }>(
-      `SELECT channel, credentials FROM channel_accounts WHERE tenant_id = $1 AND status = 'active' AND deleted_at IS NULL`,
+    const channels = await query<{ channel: string; external_id: string; credentials: Record<string, unknown> }>(
+      `SELECT channel, external_id, credentials
+       FROM channel_accounts
+       WHERE tenant_id = $1 AND status = 'connected' AND deleted_at IS NULL`,
       [tenantId],
     );
 
@@ -72,15 +86,24 @@ export class PreChatModalService {
     let defaultWaPhone: string | null = null;
 
     for (const ch of channels) {
-      if (ch.channel === "telegram" && ch.credentials) {
-        if (typeof ch.credentials.telegramBot === "string") {
-          defaultTgUser = ch.credentials.telegramBot.replace(/^@/, "");
-        } else if (typeof ch.credentials.username === "string") {
-          defaultTgUser = ch.credentials.username.replace(/^@/, "");
+      if ((ch.channel === "telegram" || ch.channel === "telegram_bot") && ch.credentials) {
+        if (typeof ch.credentials.telegramBot === "string" && ch.credentials.telegramBot.trim()) {
+          defaultTgUser = ch.credentials.telegramBot.replace(/^@/, "").trim();
+        } else if (typeof ch.credentials.username === "string" && ch.credentials.username.trim()) {
+          defaultTgUser = ch.credentials.username.replace(/^@/, "").trim();
+        } else if (ch.external_id && !/^\d+$/.test(ch.external_id.replace(/^@/, ""))) {
+          defaultTgUser = ch.external_id.replace(/^@/, "").trim();
         }
       } else if (ch.channel === "whatsapp" && ch.credentials) {
-        if (typeof ch.credentials.whatsappNumber === "string") {
-          defaultWaPhone = ch.credentials.whatsappNumber.replace(/\D/g, "");
+        const cand =
+          (typeof ch.credentials.whatsappPhone === "string" && ch.credentials.whatsappPhone) ||
+          (typeof ch.credentials.whatsappNumber === "string" && ch.credentials.whatsappNumber) ||
+          (typeof ch.credentials.phone === "string" && ch.credentials.phone) ||
+          ch.external_id ||
+          "";
+        const digits = cand.replace(/\D/g, "");
+        if (digits.length >= 10) {
+          defaultWaPhone = digits;
         }
       }
     }
@@ -162,80 +185,181 @@ export class PreChatModalService {
     const leadCode = this.generateLeadCode();
     const rawToken = randomBytes(8).toString("hex");
     const sessionToken = payload.sessionId?.startsWith("ref_")
-      ? payload.sessionId
+      ? payload.sessionId.slice(0, 64)
       : `ref_${rawToken}`;
+    const zwToken =
+      payload.zwToken && /^[0-9a-f]{4,8}$/i.test(payload.zwToken.trim())
+        ? payload.zwToken.trim().toLowerCase()
+        : generateZwToken();
 
     const rawName = (payload.name || "").trim();
     const visitorName = rawName || "Посетитель";
+    const normalizedPhone = normalizePrechatPhone(payload.phone);
 
-    // Формируем текст первого сообщения по шаблону
-    let template = config.greetingTemplate || "Здравствуйте! Меня зовут {name}. (код: {code})";
-    let messageText = template.replace(/\{name\}/g, visitorName).replace(/\{code\}/g, leadCode);
-
-    if (payload.customNote && payload.customNote.trim()) {
-      messageText += ` Вопрос: ${payload.customNote.trim()}`;
+    // Если клиент ввёл сообщение в окне пред-чата — используем его напрямую;
+    // иначе fallback к аккуратному приветствию без технического кода (он пойдёт в Zero-Width).
+    const explicitMessage = stripZeroWidth((payload.message || payload.customNote || "").trim());
+    let messageText = explicitMessage;
+    if (!messageText) {
+      const template = config.greetingTemplate || "Здравствуйте! Меня зовут {name}.";
+      messageText = template
+        .replace(/\{name\}/g, visitorName)
+        .replace(/\s*\(код:\s*\{code\}\)/gi, "")
+        .replace(/\{code\}/g, "")
+        .trim();
     }
 
-    // Разрешаем юзернейм Telegram или телефон WhatsApp
-    let tgUsername = config.telegramUsername || "GetVoxlybot";
-    let waPhone = config.whatsappNumber ? config.whatsappNumber.replace(/\D/g, "") : "79991234567";
+    // Разрешаем юзернейм Telegram, номер WhatsApp или ссылку MAX из webchat/связанного аккаунта
+    let tgUsername = config.telegramUsername || "";
+    let tgIsBot = Boolean(tgUsername && /bot$/i.test(tgUsername));
+    let waPhone = config.whatsappNumber ? config.whatsappNumber.replace(/\D/g, "") : "";
+    let maxUrl = "";
+    let maxIsBot = false;
 
-    if (payload.channelAccountId) {
-      const channel = await queryOne<{ credentials: Record<string, unknown> }>(
-        `SELECT credentials FROM channel_accounts WHERE id = $1 AND tenant_id = $2`,
-        [payload.channelAccountId, tenantId],
+    const lookupChannelId = payload.targetAccountId || payload.channelAccountId;
+    if (lookupChannelId) {
+      const channel = await queryOne<{ channel: string; external_id: string; credentials: Record<string, unknown> }>(
+        `SELECT channel, external_id, credentials
+         FROM channel_accounts
+         WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL`,
+        [lookupChannelId, tenantId],
       );
-      if (channel?.credentials) {
-        if (typeof channel.credentials.telegramBot === "string") {
-          tgUsername = channel.credentials.telegramBot.replace(/^@/, "");
-        } else if (typeof channel.credentials.username === "string") {
-          tgUsername = channel.credentials.username.replace(/^@/, "");
-        }
-        if (typeof channel.credentials.whatsappNumber === "string") {
-          waPhone = channel.credentials.whatsappNumber.replace(/\D/g, "");
+      if (channel) {
+        const creds = channel.credentials ?? {};
+        if (channel.channel === "telegram_bot") {
+          tgIsBot = true;
+          const cand =
+            (typeof creds.username === "string" && creds.username) ||
+            (typeof creds.telegramBot === "string" && creds.telegramBot) ||
+            channel.external_id;
+          if (cand) tgUsername = cand.replace(/^https?:\/\/t\.me\//, "").replace(/^@/, "").trim();
+        } else if (channel.channel === "telegram") {
+          tgIsBot = false;
+          const cand =
+            (typeof creds.username === "string" && creds.username) ||
+            channel.external_id;
+          if (cand && !/^\d+$/.test(cand.replace(/^@/, ""))) {
+            tgUsername = cand.replace(/^https?:\/\/t\.me\//, "").replace(/^@/, "").trim();
+          }
+        } else if (channel.channel === "whatsapp") {
+          const cand =
+            (typeof creds.phone === "string" && creds.phone) ||
+            (typeof creds.ownerJid === "string" && creds.ownerJid) ||
+            channel.external_id;
+          if (cand && cand.replace(/\D/g, "").length >= 10) {
+            waPhone = cand.replace(/\D/g, "");
+          }
+        } else if (channel.channel === "max" || channel.channel === "max_bot") {
+          maxIsBot = channel.channel === "max_bot";
+          const cand = typeof creds.maxLink === "string" ? creds.maxLink : channel.external_id;
+          const norm = normalizeMaxUrl(cand);
+          if (norm) maxUrl = norm;
+        } else if (channel.channel === "webchat") {
+          if (typeof creds.telegramBot === "string" && creds.telegramBot.trim()) {
+            tgUsername = creds.telegramBot.replace(/^https?:\/\/t\.me\//, "").replace(/^@/, "").trim();
+            tgIsBot = /bot$/i.test(tgUsername);
+          } else if (typeof creds.username === "string" && creds.username.trim()) {
+            tgUsername = creds.username.replace(/^https?:\/\/t\.me\//, "").replace(/^@/, "").trim();
+          }
+          const rawWa =
+            (typeof creds.whatsappPhone === "string" && creds.whatsappPhone) ||
+            (typeof creds.whatsappNumber === "string" && creds.whatsappNumber) ||
+            "";
+          if (rawWa.replace(/\D/g, "").length >= 10) {
+            waPhone = rawWa.replace(/\D/g, "");
+          }
+          if (typeof creds.maxLink === "string" && creds.maxLink.trim()) {
+            const norm = normalizeMaxUrl(creds.maxLink);
+            if (norm) maxUrl = norm;
+          }
+
+          // Fallback к привязанному аккаунту внутри webchat credentials
+          if (payload.messenger === "whatsapp" && waPhone.length < 10 && typeof creds.whatsappAccountId === "string") {
+            const waAcc = await queryOne<{ external_id: string; credentials: Record<string, unknown> }>(
+              `SELECT external_id, credentials FROM channel_accounts WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL`,
+              [creds.whatsappAccountId, tenantId],
+            );
+            if (waAcc) {
+              const cand = String(waAcc.credentials?.phone || waAcc.credentials?.ownerJid || waAcc.external_id || "").replace(/\D/g, "");
+              if (cand.length >= 10) waPhone = cand;
+            }
+          }
+          if (payload.messenger === "max" && !maxUrl && typeof creds.maxAccountId === "string") {
+            const maxAcc = await queryOne<{ channel: string; external_id: string; credentials: Record<string, unknown> }>(
+              `SELECT channel, external_id, credentials FROM channel_accounts WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL`,
+              [creds.maxAccountId, tenantId],
+            );
+            if (maxAcc) {
+              maxIsBot = maxAcc.channel === "max_bot";
+              const norm = normalizeMaxUrl(typeof maxAcc.credentials?.maxLink === "string" ? maxAcc.credentials.maxLink : maxAcc.external_id);
+              if (norm) maxUrl = norm;
+            }
+          }
         }
       }
     }
 
+    if (waPhone.length === 11 && waPhone.startsWith("8")) {
+      waPhone = `7${waPhone.slice(1)}`;
+    }
+
+    const zwSuffix = encodeZeroWidth(zwToken);
+    const textWithZw = `${messageText}${zwSuffix}`;
+
     let deepLink = "";
-    if (payload.messenger === "whatsapp") {
-      deepLink = `https://wa.me/${waPhone}?text=${encodeURIComponent(messageText)}`;
-    } else if (payload.messenger === "telegram") {
-      // Telegram Web и мобильные клиенты поддерживают ?text= для предварительного заполнения текста
-      deepLink = `https://t.me/${tgUsername}?text=${encodeURIComponent(messageText)}`;
-    } else if (payload.messenger === "vk") {
+    if (payload.messenger === "whatsapp" && waPhone) {
+      deepLink = `https://wa.me/${waPhone}?text=${encodeURIComponent(textWithZw)}`;
+    } else if (payload.messenger === "telegram" && tgUsername) {
+      deepLink = tgIsBot
+        ? `https://t.me/${tgUsername}?start=${sessionToken}`
+        : `https://t.me/${tgUsername}?text=${encodeURIComponent(textWithZw)}`;
+    } else if (payload.messenger === "vk" && tgUsername) {
       deepLink = `https://vk.me/${tgUsername}?ref=${sessionToken}`;
-    } else if (payload.messenger === "max") {
-      deepLink = `https://max.ru/${tgUsername}?start=${sessionToken}`;
-    } else {
-      deepLink = `https://t.me/${tgUsername}?text=${encodeURIComponent(messageText)}`;
+    } else if (payload.messenger === "max" && maxUrl) {
+      deepLink = maxIsBot || !maxUrl.includes("/u/")
+        ? `${maxUrl}${maxUrl.includes("?") ? "&" : "?"}start=${sessionToken}`
+        : maxUrl;
+    } else if (tgUsername) {
+      deepLink = `https://t.me/${tgUsername}?text=${encodeURIComponent(textWithZw)}`;
     }
 
     const utm = payload.utm || {};
     const abVariant: PreChatABVariant = payload.abVariant === "direct" ? "direct" : "modal";
 
-    // Сохраняем сессию в analytics_sessions
+    // Сохраняем сессию в analytics_sessions со всеми полями каскадной атрибуции
     await query(
       `INSERT INTO analytics_sessions (
-         tenant_id, session_token, prechat_lead_code, prechat_name, prechat_message,
+         tenant_id, session_token, prechat_lead_code, prechat_name, prechat_phone,
+         prechat_message, zw_token, is_pasted, has_url, typing_ms, clicked_at,
          ab_variant, ga_client_id, ym_client_id, yandexuid, gclid, yclid, fbclid, vkclid,
          utm_source, utm_medium, utm_campaign, utm_content, utm_term,
          referrer, page_url, channel_account_id, messenger_type, status
        )
        VALUES (
-         $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
-         $14, $15, $16, $17, $18, $19, $20, $21, $22, 'clicked'
+         $1, $2, $3, $4, $5,
+         $6, $7, $8, $9, $10, now(),
+         $11, $12, $13, $14, $15, $16, $17, $18,
+         $19, $20, $21, $22, $23,
+         $24, $25, $26, $27, 'clicked'
        )
        ON CONFLICT (tenant_id, session_token) DO UPDATE
        SET prechat_lead_code = EXCLUDED.prechat_lead_code,
-           prechat_name = EXCLUDED.prechat_name,
-           prechat_message = EXCLUDED.prechat_message,
+           prechat_name = COALESCE(EXCLUDED.prechat_name, analytics_sessions.prechat_name),
+           prechat_phone = COALESCE(EXCLUDED.prechat_phone, analytics_sessions.prechat_phone),
+           prechat_message = COALESCE(EXCLUDED.prechat_message, analytics_sessions.prechat_message),
+           zw_token = COALESCE(EXCLUDED.zw_token, analytics_sessions.zw_token),
+           is_pasted = EXCLUDED.is_pasted,
+           has_url = EXCLUDED.has_url,
+           typing_ms = COALESCE(EXCLUDED.typing_ms, analytics_sessions.typing_ms),
+           clicked_at = now(),
            ab_variant = EXCLUDED.ab_variant,
            ga_client_id = COALESCE(EXCLUDED.ga_client_id, analytics_sessions.ga_client_id),
            ym_client_id = COALESCE(EXCLUDED.ym_client_id, analytics_sessions.ym_client_id),
            yandexuid = COALESCE(EXCLUDED.yandexuid, analytics_sessions.yandexuid),
            yclid = COALESCE(EXCLUDED.yclid, analytics_sessions.yclid),
            gclid = COALESCE(EXCLUDED.gclid, analytics_sessions.gclid),
+           fbclid = COALESCE(EXCLUDED.fbclid, analytics_sessions.fbclid),
+           vkclid = COALESCE(EXCLUDED.vkclid, analytics_sessions.vkclid),
            utm_source = COALESCE(EXCLUDED.utm_source, analytics_sessions.utm_source),
            utm_medium = COALESCE(EXCLUDED.utm_medium, analytics_sessions.utm_medium),
            utm_campaign = COALESCE(EXCLUDED.utm_campaign, analytics_sessions.utm_campaign)`,
@@ -244,7 +368,12 @@ export class PreChatModalService {
         sessionToken,
         leadCode,
         rawName || null,
+        normalizedPhone,
         messageText,
+        zwToken,
+        Boolean(payload.isPasted),
+        Boolean(payload.hasUrl),
+        typeof payload.typingMs === "number" ? payload.typingMs : null,
         abVariant,
         payload.gaClientId || null,
         payload.ymClientId || null,
@@ -276,12 +405,14 @@ export class PreChatModalService {
       messengerType: payload.messenger,
       metadata: {
         leadCode,
+        zwToken,
         visitorName: rawName || undefined,
       },
     });
 
     return {
       leadCode,
+      zwToken,
       deepLink,
       messageText,
       sessionToken,

@@ -27,7 +27,8 @@ import { leadNotificationQueue } from "./leads/lead-notification.queue.js";
 import { notificationQueue } from "../notifications/notification.queue.js";
 import { isPlaceholderName, resolveContactIdentity } from "./identity-resolution.js";
 import { getDealConversationSummary } from "./leads/lead-summary.service.js";
-import { attributionEngineService } from "../analytics/attribution-engine.service.js";
+import { attributionMatcherService } from "../analytics/attribution-matcher.service.js";
+import { stripZeroWidth } from "../analytics/zero-width.utils.js";
 import { ConversionDispatcherService } from "../analytics/conversion-dispatcher.service.js";
 import type { VisitorGeoData } from "../../services/geo-enrichment.service.js";
 import { messageTranslationService } from "./translation/message-translation.service.js";
@@ -177,101 +178,11 @@ export class CrmPipelineService {
    */
   async processIncoming(input: InboundMessageInput): Promise<CrmPipelineResult> {
     const rawText = input.text ? input.text.trim() : "";
-    let baseInput = { ...input };
-
-    // Проверяем наличие кода двухшагового пре-чата (vx-xxxx) или маркетингового токена (ref_xxxx)
-    const leadCodeMatch =
-      rawText.match(/(?:код|code)[:\s]*(vx-[a-z0-9]{4,6})/i) ||
-      rawText.match(/\b(vx-[a-z0-9]{4,6})\b/i);
-    const sessionTokenMatch =
-      rawText.match(/\[ID:(ref_[a-zA-Z0-9_-]+)\]/) ||
-      rawText.match(/\b(ref_[a-zA-Z0-9_-]+)\b/);
-
-    const leadCode = leadCodeMatch && leadCodeMatch[1] ? leadCodeMatch[1].toLowerCase() : null;
-    const sessionToken = sessionTokenMatch && sessionTokenMatch[1] ? sessionTokenMatch[1] : null;
-
-    if (leadCode || sessionToken) {
-      const session = await queryOne<{
-        id: string;
-        tenant_id: string;
-        prechat_name: string | null;
-        ga_client_id: string | null;
-        ym_client_id: string | null;
-        yandexuid: string | null;
-        gclid: string | null;
-        yclid: string | null;
-        fbclid: string | null;
-        vkclid: string | null;
-        utm_source: string | null;
-        utm_medium: string | null;
-        utm_campaign: string | null;
-        utm_content: string | null;
-        utm_term: string | null;
-        referrer: string | null;
-        page_url: string | null;
-      }>(
-        leadCode
-          ? `SELECT * FROM analytics_sessions WHERE prechat_lead_code = $1 ORDER BY created_at DESC LIMIT 1`
-          : `SELECT * FROM analytics_sessions WHERE session_token = $1 ORDER BY created_at DESC LIMIT 1`,
-        [leadCode || sessionToken],
-      );
-
-      if (session) {
-        const utmTags: Record<string, string> = { ...baseInput.utmTags };
-        if (session.utm_source) utmTags.utm_source = session.utm_source;
-        if (session.utm_medium) utmTags.utm_medium = session.utm_medium;
-        if (session.utm_campaign) utmTags.utm_campaign = session.utm_campaign;
-        if (session.utm_content) utmTags.utm_content = session.utm_content;
-        if (session.utm_term) utmTags.utm_term = session.utm_term;
-
-        const clickIds: Record<string, string> = { ...baseInput.clickIds };
-        if (session.yclid) clickIds.yclid = session.yclid;
-        if (session.gclid) clickIds.gclid = session.gclid;
-        if (session.fbclid) clickIds.fbclid = session.fbclid;
-        if (session.vkclid) clickIds.vkclid = session.vkclid;
-
-        baseInput = {
-          ...baseInput,
-          senderName:
-            baseInput.senderName &&
-            !baseInput.senderName.startsWith("Посетитель") &&
-            baseInput.senderName !== "Клиент"
-              ? baseInput.senderName
-              : session.prechat_name || baseInput.senderName,
-          visitorId: baseInput.visitorId || leadCode || sessionToken || undefined,
-          ymUid: baseInput.ymUid || session.ym_client_id || undefined,
-          gaId: baseInput.gaId || session.ga_client_id || undefined,
-          yandexuid: baseInput.yandexuid || session.yandexuid || undefined,
-          referrer: baseInput.referrer || session.referrer || undefined,
-          pageUrl: baseInput.pageUrl || session.page_url || undefined,
-          utmTags: Object.keys(utmTags).length > 0 ? utmTags : baseInput.utmTags,
-          clickIds: Object.keys(clickIds).length > 0 ? clickIds : baseInput.clickIds,
-        };
-
-        const messengerType =
-          baseInput.channel === "whatsapp"
-            ? "whatsapp"
-            : baseInput.channel === "vk"
-              ? "vk"
-              : baseInput.channel === "max"
-                ? "max"
-                : "telegram";
-
-        attributionEngineService
-          .handleIncomingMessage(
-            messengerType,
-            baseInput.senderTelegramChatId || baseInput.chatId,
-            rawText,
-            {
-              username: baseInput.profile?.username ?? null,
-              chatId: baseInput.chatId,
-              tokenFromText: sessionToken,
-              skipConversionDispatch: true,
-            },
-          )
-          .catch(() => {});
-      }
-    }
+    const cleanedInboundText = stripZeroWidth(rawText);
+    let baseInput: InboundMessageInput = {
+      ...input,
+      text: cleanedInboundText,
+    };
 
     // Защита CRM-воронки: запрет автогенерации контактов и сделок для внутренних уведомлений CRM
     if (
@@ -386,10 +297,10 @@ export class CrmPipelineService {
       ? null
       : extractSelfPhoneFromText(rawText, { selfFirstName: selfFirstNameHint });
     const effectiveSenderPhone = verifiedChannelPhone || extractedPhone || undefined;
-    const extractedEmail = extractEmailAddress(rawText);
+    const extractedEmail = extractEmailAddress(cleanedInboundText);
     const effectiveSenderEmail = baseInput.senderEmail?.trim() || extractedEmail || undefined;
 
-    const enrichedInput: InboundMessageInput = {
+    let enrichedInput: InboundMessageInput = {
       ...baseInput,
       senderPhone: effectiveSenderPhone,
       senderEmail: effectiveSenderEmail,
@@ -422,6 +333,92 @@ export class CrmPipelineService {
         isNewDeal: false,
         isBot: true,
       };
+    }
+
+    // 4-уровневый каскад склейки входящего сообщения с сессией на сайте (Zero-Width, телефон, текст, имя, окно)
+    let matchedSessionId: string | null = null;
+    if (enrichedInput.channel !== "webchat") {
+      try {
+        const messengerType =
+          enrichedInput.channel === "whatsapp"
+            ? "whatsapp"
+            : enrichedInput.channel === "vk"
+              ? "vk"
+              : enrichedInput.channel === "max" || enrichedInput.channel === "max_bot"
+                ? "max"
+                : "telegram";
+
+        const matchResult = await attributionMatcherService.matchInboundToSession(input.tenantId, {
+          messengerType,
+          text: rawText,
+          senderPhone: enrichedInput.senderPhone ?? null,
+          senderName: enrichedInput.senderName,
+          firstName: enrichedInput.profile?.firstName ?? null,
+          lastName: enrichedInput.profile?.lastName ?? null,
+          senderUsername: enrichedInput.profile?.username || enrichedInput.senderTelegramUsername || enrichedInput.senderUsername || null,
+          externalUserId: enrichedInput.senderTelegramChatId || enrichedInput.peerUserId || enrichedInput.chatId,
+          chatId: enrichedInput.chatId,
+          now: enrichedInput.messageTimestamp instanceof Date ? enrichedInput.messageTimestamp : new Date(),
+        });
+
+        if (matchResult) {
+          const session = matchResult.session;
+          matchedSessionId = session.id;
+
+          const utmTags: Record<string, string> = { ...enrichedInput.utmTags };
+          if (session.utm_source && !utmTags.utm_source) utmTags.utm_source = session.utm_source;
+          if (session.utm_medium && !utmTags.utm_medium) utmTags.utm_medium = session.utm_medium;
+          if (session.utm_campaign && !utmTags.utm_campaign) utmTags.utm_campaign = session.utm_campaign;
+          if (session.utm_content && !utmTags.utm_content) utmTags.utm_content = session.utm_content;
+          if (session.utm_term && !utmTags.utm_term) utmTags.utm_term = session.utm_term;
+
+          const clickIds: Record<string, string> = { ...enrichedInput.clickIds };
+          if (session.yclid && !clickIds.yclid) clickIds.yclid = session.yclid;
+          if (session.gclid && !clickIds.gclid) clickIds.gclid = session.gclid;
+          if (session.fbclid && !clickIds.fbclid) clickIds.fbclid = session.fbclid;
+          if (session.vkclid && !clickIds.vkclid) clickIds.vkclid = session.vkclid;
+
+          const attributionMatchMeta = {
+            method: matchResult.matchMethod,
+            confidence: matchResult.matchConfidence,
+            delaySeconds: matchResult.delaySeconds,
+            sessionId: session.id,
+            sessionToken: session.session_token,
+            matchedAt: new Date().toISOString(),
+            isPasted: Boolean(session.is_pasted),
+            hasUrl: Boolean(session.has_url),
+          };
+
+          const prechatPhone = !enrichedInput.senderPhone && session.prechat_phone
+            ? extractPhoneNumber(session.prechat_phone) ?? undefined
+            : undefined;
+
+          enrichedInput = {
+            ...enrichedInput,
+            senderName:
+              enrichedInput.senderName &&
+              !enrichedInput.senderName.startsWith("Посетитель") &&
+              enrichedInput.senderName !== "Клиент"
+                ? enrichedInput.senderName
+                : session.prechat_name || enrichedInput.senderName,
+            senderPhone: enrichedInput.senderPhone || prechatPhone,
+            visitorId: enrichedInput.visitorId || session.prechat_lead_code || session.session_token || undefined,
+            ymUid: enrichedInput.ymUid || session.ym_client_id || undefined,
+            gaId: enrichedInput.gaId || session.ga_client_id || undefined,
+            yandexuid: enrichedInput.yandexuid || session.yandexuid || undefined,
+            referrer: enrichedInput.referrer || session.referrer || undefined,
+            pageUrl: enrichedInput.pageUrl || session.page_url || undefined,
+            utmTags: Object.keys(utmTags).length > 0 ? utmTags : enrichedInput.utmTags,
+            clickIds: Object.keys(clickIds).length > 0 ? clickIds : enrichedInput.clickIds,
+            sourceMetadata: {
+              ...(enrichedInput.sourceMetadata ?? {}),
+              attribution_match: attributionMatchMeta,
+            },
+          };
+        }
+      } catch (err) {
+        this.log.warn({ err, tenantId: input.tenantId, channel: input.channel }, "Attribution matcher failed (non-blocking)");
+      }
     }
 
     // Защита CRM-воронки: запрет автогенерации контактов и сделок для собственных подключенных аккаунтов и сотрудников тенанта.
@@ -1025,6 +1022,9 @@ export class CrmPipelineService {
       } else if (contactCf.geo) {
         dealCustomFields.geo = contactCf.geo;
       }
+      if (input.sourceMetadata?.attribution_match) {
+        dealCustomFields.attribution_match = input.sourceMetadata.attribution_match;
+      }
 
       if (activeDeal !== null) {
         dealId = activeDeal.id;
@@ -1461,6 +1461,9 @@ export class CrmPipelineService {
 
     // Асинхронные уведомления и выжимка только если создана или найдена сделка (не бот, не личный контакт)
     if (result.dealId) {
+      if (matchedSessionId) {
+        void attributionMatcherService.linkMatchedDeal(input.tenantId, matchedSessionId, result.dealId).catch(() => {});
+      }
       void leadNotificationQueue.checkAndTriggerNotification(input.tenantId, result.dealId);
 
       // Мгновенные Web Push & In-App уведомления

@@ -164,7 +164,19 @@ export const siteWebhookRoutes: FastifyPluginAsync = async (app: FastifyInstance
         payload = parseSiteWebhookPayload(request.body, request.query);
       }
 
-      const result = await sitesService.processWebhook(token, payload);
+      const forwardedFor = request.headers["x-forwarded-for"];
+      const rawIp = Array.isArray(forwardedFor) ? forwardedFor[0] : forwardedFor;
+      const clientIp = (typeof rawIp === "string" ? rawIp.split(",")[0]?.trim() : "") || request.ip;
+      const userAgent =
+        typeof request.headers["user-agent"] === "string" ? request.headers["user-agent"] : undefined;
+      const referer =
+        typeof request.headers["referer"] === "string" ? request.headers["referer"] : undefined;
+
+      const result = await sitesService.processWebhook(token, payload, {
+        clientIp,
+        userAgent,
+        referer,
+      });
       return reply.status(200).send(result);
     },
   });

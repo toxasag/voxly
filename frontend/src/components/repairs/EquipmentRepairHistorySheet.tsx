@@ -13,10 +13,16 @@ import {
   MessageSquare,
   FileText,
   Loader2,
+  Plus,
+  ShieldCheck,
 } from "lucide-react";
 import { Sheet, SheetHeader, SheetContent } from "@/components/ui/sheet";
 import { TagPill, type TagColor } from "@/components/ui/tag";
-import type { EquipmentHistoryItemDTO } from "@/lib/api/use-repairs";
+import type {
+  EquipmentGroupKind,
+  EquipmentHistoryItemDTO,
+  EquipmentUnitHistorySummaryDTO,
+} from "@/lib/api/use-repairs";
 
 interface EquipmentRepairHistorySheetProps {
   open: boolean;
@@ -26,9 +32,15 @@ interface EquipmentRepairHistorySheetProps {
     brand: string;
     model: string;
     serial: string;
+    packageContents?: string[];
   } | null;
   history: EquipmentHistoryItemDTO[];
   isLoading?: boolean;
+  groupKind?: EquipmentGroupKind;
+  summary?: EquipmentUnitHistorySummaryDTO;
+  ownersCount?: number;
+  previousOwners?: string[];
+  onCreateRepair?: () => void;
 }
 
 function formatDate(dateStr: string | null | undefined): string {
@@ -106,40 +118,81 @@ function getPaymentBadge(paymentStatus: string | undefined): { label: string; co
   }
 }
 
+function formatShortDate(dateStr: string | null | undefined): string {
+  if (!dateStr) return "—";
+  try {
+    const d = new Date(dateStr);
+    if (isNaN(d.getTime())) return dateStr;
+    return new Intl.DateTimeFormat("ru-RU", {
+      day: "2-digit",
+      month: "2-digit",
+      year: "numeric",
+    }).format(d);
+  } catch {
+    return dateStr;
+  }
+}
+
 export function EquipmentRepairHistorySheet({
   open,
   onClose,
   equipment,
   history,
   isLoading = false,
+  groupKind,
+  summary,
+  ownersCount,
+  previousOwners,
+  onCreateRepair,
 }: EquipmentRepairHistorySheetProps) {
   if (!open) return null;
 
   return (
-    <Sheet open={open} onClose={onClose} width="w-[620px]" resizable>
+    <Sheet open={open} onClose={onClose} width="w-[640px]" resizable>
       <SheetHeader onClose={onClose}>
-        <div className="flex items-center gap-2.5">
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#4a38f5]/10 text-[#4a38f5]">
-            <History className="h-4 w-4" />
+        <div className="flex items-center justify-between gap-3 w-full pr-2">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#4a38f5]/10 text-[#4a38f5]">
+              <History className="h-4 w-4" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-sm font-semibold text-[#111111] truncate">
+                История ремонтов оборудования
+              </h2>
+              <p className="text-xs text-[#666666] truncate">
+                {equipment?.brand} {equipment?.model}{" "}
+                <span className="font-mono tabular-nums">
+                  (S/N: {equipment?.serial || "не указан"})
+                </span>
+              </p>
+            </div>
           </div>
-          <div>
-            <h2 className="text-sm font-semibold text-[#111111]">
-              История ремонтов оборудования
-            </h2>
-            <p className="text-xs text-[#666666]">
-              {equipment?.brand} {equipment?.model} (S/N: {equipment?.serial || "не указан"})
-            </p>
-          </div>
+
+          {onCreateRepair && (
+            <button
+              type="button"
+              onClick={onCreateRepair}
+              className="inline-flex shrink-0 items-center gap-1.5 h-7 rounded-[8px] bg-[#4a38f5] px-2.5 text-xs font-medium text-white shadow-2xs transition-colors hover:bg-[#3d2ee0] cursor-pointer"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Принять в ремонт
+            </button>
+          )}
         </div>
       </SheetHeader>
 
       <SheetContent className="flex flex-col h-full bg-white text-[#111111] overflow-y-auto p-6 space-y-5">
         {/* Карточка оборудования */}
         {equipment && (
-          <div className="rounded-[8px] border border-[#e5e5e5] bg-[#fafafa] p-4 space-y-2">
-            <span className="text-[11px] font-semibold text-[#666666] uppercase tracking-wider">
-              Паспорт устройства
-            </span>
+          <div className="rounded-[8px] border border-[#e5e5e5] bg-[#fafafa] p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-semibold text-[#666666] uppercase tracking-wider">
+                Паспорт устройства
+              </span>
+              {groupKind === "client_model" && (
+                <TagPill color="slate">Группировка: Клиент + Модель (без S/N)</TagPill>
+              )}
+            </div>
             <div className="grid grid-cols-2 gap-3 pt-1 text-xs">
               <div>
                 <span className="text-[#888888]">Тип:</span>{" "}
@@ -160,6 +213,83 @@ export function EquipmentRepairHistorySheet({
                 </span>
               </div>
             </div>
+
+            {equipment.packageContents && equipment.packageContents.length > 0 && (
+              <div className="pt-1 text-[11px] text-[#666666]">
+                <span className="text-[#888888]">Комплектация: </span>
+                <span className="text-[#111111]">{equipment.packageContents.join(", ")}</span>
+              </div>
+            )}
+
+            {ownersCount && ownersCount > 1 && previousOwners && previousOwners.length > 0 && (
+              <div className="pt-1 text-[11px] text-[#666666]">
+                <span className="text-[#888888]">Прежние владельцы ({ownersCount - 1}): </span>
+                <span className="text-[#111111]">{previousOwners.join(", ")}</span>
+              </div>
+            )}
+
+            {summary && (
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-2 border-t border-[#e5e5e5]">
+                <div className="rounded-[6px] border border-[#e5e5e5] bg-white px-2.5 py-1.5">
+                  <span className="block text-[10px] text-[#888888]">Визитов / повторов</span>
+                  <span className="font-mono text-xs font-semibold tabular-nums text-[#111111]">
+                    {summary.visitsCount}
+                    {summary.repeatWarrantyCount > 0 ? ` (${summary.repeatWarrantyCount} повт.)` : ""}
+                  </span>
+                </div>
+                <div className="rounded-[6px] border border-[#e5e5e5] bg-white px-2.5 py-1.5">
+                  <span className="block text-[10px] text-[#888888]">LTV (Раб / Запч)</span>
+                  <span className="font-mono text-xs font-semibold tabular-nums text-[#111111]">
+                    {formatCurrency(summary.ltvTotal)}
+                  </span>
+                  <span className="block font-mono text-[10px] tabular-nums text-[#666666]">
+                    {formatCurrency(summary.worksTotal)} / {formatCurrency(summary.partsRetailTotal)}
+                  </span>
+                </div>
+                <div className="rounded-[6px] border border-[#e5e5e5] bg-white px-2.5 py-1.5">
+                  <span className="block text-[10px] text-[#888888]">Оплачено / Долг</span>
+                  <span className="font-mono text-xs font-semibold tabular-nums text-emerald-700">
+                    {formatCurrency(summary.paidTotal)}
+                  </span>
+                  {summary.unpaidTotal > 0 ? (
+                    <span className="block font-mono text-[10px] tabular-nums text-rose-600">
+                      Долг: {formatCurrency(summary.unpaidTotal)}
+                    </span>
+                  ) : (
+                    <span className="block text-[10px] text-[#888888]">Без долга</span>
+                  )}
+                </div>
+                <div className="rounded-[6px] border border-[#e5e5e5] bg-white px-2.5 py-1.5">
+                  <span className="block text-[10px] text-[#888888]">Гарантия</span>
+                  {summary.activeWarrantyUntil ? (
+                    <span
+                      className={`font-mono text-[11px] font-medium tabular-nums ${
+                        summary.isUnderWarranty ? "text-emerald-700" : "text-[#666666]"
+                      }`}
+                    >
+                      {summary.isUnderWarranty ? "до " : "истекла "}
+                      {formatShortDate(summary.activeWarrantyUntil)}
+                    </span>
+                  ) : (
+                    <span className="text-[11px] text-[#888888]">—</span>
+                  )}
+                </div>
+                <div className="rounded-[6px] border border-[#e5e5e5] bg-white px-2.5 py-1.5">
+                  <span className="block text-[10px] text-[#888888]">Средний срок</span>
+                  <span className="font-mono text-xs font-semibold tabular-nums text-[#111111]">
+                    {summary.avgRepairDays != null ? `${summary.avgRepairDays} дн.` : "—"}
+                  </span>
+                </div>
+                {summary.margin !== undefined && (
+                  <div className="rounded-[6px] border border-[#e5e5e5] bg-white px-2.5 py-1.5">
+                    <span className="block text-[10px] text-[#888888]">Маржа</span>
+                    <span className="font-mono text-xs font-semibold tabular-nums text-[#111111]">
+                      {formatCurrency(summary.margin)} ({summary.marginPercent ?? 0}%)
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -203,7 +333,7 @@ export function EquipmentRepairHistorySheet({
                   >
                     {/* Шапка квитанции */}
                     <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#f0f0f0]">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <Link
                           href={`/repairs/${item.id}`}
                           className="font-mono text-xs font-semibold text-[#4a38f5] hover:underline"
@@ -212,11 +342,24 @@ export function EquipmentRepairHistorySheet({
                         </Link>
                         <TagPill color={badge.color}>{badge.label}</TagPill>
                         {paymentBadge && <TagPill color={paymentBadge.color}>{paymentBadge.label}</TagPill>}
+                        {item.isWarrantyRepair && (
+                          <TagPill color="amber">
+                            <span className="inline-flex items-center gap-1">
+                              <ShieldCheck className="h-3 w-3" />
+                              Гарантийный
+                            </span>
+                          </TagPill>
+                        )}
+                        {item.isRepeatWithinWarranty && item.daysSincePreviousDelivery != null && (
+                          <TagPill color={item.daysSincePreviousDelivery <= 14 ? "rose" : "amber"}>
+                            Повтор через {item.daysSincePreviousDelivery} дн.
+                          </TagPill>
+                        )}
                       </div>
 
                       <div className="flex items-center gap-1.5 text-xs text-[#666666]">
                         <Calendar className="h-3.5 w-3.5 text-slate-400" />
-                        <span>{formatDate(item.receivedAt)}</span>
+                        <span className="font-mono tabular-nums">{formatDate(item.receivedAt)}</span>
                       </div>
                     </div>
 
@@ -431,14 +574,29 @@ export function EquipmentRepairHistorySheet({
 
                       <div className="flex items-center justify-end gap-1.5 text-[#666666]">
                         <Banknote className="h-3.5 w-3.5 text-slate-400" />
-                        <span>
-                          Стоимость:{" "}
-                          <strong className="font-mono tabular-nums text-[#111111]">
-                            {item.finalCost != null
-                              ? formatCurrency(item.finalCost)
-                              : formatCurrency(item.estimatedCost)}
-                          </strong>
-                        </span>
+                        <div className="text-right">
+                          <div>
+                            <span>Стоимость: </span>
+                            <strong className="font-mono tabular-nums text-[#111111]">
+                              {item.effectiveTotal != null
+                                ? formatCurrency(item.effectiveTotal)
+                                : item.finalCost != null
+                                  ? formatCurrency(item.finalCost)
+                                  : formatCurrency(item.estimatedCost)}
+                            </strong>
+                          </div>
+                          {(item.worksTotal != null || item.partsRetailTotal != null) && (
+                            <div className="font-mono text-[10px] tabular-nums text-[#888888]">
+                              Раб: {formatCurrency(item.worksTotal ?? 0)} · Запч:{" "}
+                              {formatCurrency(item.partsRetailTotal ?? 0)}
+                              {item.unpaidAmount && item.unpaidAmount > 0 ? (
+                                <span className="text-rose-600 ml-1">
+                                  · Долг: {formatCurrency(item.unpaidAmount)}
+                                </span>
+                              ) : null}
+                            </div>
+                          )}
+                        </div>
                       </div>
                     </div>
                   </div>

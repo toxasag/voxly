@@ -159,11 +159,20 @@ export function resolveSourceMetadata(entity?: {
 }): ParsedSourceMetadata {
   const sm = (entity?.sourceMetadata || {}) as Record<string, unknown>;
   const cf = (entity?.customFields || {}) as Record<string, unknown>;
+  const formData =
+    typeof sm.form_data === "object" && sm.form_data !== null
+      ? (sm.form_data as Record<string, unknown>)
+      : {};
 
   // Device
   const rawDevice = (sm.device as Record<string, unknown> | undefined) || {};
+  const cfDevice =
+    typeof cf.device_info === "object" && cf.device_info !== null
+      ? (cf.device_info as Record<string, unknown>)
+      : {};
   const rawUa =
     (rawDevice.rawUserAgent as string | undefined) ||
+    (cfDevice.rawUserAgent as string | undefined) ||
     (cf.user_agent as string | undefined) ||
     (cf.userAgent as string | undefined) ||
     "";
@@ -171,6 +180,7 @@ export function resolveSourceMetadata(entity?: {
 
   const deviceTypeStr =
     (rawDevice.deviceType as string | undefined) ||
+    (cfDevice.deviceType as string | undefined) ||
     (cf.device_type as string | undefined) ||
     parsedUa?.deviceType ||
     "desktop";
@@ -179,44 +189,60 @@ export function resolveSourceMetadata(entity?: {
 
   const os =
     (rawDevice.os as string | undefined) ||
+    (cfDevice.os as string | undefined) ||
     (cf.os as string | undefined) ||
     parsedUa?.os ||
     "Неизвестно";
   const browser =
     (rawDevice.browser as string | undefined) ||
+    (cfDevice.browser as string | undefined) ||
     (cf.browser as string | undefined) ||
     parsedUa?.browser ||
     "Неизвестно";
   const screen =
     (rawDevice.screen as string | undefined) ||
+    (cfDevice.screen as string | undefined) ||
     (cf.screen_resolution as string | undefined) ||
     (cf.screen as string | undefined) ||
     undefined;
   const platform =
     (rawDevice.platform as string | undefined) ||
+    (cfDevice.platform as string | undefined) ||
     (cf.platform as string | undefined) ||
     undefined;
 
   // Page
   const rawPage = (sm.page as Record<string, unknown> | undefined) || {};
+  const rawSiteUrl = typeof sm.site_url === "string" && sm.site_url.trim()
+    ? /^https?:\/\//i.test(sm.site_url.trim())
+      ? sm.site_url.trim()
+      : `https://${sm.site_url.trim()}`
+    : "";
   const pageUrl =
     (rawPage.url as string | undefined) ||
     (cf.page_url as string | undefined) ||
     (cf.pageUrl as string | undefined) ||
+    (typeof sm.page_url === "string" && sm.page_url.trim() ? sm.page_url.trim() : undefined) ||
+    (typeof sm.url === "string" && sm.url.trim() ? sm.url.trim() : undefined) ||
+    (typeof formData.page_url === "string" && formData.page_url.trim() ? formData.page_url.trim() : undefined) ||
+    rawSiteUrl ||
     "";
   const pageTitle =
     (rawPage.title as string | undefined) ||
     (cf.page_title as string | undefined) ||
     (cf.pageTitle as string | undefined) ||
+    (typeof sm.form_name === "string" ? sm.form_name : undefined) ||
     "";
   const pageDomain =
     (rawPage.domain as string | undefined) ||
+    (typeof sm.site_url === "string" && sm.site_url.trim() ? extractDomain(rawSiteUrl) || sm.site_url.trim() : "") ||
     extractDomain(pageUrl);
 
   // Referrer
   const referrer =
     (sm.referrer as string | undefined) ||
     (cf.referrer as string | undefined) ||
+    (typeof formData.referrer === "string" ? formData.referrer : undefined) ||
     "";
 
   // UTM & Click IDs
@@ -232,11 +258,16 @@ export function resolveSourceMetadata(entity?: {
     ...rawUtm,
   };
 
-  // Add individual UTM fields from cf if available
-  const utmKeys = ["utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term"] as const;
+  // Add individual UTM fields from cf, flat sm, and sm.form_data if available
+  const utmKeys = ["utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term", "utm_id"] as const;
   utmKeys.forEach((k) => {
-    if (cf[k] && typeof cf[k] === "string" && !utm[k]) {
-      utm[k] = cf[k] as string;
+    const candidate =
+      (typeof cf[k] === "string" && cf[k]) ||
+      (typeof sm[k] === "string" && sm[k]) ||
+      (typeof formData[k] === "string" && formData[k]) ||
+      "";
+    if (candidate && candidate.trim() && !utm[k]) {
+      utm[k] = candidate.trim();
     }
   });
 
@@ -248,34 +279,62 @@ export function resolveSourceMetadata(entity?: {
     ...cfClickIds,
     ...rawClickIds,
   };
-  ["yclid", "gclid", "fbclid", "vkclid"].forEach((k) => {
-    if (cf[k] && typeof cf[k] === "string" && !clickIds[k]) {
-      clickIds[k] = cf[k] as string;
+  ["yclid", "gclid", "fbclid", "vkclid", "gbraid", "wbraid", "ttclid", "msclkid"].forEach((k) => {
+    const candidate =
+      (typeof cf[k] === "string" && cf[k]) ||
+      (typeof sm[k] === "string" && sm[k]) ||
+      (typeof formData[k] === "string" && formData[k]) ||
+      "";
+    if (candidate && candidate.trim() && !clickIds[k]) {
+      clickIds[k] = candidate.trim();
     }
   });
 
   // Network
   const rawNetwork = (sm.network as Record<string, unknown> | undefined) || {};
+  const rawGeo =
+    (typeof cf.geo === "object" && cf.geo !== null ? (cf.geo as Record<string, unknown>) : undefined) ||
+    (typeof sm.geo === "object" && sm.geo !== null ? (sm.geo as Record<string, unknown>) : undefined) ||
+    {};
   const ip =
     (rawNetwork.ip as string | undefined) ||
+    (rawGeo.ip as string | undefined) ||
+    (cfDevice.ip as string | undefined) ||
     (cf.ip as string | undefined) ||
     (cf.client_ip as string | undefined) ||
     undefined;
   const city =
     (rawNetwork.city as string | undefined) ||
+    (rawGeo.city as string | undefined) ||
     (cf.city as string | undefined) ||
     undefined;
   const country =
     (rawNetwork.country as string | undefined) ||
+    (rawGeo.country as string | undefined) ||
     (cf.country as string | undefined) ||
     undefined;
 
   // Analytics
   const rawAnalytics = (sm.analytics as Record<string, string | undefined> | undefined) || {};
   const analytics = {
-    yandexuid: rawAnalytics.yandexuid || (cf.yandexuid as string | undefined),
-    ymUid: rawAnalytics.ymUid || (cf.ym_uid as string | undefined) || (cf.ymUid as string | undefined),
-    gaId: rawAnalytics.gaId || (cf.ga_id as string | undefined) || (cf.gaId as string | undefined),
+    yandexuid:
+      rawAnalytics.yandexuid ||
+      (cf.yandexuid as string | undefined) ||
+      (typeof sm.yandexuid === "string" && sm.yandexuid ? sm.yandexuid : undefined),
+    ymUid:
+      rawAnalytics.ymUid ||
+      (cf.ym_uid as string | undefined) ||
+      (cf.ymUid as string | undefined) ||
+      (typeof sm.ym_client_id === "string" && sm.ym_client_id ? sm.ym_client_id : undefined) ||
+      (typeof sm.ym_uid === "string" && sm.ym_uid ? sm.ym_uid : undefined) ||
+      (typeof formData.ym_client_id === "string" && formData.ym_client_id ? formData.ym_client_id : undefined),
+    gaId:
+      rawAnalytics.gaId ||
+      (cf.ga_id as string | undefined) ||
+      (cf.gaId as string | undefined) ||
+      (typeof sm.ga_client_id === "string" && sm.ga_client_id ? sm.ga_client_id : undefined) ||
+      (typeof sm.ga_id === "string" && sm.ga_id ? sm.ga_id : undefined) ||
+      (typeof formData.ga_client_id === "string" && formData.ga_client_id ? formData.ga_client_id : undefined),
     fbId: rawAnalytics.fbId || (cf.fb_id as string | undefined) || (cf.fbId as string | undefined),
     tmrLvid: rawAnalytics.tmrLvid || (cf.tmr_lvid as string | undefined),
   };
