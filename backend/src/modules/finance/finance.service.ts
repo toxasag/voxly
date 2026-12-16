@@ -27,6 +27,11 @@ import {
   type BulkActionPayload,
   type SortDirection,
 } from "../../lib/table-query.js";
+import {
+  COURIER_DESCRIPTION_SQL_CONDITION,
+  pickIncomeCategoryByRole,
+  splitRepairPaymentAmounts,
+} from "./repair-payment-split.js";
 
 interface AccountRow {
   id: string;
@@ -1208,43 +1213,87 @@ export class FinanceService {
       };
     });
   }
- async recordRepairOrderPayment(tenantId:string,repairOrderId:string,ticketNumber:string,customerName:string,worksAmount:number,partsAmount:number,accountId?:string):Promise<void>{
-  const total=worksAmount+partsAmount;
-  if(total<=0)return;
-  let targetAccount=accountId;
-  if(!targetAccount){
-    const defaultAcc=await queryOne<{id:string}>(`SELECT id FROM cash_accounts WHERE tenant_id=$1 AND is_default=true LIMIT 1`,[tenantId]);
-    if(defaultAcc){targetAccount=defaultAcc.id;}else{
-      const anyAcc=await queryOne<{id:string}>(`SELECT id FROM cash_accounts WHERE tenant_id=$1 LIMIT 1`,[tenantId]);
-      if(anyAcc)targetAccount=anyAcc.id;
+  async recordRepairOrderPayment(
+    tenantId: string,
+    repairOrderId: string,
+    ticketNumber: string,
+    customerName: string,
+    worksAmount: number,
+    partsAmount: number,
+    accountId?: string,
+    courierAmount = 0,
+  ): Promise<void> {
+    const total = worksAmount + partsAmount + courierAmount;
+    if (total <= 0) return;
+    let targetAccount = accountId;
+    if (!targetAccount) {
+      const defaultAcc = await queryOne<{ id: string }>(
+        `SELECT id FROM cash_accounts WHERE tenant_id=$1 AND is_default=true LIMIT 1`,
+        [tenantId],
+      );
+      if (defaultAcc) {
+        targetAccount = defaultAcc.id;
+      } else {
+        const anyAcc = await queryOne<{ id: string }>(
+          `SELECT id FROM cash_accounts WHERE tenant_id=$1 LIMIT 1`,
+          [tenantId],
+        );
+        if (anyAcc) targetAccount = anyAcc.id;
+      }
+    }
+    if (!targetAccount) return;
+
+    const incomeCategories = await query<{ id: string; name: string }>(
+      `SELECT id, name
+       FROM finance_categories
+       WHERE tenant_id = $1 AND type = 'income'
+       ORDER BY created_at ASC`,
+      [tenantId],
+    );
+    const worksCat = pickIncomeCategoryByRole(incomeCategories, "works");
+    const partsCat = pickIncomeCategoryByRole(incomeCategories, "parts");
+    const courierCat = pickIncomeCategoryByRole(incomeCategories, "courier") ?? worksCat;
+
+    if (worksAmount > 0) {
+      await this.createTransaction(tenantId, {
+        account_id: targetAccount,
+        type: "income",
+        amount: worksAmount,
+        currency: "RUB",
+        category_id: worksCat?.id,
+        category_name: worksCat?.name ?? "Оплата выполненных работ",
+        description: `Оплата работ по наряду №${ticketNumber}`,
+        counterparty_name: customerName,
+        repair_order_id: repairOrderId,
+      });
+    }
+    if (partsAmount > 0) {
+      await this.createTransaction(tenantId, {
+        account_id: targetAccount,
+        type: "income",
+        amount: partsAmount,
+        currency: "RUB",
+        category_id: partsCat?.id,
+        category_name: partsCat?.name ?? "Оплата запчастей клиентом",
+        description: `Оплата запчастей по наряду №${ticketNumber}`,
+        counterparty_name: customerName,
+        repair_order_id: repairOrderId,
+      });
+    }
+    if (courierAmount > 0) {
+      await this.createTransaction(tenantId, {
+        account_id: targetAccount,
+        type: "income",
+        amount: courierAmount,
+        currency: "RUB",
+        category_id: courierCat?.id,
+        category_name: courierCat?.name ?? "Курьерские услуги",
+        description: `Оплата курьерских услуг по наряду №${ticketNumber}`,
+        counterparty_name: customerName,
+        repair_order_id: repairOrderId,
+      });
     }
   }
-  if(!targetAccount)return;
-  if(worksAmount>0){
-    await this.createTransaction(tenantId,{
-      account_id:targetAccount,
-      type:"income",
-      amount:worksAmount,
-      currency:"RUB",
-      category_name:"Оплата выполненных работ",
-      description:`Оплата работ по наряду №${ticketNumber}`,
-      counterparty_name:customerName,
-      repair_order_id:repairOrderId,
-    });
-  }
-  if(partsAmount>0){
-    await this.createTransaction(tenantId,{
-      account_id:targetAccount,
-      type:"income",
-      amount:partsAmount,
-      currency:"RUB",
-      category_name:"Оплата запчастей клиентом",
-      description:`Оплата запчастей по наряду №${ticketNumber}`,
-      counterparty_name:customerName,
-      repair_order_id:repairOrderId,
-    });
-  }
- }
 
   async batchPayment(
     tenantId: string,
@@ -1254,11 +1303,21 @@ export class FinanceService {
     return withTenant(tenantId, async (tx) => {
       const account = await this.account(tx, tenantId, payload.cash_account_id);
 
+      const incomeCategories = await tx.query<{ id: string; name: string }>(
+        `SELECT id, name
+         FROM finance_categories
+         WHERE tenant_id = $1 AND type = 'income'
+         ORDER BY created_at ASC`,
+        [tenantId],
+      );
+
       const resolveCategory = async (
         catId: string | undefined | null,
         fallbackName: string,
       ): Promise<{ id: string | null; name: string }> => {
         if (catId && catId.trim().length > 0) {
+          const cached = incomeCategories.find((c) => c.id === catId);
+          if (cached) return { id: cached.id, name: cached.name };
           const cat = await tx.queryOne<{ id: string; name: string }>(
             `SELECT id, name FROM finance_categories WHERE tenant_id = $1 AND id = $2`,
             [tenantId, catId],
@@ -1269,12 +1328,25 @@ export class FinanceService {
       };
 
       const defaultCat = await resolveCategory(payload.category_id, "Оплата по наряд-заказу");
+      const autoWorksCat = pickIncomeCategoryByRole(incomeCategories, "works");
+      const autoPartsCat = pickIncomeCategoryByRole(incomeCategories, "parts");
+      const autoCourierCat = pickIncomeCategoryByRole(incomeCategories, "courier");
+
       const worksCat = payload.works_category_id
         ? await resolveCategory(payload.works_category_id, "Оплата выполненных работ")
-        : defaultCat;
+        : autoWorksCat
+          ? { id: autoWorksCat.id, name: autoWorksCat.name }
+          : defaultCat;
       const partsCat = payload.parts_category_id
         ? await resolveCategory(payload.parts_category_id, "Продажа запчастей")
-        : defaultCat;
+        : autoPartsCat
+          ? { id: autoPartsCat.id, name: autoPartsCat.name }
+          : defaultCat;
+      const courierCat = payload.courier_category_id
+        ? await resolveCategory(payload.courier_category_id, "Курьерские услуги")
+        : autoCourierCat
+          ? { id: autoCourierCat.id, name: autoCourierCat.name }
+          : worksCat;
 
       const splitMode = payload.split_works_and_parts !== false;
 
@@ -1335,14 +1407,22 @@ export class FinanceService {
       const orderCalcs: {
         order: (typeof orders)[number];
         worksTotal: number;
+        courierTotal: number;
         partsTotal: number;
         fallbackAmount: number;
       }[] = [];
       const zeroOrders: string[] = [];
 
       for (const order of orders) {
-        const worksTotalRow = await tx.queryOne<{ total: string }>(
-          `SELECT COALESCE(SUM(cost), 0)::text AS total FROM repair_works WHERE tenant_id = $1 AND repair_order_id = $2`,
+        const worksTotalRow = await tx.queryOne<{
+          works_total: string;
+          courier_total: string;
+        }>(
+          `SELECT
+             COALESCE(SUM(cost) FILTER (WHERE NOT (${COURIER_DESCRIPTION_SQL_CONDITION})), 0)::text AS works_total,
+             COALESCE(SUM(cost) FILTER (WHERE ${COURIER_DESCRIPTION_SQL_CONDITION}), 0)::text AS courier_total
+           FROM repair_works
+           WHERE tenant_id = $1 AND repair_order_id = $2`,
           [tenantId, order.id],
         );
         const partsTotalRow = await tx.queryOne<{ total: string }>(
@@ -1350,17 +1430,18 @@ export class FinanceService {
           [tenantId, order.id],
         );
 
-        const worksTotal = Math.round(Number(worksTotalRow?.total ?? 0) * 100) / 100;
+        const worksTotal = Math.round(Number(worksTotalRow?.works_total ?? 0) * 100) / 100;
+        const courierTotal = Math.round(Number(worksTotalRow?.courier_total ?? 0) * 100) / 100;
         const partsTotal = Math.round(Number(partsTotalRow?.total ?? 0) * 100) / 100;
         const fallbackAmount =
-          worksTotal + partsTotal > 0
+          worksTotal + courierTotal + partsTotal > 0
             ? 0
             : Math.round(Number(order.final_cost ?? order.estimated_cost ?? 0) * 100) / 100;
 
-        if (worksTotal + partsTotal + fallbackAmount <= 0) {
+        if (worksTotal + courierTotal + partsTotal + fallbackAmount <= 0) {
           zeroOrders.push(order.ticket_number);
         } else {
-          orderCalcs.push({ order, worksTotal, partsTotal, fallbackAmount });
+          orderCalcs.push({ order, worksTotal, courierTotal, partsTotal, fallbackAmount });
         }
       }
 
@@ -1370,7 +1451,7 @@ export class FinanceService {
         );
       }
 
-      for (const { order, worksTotal, partsTotal, fallbackAmount } of orderCalcs) {
+      for (const { order, worksTotal, courierTotal, partsTotal, fallbackAmount } of orderCalcs) {
         const alreadyPaidRow = await tx.queryOne<{ paid: string }>(
           `SELECT (
              COALESCE((
@@ -1413,34 +1494,69 @@ export class FinanceService {
           [tenantId, order.id],
         );
         const alreadyPaid = Math.round(Number(alreadyPaidRow?.paid ?? 0) * 100) / 100;
-        const fullOrderTotal = Math.round((worksTotal + partsTotal + fallbackAmount) * 100) / 100;
+        const fullOrderTotal =
+          Math.round((worksTotal + courierTotal + partsTotal + fallbackAmount) * 100) / 100;
         const remainingToCharge = Math.max(0, Math.round((fullOrderTotal - alreadyPaid) * 100) / 100);
 
         if (remainingToCharge > 0.01) {
-          const ratio = fullOrderTotal > 0 ? remainingToCharge / fullOrderTotal : 1;
-          const effWorks = Math.round(worksTotal * ratio * 100) / 100;
-          const effParts = Math.max(0, Math.round((remainingToCharge - effWorks) * 100) / 100);
+          if (worksTotal + courierTotal + partsTotal > 0) {
+            const { effWorks, effParts, effCourier } = splitRepairPaymentAmounts({
+              worksTotal,
+              partsTotal,
+              courierTotal,
+              remainingToCharge,
+            });
 
-          if (splitMode && effWorks > 0 && effParts > 0) {
-            const worksDesc = userNote
-              ? `${userNote} — работы (${order.ticket_number})`
-              : `Оплата работ по акту ${order.ticket_number}`;
-            const partsDesc = userNote
-              ? `${userNote} — запчасти (${order.ticket_number})`
-              : `Оплата запчастей по акту ${order.ticket_number}`;
-            await insertIncomeTx(effWorks, worksCat, worksDesc, order);
-            await insertIncomeTx(effParts, partsCat, partsDesc, order);
-          } else if (worksTotal > 0 || partsTotal > 0) {
-            const cat = splitMode
-              ? worksTotal > 0
-                ? worksCat
-                : partsCat
-              : defaultCat;
-            const desc = userNote || `Оплата по акту ${order.ticket_number}`;
-            await insertIncomeTx(remainingToCharge, cat, desc, order);
+            const activeBuckets = [
+              {
+                key: "works" as const,
+                amount: effWorks,
+                cat: worksCat,
+                label: "работы",
+                defaultDesc: `Оплата работ по акту ${order.ticket_number}`,
+              },
+              {
+                key: "parts" as const,
+                amount: effParts,
+                cat: partsCat,
+                label: "запчасти",
+                defaultDesc: `Оплата запчастей по акту ${order.ticket_number}`,
+              },
+              {
+                key: "courier" as const,
+                amount: effCourier,
+                cat: courierCat,
+                label: "курьерские услуги",
+                defaultDesc: `Оплата курьерских услуг по акту ${order.ticket_number}`,
+              },
+            ].filter((b) => b.amount > 0);
+
+            if (splitMode) {
+              if (activeBuckets.length >= 2) {
+                for (const bucket of activeBuckets) {
+                  const desc = userNote
+                    ? `${userNote} — ${bucket.label} (${order.ticket_number})`
+                    : bucket.defaultDesc;
+                  await insertIncomeTx(bucket.amount, bucket.cat, desc, order);
+                }
+              } else {
+                const onlyBucket = activeBuckets[0];
+                if (onlyBucket) {
+                  const desc =
+                    userNote ||
+                    (onlyBucket.key === "courier"
+                      ? onlyBucket.defaultDesc
+                      : `Оплата по акту ${order.ticket_number}`);
+                  await insertIncomeTx(remainingToCharge, onlyBucket.cat, desc, order);
+                }
+              }
+            } else {
+              const desc = userNote || `Оплата по акту ${order.ticket_number}`;
+              await insertIncomeTx(remainingToCharge, defaultCat, desc, order);
+            }
           } else if (fallbackAmount > 0) {
             const desc = userNote || `Оплата по акту ${order.ticket_number}`;
-            await insertIncomeTx(remainingToCharge, worksCat, desc, order);
+            await insertIncomeTx(remainingToCharge, splitMode ? worksCat : defaultCat, desc, order);
           }
         }
 
@@ -1459,7 +1575,12 @@ export class FinanceService {
         void dealsService.syncDealCompletionFromRepairs(tenantId, dealId, _user);
       }
 
-      return { success: true, totalPaid, count: orders.length, transactionsCount };
+      return {
+        success: true,
+        totalPaid: Math.round(totalPaid * 100) / 100,
+        count: orders.length,
+        transactionsCount,
+      };
     });
   }
 

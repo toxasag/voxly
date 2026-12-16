@@ -159,6 +159,7 @@ export const batchPaymentSchema = z.object({
   category_id: optionalUuid,
   works_category_id: optionalUuid,
   parts_category_id: optionalUuid,
+  courier_category_id: optionalUuid,
   split_works_and_parts: z.boolean().default(true),
   description: z.string().max(500).optional().or(z.literal("")),
 });
