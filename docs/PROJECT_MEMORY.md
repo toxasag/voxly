@@ -2741,3 +2741,14 @@
   - `backend/src/modules/crm/identity-resolution.ts`: расширены `STOP_WORDS_SET`, `NON_NAME_SUFFIX_RE` и `KNOWN_SAFE_NAMES`; в правиле 4 строчное слово после `я` принимается только при наличии в `KNOWN_SAFE_NAMES`, а в правиле 5 (`[Имя] я`) требуется наличие в `KNOWN_SAFE_NAMES` + проверки `isLikelyNonNameWord` и `isPlaceholderName`.
   - `backend/src/tests/identity-resolution.test.ts`: добавлены регрессионные тесты на все 6 прод-кейсов (`Хотел`, `Пенсионерка`, `Гражданин Снг`, `Подхожу`, `До 800000`) и валидные представления (`Я Наталья`, `Я Иван Иванов`).
 - **Верификация:** `git diff --check` и strict TS grep чистые; `tsc --noEmit` и `vitest` в worktree не запускались из-за отсутствия `node_modules`; деплой на прод не выполнялся.
+
+### 2026-12-17 — Сквозная проверка провайдера NoirLight (`prov-custom-noirlight`) и синхронизация каталога моделей
+- **Результаты сквозной проверки (прод `getvoxly-backend-1` + `https://noirlight.pro/v1`):**
+  1. Конфигурация `prov-custom-noirlight` в `platform_config` активна (`baseUrl: "https://noirlight.pro/v1"`, 1 зашифрованный ключ), `testLlmConnection` возвращает `success: true`, `modelsCount: 16`.
+  2. Живой список моделей `GET /models` (200 OK): `qwen-plus`, `qwen-plus-latest`, `qwen-max`, `qwen-long`, `qwen3.6-27b`, `glm-5.3-flash-cc`, `minimax-m3.1-flash-cc`, `deepseek-v3.2-guiji-cc`, `Qwen/Qwen3-Omni-30B-A3B-Instruct`, `Qwen/Qwen3.5-27B`, `Qwen/Qwen3.5-35B-A3B`, `Qwen/Qwen3.5-9B`, `ByteDance-Seed/Seed-OSS-36B-Instruct`, `rimu-auto`, `rimu-fast`, `rimu-stable`.
+  3. Живой вызов `SmartModelRouter.execute` и `SmartModelRouter.stream` на `qwen-plus` успешен (`1639 мс` non-stream, `1117 мс` stream); таймаут `glm-5.3-flash-cc` (`15007 мс`) корректно отрабатывает фоллбэк на `qwen-plus`; `glm-4.5` маппится на `qwen-plus-latest` (`2181 мс`).
+- **Найденные и исправленные дефекты:**
+  - `backend/src/modules/ai/ai-pricing.ts`: живые модели NoirLight (`qwen-plus`, `qwen-plus-latest`, `qwen3.6-27b`, `qwen-max`, `qwen-long`, `glm-5.3-flash-cc`, `deepseek-v3.2-guiji-cc`) отсутствовали в `AI_MODEL_IDS` и `AI_MODEL_CATALOG`, из-за чего `isAiModelId(agent.model)` в `AgentPipelineService` сбрасывал их на `FALLBACK_MODEL` (`gemini-3.5-flash-lite`). Добавлены в `AiModelId`, `AI_MODEL_IDS` и `AI_MODEL_CATALOG`.
+  - `backend/src/modules/ai/gateway/model-tier-router.ts`: добавлен маппинг legacy-алиасов `glm-5.3` → `glm-5.3-flash-cc` и `nemotron-super` → `qwen-plus-latest`.
+  - `frontend/src/lib/ai-bots/ai-bots.types.ts`: живые модели NoirLight добавлены в `MODEL_CATALOG` с сохранением legacy-алиасов.
+- **Верификация:** `git diff --check` и strict TS grep чистые; деплой на прод не запускался.
