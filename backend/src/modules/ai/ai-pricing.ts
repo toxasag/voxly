@@ -11,6 +11,13 @@
 // ---------------------------------------------------------------------------
 
 export type AiModelId =
+  | "qwen-plus"
+  | "qwen-plus-latest"
+  | "qwen3.6-27b"
+  | "qwen-max"
+  | "qwen-long"
+  | "glm-5.3-flash-cc"
+  | "deepseek-v3.2-guiji-cc"
   | "glm-4.5"
   | "glm-5.3"
   | "qwen3.8-27b"
@@ -30,6 +37,13 @@ export type AiModelId =
   | (string & {});
 
 export const AI_MODEL_IDS: readonly string[] = [
+  "qwen-plus",
+  "qwen-plus-latest",
+  "qwen3.6-27b",
+  "qwen-max",
+  "qwen-long",
+  "glm-5.3-flash-cc",
+  "deepseek-v3.2-guiji-cc",
   "glm-4.5",
   "qwen3.8-27b",
   "glm-5.3",
@@ -66,6 +80,62 @@ export interface AiModelPricing {
  * переведённому из рублей в копейки: там 0.45 ₽ — это 45 копеек.
  */
 export const AI_MODEL_CATALOG: Record<AiModelId, AiModelPricing> = {
+  "qwen-plus": {
+    id: "qwen-plus",
+    label: "Qwen Plus (NoirLight) — Рекомендуемая",
+    provider: "custom",
+    contextWindow: 128_000,
+    costInPer1k: 5,
+    costOutPer1k: 20,
+  },
+  "qwen-plus-latest": {
+    id: "qwen-plus-latest",
+    label: "Qwen Plus Latest (NoirLight)",
+    provider: "custom",
+    contextWindow: 128_000,
+    costInPer1k: 5,
+    costOutPer1k: 20,
+  },
+  "qwen3.6-27b": {
+    id: "qwen3.6-27b",
+    label: "Qwen 3.6 27B (NoirLight)",
+    provider: "custom",
+    contextWindow: 128_000,
+    costInPer1k: 5,
+    costOutPer1k: 20,
+  },
+  "qwen-max": {
+    id: "qwen-max",
+    label: "Qwen Max (NoirLight)",
+    provider: "custom",
+    contextWindow: 128_000,
+    costInPer1k: 20,
+    costOutPer1k: 60,
+  },
+  "qwen-long": {
+    id: "qwen-long",
+    label: "Qwen Long (NoirLight)",
+    provider: "custom",
+    contextWindow: 256_000,
+    costInPer1k: 5,
+    costOutPer1k: 20,
+  },
+  "glm-5.3-flash-cc": {
+    id: "glm-5.3-flash-cc",
+    label: "GLM 5.3 Flash (NoirLight)",
+    provider: "custom",
+    contextWindow: 128_000,
+    costInPer1k: 5,
+    costOutPer1k: 20,
+  },
+  "deepseek-v3.2-guiji-cc": {
+    id: "deepseek-v3.2-guiji-cc",
+    label: "DeepSeek V3.2 (NoirLight)",
+    provider: "custom",
+    contextWindow: 128_000,
+    costInPer1k: 5,
+    costOutPer1k: 20,
+  },
   "glm-4.5": {
     id: "glm-4.5",
     label: "GLM 4.5 (NoirLight)",

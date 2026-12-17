@@ -247,7 +247,7 @@ export class ModelTierRouter {
     if (clean.startsWith("gemini/")) clean = clean.replace(/^gemini\//, "");
     const lower = clean.toLowerCase();
     if (lower === "qwen3.8-27b") return "qwen3.6-27b";
-    if (lower === "glm-5.3-flash") return "glm-5.3-flash-cc";
+    if (lower === "glm-5.3-flash" || lower === "glm-5.3") return "glm-5.3-flash-cc";
     if (
       lower === "agnes-3.0-flash" ||
       lower === "step-3.5-flash" ||
@@ -258,6 +258,7 @@ export class ModelTierRouter {
       lower === "glm-4-flash" ||
       lower === "qwen-omni-plus" ||
       lower === "qwen-omni-flash" ||
+      lower === "nemotron-super" ||
       lower === "laguna"
     ) {
       return "qwen-plus-latest";
