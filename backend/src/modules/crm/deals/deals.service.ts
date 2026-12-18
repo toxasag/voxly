@@ -2,6 +2,7 @@ import { nullIfBlank } from "../../../lib/string.utils.js";
 import {
   appendExcludedIdsCondition,
   buildSortOrderBy,
+  extractCanonicalPhoneNeedle,
   nullableTextExpr,
   type SortDirection,
 } from "../../../lib/table-query.js";
@@ -315,8 +316,27 @@ export class DealsService {
     }
 
     if (options.search !== undefined && options.search.trim().length > 0) {
-      params.push(`%${options.search.trim()}%`);
+      const trimmedSearch = options.search.trim();
+      params.push(`%${trimmedSearch}%`);
       const placeholder = `$${params.length}`;
+
+      const phoneNeedle = extractCanonicalPhoneNeedle(trimmedSearch);
+      let contactPhoneDigitsSql = "";
+      let companyPhoneDigitsSql = "";
+      if (phoneNeedle !== null) {
+        params.push(`%${phoneNeedle}%`);
+        const phonePlaceholder = `$${params.length}`;
+        contactPhoneDigitsSql = `
+                OR regexp_replace(COALESCE(ct.phone, ''), '\\D', '', 'g') LIKE ${phonePlaceholder}
+                OR regexp_replace(COALESCE(ct.whatsapp, ''), '\\D', '', 'g') LIKE ${phonePlaceholder}
+                OR EXISTS (
+                  SELECT 1 FROM jsonb_array_elements(COALESCE(ct.additional_phones, '[]'::jsonb)) AS ep
+                  WHERE regexp_replace(COALESCE(ep->>'number', ''), '\\D', '', 'g') LIKE ${phonePlaceholder}
+                )`;
+        companyPhoneDigitsSql = `
+                OR regexp_replace(COALESCE(co.phone, ''), '\\D', '', 'g') LIKE ${phonePlaceholder}`;
+      }
+
       conditions.push(
         `(d.title ILIKE ${placeholder}
           OR d.description ILIKE ${placeholder}
@@ -326,13 +346,29 @@ export class DealsService {
               AND (
                 ct.first_name ILIKE ${placeholder}
                 OR ct.last_name ILIKE ${placeholder}
+                OR CONCAT_WS(' ', ct.first_name, ct.last_name) ILIKE ${placeholder}
                 OR ct.phone ILIKE ${placeholder}
+                OR ct.whatsapp ILIKE ${placeholder}
+                OR ct.email ILIKE ${placeholder}
+                OR ct.telegram_username ILIKE ${placeholder}
+                OR EXISTS (
+                  SELECT 1 FROM jsonb_array_elements(COALESCE(ct.additional_phones, '[]'::jsonb)) AS ep
+                  WHERE ep->>'number' ILIKE ${placeholder}
+                )
+                OR EXISTS (
+                  SELECT 1 FROM jsonb_array_elements(COALESCE(ct.socials, '[]'::jsonb)) AS sc
+                  WHERE sc->>'value' ILIKE ${placeholder}
+                )${contactPhoneDigitsSql}
               )
           )
           OR EXISTS (
             SELECT 1 FROM companies co
             WHERE co.id = d.company_id AND co.tenant_id = d.tenant_id AND co.deleted_at IS NULL
-              AND (co.name ILIKE ${placeholder} OR co.phone ILIKE ${placeholder})
+              AND (
+                co.name ILIKE ${placeholder}
+                OR co.phone ILIKE ${placeholder}
+                OR co.email ILIKE ${placeholder}${companyPhoneDigitsSql}
+              )
           ))`,
       );
     }
@@ -1057,62 +1093,72 @@ export class DealsService {
     if (!dealId) return;
 
     try {
-      // 1. Проверяем, есть ли наряды у этой сделки и все ли они выданы и оплачены
-      const stats = await queryOne<{
-        total_orders: string;
-        completed_paid_orders: string;
-      }>(
-        `SELECT
-           COUNT(*)::text AS total_orders,
-           COUNT(*) FILTER (WHERE status = 'issued' AND payment_status = 'paid')::text AS completed_paid_orders
-         FROM repair_orders
-         WHERE tenant_id = $1 AND deal_id = $2 AND deleted_at IS NULL`,
-        [tenantId, dealId],
-      );
+      const target = await withTenant(tenantId, async (tx) => {
+        // 1. Проверяем, есть ли активные (не отменённые) наряды у этой сделки и все ли они выданы и оплачены
+        const stats = await tx.queryOne<{
+          active_orders: string;
+          completed_paid_orders: string;
+        }>(
+          `SELECT
+             COUNT(*) FILTER (WHERE status NOT IN ('cancelled', 'rejected'))::text AS active_orders,
+             COUNT(*) FILTER (WHERE status = 'issued' AND payment_status = 'paid')::text AS completed_paid_orders
+           FROM repair_orders
+           WHERE tenant_id = $1 AND deal_id = $2 AND deleted_at IS NULL`,
+          [tenantId, dealId],
+        );
 
-      const total = parseInt(stats?.total_orders ?? "0", 10);
-      const completedPaid = parseInt(stats?.completed_paid_orders ?? "0", 10);
+        const activeOrders = parseInt(stats?.active_orders ?? "0", 10);
+        const completedPaid = parseInt(stats?.completed_paid_orders ?? "0", 10);
 
-      // Если нарядов нет или не все выданы и оплачены — завершать сделку нельзя
-      if (total === 0 || total !== completedPaid) {
+        // Если нарядов нет или не все активные выданы и оплачены — завершать сделку нельзя
+        if (activeOrders === 0 || activeOrders !== completedPaid) {
+          return null;
+        }
+
+        // 2. Получаем сделку и проверяем, не завершена ли она уже успешно
+        const deal = await tx.queryOne<{
+          id: string;
+          pipeline_id: string;
+          stage_id: string;
+          created_by: string;
+          owner_id: string | null;
+          is_won: boolean;
+        }>(
+          `SELECT d.id, d.pipeline_id, d.stage_id, d.created_by, d.owner_id, s.is_won
+           FROM deals d
+           JOIN stages s ON s.id = d.stage_id
+           WHERE d.tenant_id = $1 AND d.id = $2 AND d.deleted_at IS NULL`,
+          [tenantId, dealId],
+        );
+
+        if (!deal || deal.is_won) {
+          return null;
+        }
+
+        // 3. Находим стадию «Успешно реализовано» (is_won = true) воронки сделки
+        const wonStage = await tx.queryOne<{ id: string }>(
+          `SELECT id FROM stages
+           WHERE pipeline_id = $1 AND is_won = true
+           ORDER BY sort_order ASC
+           LIMIT 1`,
+          [deal.pipeline_id],
+        );
+
+        if (!wonStage || wonStage.id === deal.stage_id) {
+          return null;
+        }
+
+        return {
+          stageId: wonStage.id,
+          changedBy: authorId || deal.owner_id || deal.created_by,
+        };
+      });
+
+      if (!target) {
         return;
       }
 
-      // 2. Получаем сделку и проверяем, не завершена ли она уже успешно
-      const deal = await queryOne<{
-        id: string;
-        pipeline_id: string;
-        stage_id: string;
-        created_by: string;
-        owner_id: string | null;
-        is_won: boolean;
-      }>(
-        `SELECT d.id, d.pipeline_id, d.stage_id, d.created_by, d.owner_id, s.is_won
-         FROM deals d
-         JOIN stages s ON s.id = d.stage_id
-         WHERE d.tenant_id = $1 AND d.id = $2 AND d.deleted_at IS NULL`,
-        [tenantId, dealId],
-      );
-
-      if (!deal || deal.is_won) {
-        return;
-      }
-
-      // 3. Находим стадию «Успешно реализовано» (is_won = true) воронки сделки
-      const wonStage = await queryOne<{ id: string }>(
-        `SELECT id FROM stages
-         WHERE pipeline_id = $1 AND is_won = true
-         ORDER BY sort_order ASC
-         LIMIT 1`,
-        [deal.pipeline_id],
-      );
-
-      if (!wonStage || wonStage.id === deal.stage_id) {
-        return;
-      }
-
-      const changedBy = authorId || deal.owner_id || deal.created_by;
-      await this.moveStage(tenantId, dealId, wonStage.id, changedBy);
+      await this.moveStage(tenantId, dealId, target.stageId, target.changedBy);
     } catch (err) {
       console.error("[deals.service] Failed to sync deal completion from repairs:", { err, dealId });
     }

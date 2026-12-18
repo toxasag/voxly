@@ -46,6 +46,7 @@ interface ChannelAccountRow {
   cred_phone?: string | null;
   cred_bot?: string | null;
   cred_provider?: string | null;
+  cred_max_link?: string | null;
   has_session?: boolean;
 }
 
@@ -71,6 +72,7 @@ function toDTO(row: ChannelAccountRow): ChannelAccountDTO {
     isEnabled: row.status === "connected",
     hasCredentials: row.has_credentials,
     provider: row.cred_provider ?? null,
+    maxLink: row.cred_max_link ?? null,
     credentials: row.credentials,
     remoteUserId: row.remote_user_id,
     lastSyncAt: toIso(row.last_sync_at),
@@ -101,6 +103,7 @@ const SELECT_COLUMNS = `id, channel, label, external_id, status, status_message,
         credentials->>'phone' AS cred_phone,
         credentials->>'telegramBot' AS cred_bot,
         COALESCE(credentials->>'provider', credentials->>'adapter') AS cred_provider,
+        credentials->>'maxLink' AS cred_max_link,
         (credentials ? 'session') AS has_session,
         remote_user_id, last_sync_at,
         history_sync_status, history_sync_total, history_sync_processed, history_sync_messages, history_sync_error, history_sync_started_at, history_sync_finished_at,
@@ -127,6 +130,7 @@ export class ChannelsService {
               c.credentials->>'phone' AS cred_phone,
               c.credentials->>'telegramBot' AS cred_bot,
               COALESCE(c.credentials->>'provider', c.credentials->>'adapter') AS cred_provider,
+              c.credentials->>'maxLink' AS cred_max_link,
               (c.credentials ? 'session') AS has_session,
               c.remote_user_id, c.last_sync_at,
               c.history_sync_status, c.history_sync_total, c.history_sync_processed, c.history_sync_messages, c.history_sync_error, c.history_sync_started_at, c.history_sync_finished_at,
@@ -165,6 +169,7 @@ export class ChannelsService {
               c.credentials->>'phone' AS cred_phone,
               c.credentials->>'telegramBot' AS cred_bot,
               COALESCE(c.credentials->>'provider', c.credentials->>'adapter') AS cred_provider,
+              c.credentials->>'maxLink' AS cred_max_link,
               (c.credentials ? 'session') AS has_session,
               c.remote_user_id, c.last_sync_at, c.connected_at, c.created_at
        FROM channel_accounts c

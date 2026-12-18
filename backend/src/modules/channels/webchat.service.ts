@@ -6,6 +6,7 @@ import { extractPhoneNumber, extractEmailAddress } from "../crm/channel-identity
 import { extractNameFromText } from "../crm/identity-resolution.js";
 import { preChatModalService } from "../analytics/prechat-modal.service.js";
 import { GeoEnrichmentService } from "../../services/geo-enrichment.service.js";
+import { normalizeMaxUrl } from "./channel-links.service.js";
 
 // ---------------------------------------------------------------------------
 // Сервис публичного онлайн-чата на сайте (WebChat).
@@ -21,6 +22,8 @@ export interface WebchatMessengerButton {
   label: string;
   url: string;
   handle?: string;
+  accountType?: "bot" | "user_api" | "whatsapp" | "max";
+  channelAccountId?: string;
 }
 
 export type WebchatAttentionEffect = "none" | "shimmer" | "pulse" | "glow" | "bounce";
@@ -125,6 +128,7 @@ export interface WebchatMessageInput {
   visitCount?: number;
   pageHistory?: Array<{ step: number; time: string; url: string }>;
   isDraft?: boolean;
+  signal?: AbortSignal;
 }
 
 export interface WebchatMessageResult {
@@ -314,18 +318,71 @@ export class WebchatService {
 
     const messengerButtons: WebchatMessengerButton[] = [];
 
-    if (rawTg && (messengerBannerMode === "multi" ? tgEnabled : singleTarget === "telegram")) {
-      const clean = rawTg.replace(/^https?:\/\/t\.me\//, "").replace(/^@/, "");
+    let resolvedTg = rawTg;
+    const tgAccId = typeof creds.telegramAccountId === "string" ? creds.telegramAccountId : "";
+    let resolvedTgAccountType: "bot" | "user_api" = /bot$/i.test(resolvedTg.replace(/^https?:\/\/t\.me\//, "").replace(/^@/, ""))
+      ? "bot"
+      : "user_api";
+    let resolvedTgAccountId: string | undefined = tgAccId && tgAccId.length === 36 ? tgAccId : undefined;
+
+    if (tgAccId || !resolvedTg) {
+      const tgAccount = await runWithPlatformScope(() =>
+        queryOne<ChannelAccountRow & { channel: string }>(
+          `SELECT id, tenant_id, channel, label, status, external_id, credentials
+           FROM channel_accounts
+           WHERE tenant_id = $1
+             AND channel IN ('telegram', 'telegram_bot')
+             AND deleted_at IS NULL
+             AND (
+               id = $2::uuid
+               OR external_id = $3
+               OR credentials->>'username' = $4
+             )
+           ORDER BY CASE WHEN id = $2::uuid THEN 0 ELSE 1 END, created_at ASC
+           LIMIT 1`,
+          [
+            account.tenant_id,
+            tgAccId && tgAccId.length === 36 ? tgAccId : "00000000-0000-0000-0000-000000000000",
+            rawTg,
+            rawTg.replace(/^https?:\/\/t\.me\//, "").replace(/^@/, ""),
+          ],
+        ),
+      );
+      if (tgAccount) {
+        resolvedTgAccountId = tgAccount.id;
+        const tCreds = (tgAccount.credentials ?? {}) as Record<string, unknown>;
+        if (tgAccount.channel === "telegram_bot" || tCreds.botToken || tCreds.token) {
+          resolvedTgAccountType = "bot";
+        } else if (typeof tCreds.session === "string" && tCreds.session.length > 0) {
+          resolvedTgAccountType = "user_api";
+        }
+        if (!resolvedTg) {
+          const cand =
+            (typeof tCreds.username === "string" && tCreds.username.trim()) ||
+            (typeof tCreds.telegramBot === "string" && tCreds.telegramBot.trim()) ||
+            tgAccount.external_id;
+          if (cand && !/^\d+$/.test(cand.replace(/^@/, ""))) {
+            resolvedTg = cand;
+          }
+        }
+      }
+    }
+
+    if (resolvedTg && (messengerBannerMode === "multi" ? tgEnabled : singleTarget === "telegram")) {
+      const clean = resolvedTg.replace(/^https?:\/\/t\.me\//, "").replace(/^@/, "");
       messengerButtons.push({
         type: "telegram",
         label: "Telegram",
         url: `https://t.me/${clean}`,
         handle: `@${clean}`,
+        accountType: resolvedTgAccountType,
+        channelAccountId: resolvedTgAccountId,
       });
     }
 
     let resolvedWaPhone = rawWa;
     const waAccId = typeof creds.whatsappAccountId === "string" ? creds.whatsappAccountId : "";
+    let resolvedWaAccountId: string | undefined = waAccId && waAccId.length === 36 ? waAccId : undefined;
     if (waAccId || (rawWa && rawWa.replace(/\D/g, "").length < 10)) {
       const waAccount = await runWithPlatformScope(() =>
         queryOne<ChannelAccountRow>(
@@ -344,6 +401,7 @@ export class WebchatService {
         ),
       );
       if (waAccount) {
+        resolvedWaAccountId = waAccount.id;
         const waCreds = (waAccount.credentials ?? {}) as Record<string, unknown>;
         const cand = String(waCreds.phone || waCreds.ownerJid || waAccount.external_id || "");
         if (cand.replace(/\D/g, "").length >= 10) {
@@ -362,19 +420,23 @@ export class WebchatService {
           label: "WhatsApp",
           url: waUrl,
           handle: resolvedWaPhone.startsWith("+") ? resolvedWaPhone : `+${waDigits}`,
+          accountType: "whatsapp",
+          channelAccountId: resolvedWaAccountId,
         });
       }
     }
 
     let resolvedMax = rawMax;
     const maxAccId = typeof creds.maxAccountId === "string" ? creds.maxAccountId : "";
+    let resolvedMaxAccountId: string | undefined = maxAccId && maxAccId.length === 36 ? maxAccId : undefined;
+    let resolvedMaxAccountType: "max" | "bot" = "max";
     if (maxAccId || !resolvedMax || resolvedMax === "id505030516451_bot" || /^\d+$/.test(resolvedMax)) {
       const maxAccount = await runWithPlatformScope(() =>
-        queryOne<ChannelAccountRow>(
-          `SELECT id, tenant_id, label, status, external_id, credentials
+        queryOne<ChannelAccountRow & { channel: string }>(
+          `SELECT id, tenant_id, channel, label, status, external_id, credentials
            FROM channel_accounts
            WHERE tenant_id = $1
-             AND channel = 'max'
+             AND channel IN ('max', 'max_bot')
              AND deleted_at IS NULL
              AND (
                id = $2::uuid
@@ -385,6 +447,8 @@ export class WebchatService {
         ),
       );
       if (maxAccount) {
+        resolvedMaxAccountId = maxAccount.id;
+        if (maxAccount.channel === "max_bot") resolvedMaxAccountType = "bot";
         const mCreds = (maxAccount.credentials ?? {}) as Record<string, unknown>;
         const cand = typeof mCreds.maxLink === "string" ? mCreds.maxLink.trim() : "";
         if (cand) {
@@ -394,28 +458,15 @@ export class WebchatService {
     }
 
     if (resolvedMax && (messengerBannerMode === "multi" ? maxEnabled : singleTarget === "max")) {
-      const trimmed = resolvedMax.trim();
-      let maxUrl: string | null = null;
-      if (trimmed.startsWith("https://") || trimmed.startsWith("http://")) {
-        maxUrl = trimmed;
-      } else if (trimmed.startsWith("max.ru/")) {
-        maxUrl = `https://${trimmed}`;
-      } else if (trimmed.startsWith("u/") || trimmed.startsWith("/u/")) {
-        const path = trimmed.replace(/^\/+/, "");
-        maxUrl = `https://max.ru/${path}`;
-      } else {
-        const clean = trimmed.replace(/^@/, "");
-        if (!/^\d+$/.test(clean) && clean !== "id505030516451_bot") {
-          maxUrl = `https://max.ru/${clean}`;
-        }
-      }
-
+      const maxUrl = normalizeMaxUrl(resolvedMax);
       if (maxUrl) {
         messengerButtons.push({
           type: "max",
           label: "MAX",
           url: maxUrl,
           handle: resolvedMax,
+          accountType: resolvedMaxAccountType,
+          channelAccountId: resolvedMaxAccountId,
         });
       }
     }
@@ -441,11 +492,14 @@ export class WebchatService {
     const defaultProactiveMessage =
       locale === "en"
         ? "Hello! I am online, feel free to ask any questions!"
-        : "Здравствуйте! Я онлайн, спрашивайте — готов вам помочь.";
+        : "Здравствуйте! Я онлайн, спрашивайте — с радостью помогу вам.";
 
+    const rawProactiveMessage =
+      typeof creds.proactiveMessage === "string" ? creds.proactiveMessage.trim() : "";
     const proactiveMessage =
-      typeof creds.proactiveMessage === "string" && creds.proactiveMessage.trim().length > 0
-        ? creds.proactiveMessage.trim()
+      rawProactiveMessage.length > 0 &&
+      rawProactiveMessage !== "Здравствуйте! Я онлайн, спрашивайте — готов вам помочь."
+        ? rawProactiveMessage
         : defaultProactiveMessage;
 
     const badgeEnabled = creds.badgeEnabled !== undefined ? Boolean(creds.badgeEnabled) : true;
@@ -583,10 +637,10 @@ export class WebchatService {
       messengerBannerMode,
       singleTarget,
       messengerButtons,
-      telegramBot: rawTg ? rawTg.replace(/^@/, "") : undefined,
+      telegramBot: resolvedTg ? resolvedTg.replace(/^https?:\/\/t\.me\//, "").replace(/^@/, "") : undefined,
       showTelegramBanner: showMessengerBanner && messengerButtons.some((b) => b.type === "telegram"),
-      whatsappPhone: rawWa || undefined,
-      maxLink: rawMax || undefined,
+      whatsappPhone: resolvedWaPhone || undefined,
+      maxLink: resolvedMax || undefined,
       consultantName: typeof creds.consultantName === "string" && creds.consultantName.trim().length > 0 ? creds.consultantName.trim() : undefined,
       consultantAvatar,
       avatarType,
@@ -620,6 +674,10 @@ export class WebchatService {
    * Обработка входящего сообщения от посетителя сайта с гарантией очередности (Session Lock).
    */
   async processIncomingMessage(input: WebchatMessageInput): Promise<WebchatMessageResult> {
+    if (input.signal?.aborted) {
+      return { dealId: "", contactId: "", replies: [], status: "queued" };
+    }
+
     const sessionKey = `${input.channelAccountId}:${input.visitorId}`;
     const previousLock = WebchatService.sessionLocks.get(sessionKey) || Promise.resolve();
 
@@ -629,19 +687,40 @@ export class WebchatService {
     });
     WebchatService.sessionLocks.set(sessionKey, currentLock);
 
-    // Ожидаем завершения предыдущего обращения по этой же сессии (с защитой от зависания и ошибок)
+    // Ожидаем завершения предыдущего обращения по этой же сессии (не дольше 15 с и прерываемся при обрыве клиента)
     let lockTimer: ReturnType<typeof setTimeout> | undefined;
+    let onAbortLock: (() => void) | undefined;
     try {
-      await Promise.race([
+      const racers: Array<Promise<void>> = [
         previousLock.catch(() => {}),
         new Promise<void>((resolve) => {
-          lockTimer = setTimeout(resolve, 20000);
+          lockTimer = setTimeout(resolve, 15_000);
         }),
-      ]);
+      ];
+      if (input.signal) {
+        racers.push(
+          new Promise<void>((resolve) => {
+            onAbortLock = () => resolve();
+            input.signal?.addEventListener("abort", onAbortLock, { once: true });
+          }),
+        );
+      }
+      await Promise.race(racers);
     } finally {
       if (lockTimer !== undefined) {
         clearTimeout(lockTimer);
       }
+      if (onAbortLock && input.signal) {
+        input.signal.removeEventListener("abort", onAbortLock);
+      }
+    }
+
+    if (input.signal?.aborted) {
+      releaseLock();
+      if (WebchatService.sessionLocks.get(sessionKey) === currentLock) {
+        WebchatService.sessionLocks.delete(sessionKey);
+      }
+      return { dealId: "", contactId: "", replies: [], status: "queued" };
     }
 
     try {
@@ -655,6 +734,7 @@ export class WebchatService {
   }
 
   private async executeProcessIncomingMessage(input: WebchatMessageInput): Promise<WebchatMessageResult> {
+    const requestStartedAt = new Date();
     const account = await this.resolveAccount(input.channelAccountId);
 
     const text = input.text ? input.text.trim() : "";
@@ -915,6 +995,8 @@ export class WebchatService {
     }
 
     // Передаем агенту чистый вопрос и структурированный контекст текущей страницы (URL, title, pathname)
+    const aiBudgetMs = 32_000;
+    const aiStartedAt = Date.now();
     let outcome = await runWithTenantContext(account.tenantId, () =>
       this.agentPipeline.prepareReply({
         tenantId: account.tenantId,
@@ -929,29 +1011,36 @@ export class WebchatService {
           pathname: input.pathname,
           referrer: input.referrer,
         },
+        signal: input.signal,
+        totalTimeoutMs: aiBudgetMs,
       }),
     );
 
-    // При кратковременном отказе LLM (спайк 429 или секундная перегрузка) делаем одну повторную попытку
-    // через 2 секунды перед отправкой операторской заглушки, спасая лид от потери
-    if (outcome.kind === "llm_failed") {
-      await new Promise((resolve) => setTimeout(resolve, 2000));
-      outcome = await runWithTenantContext(account.tenantId, () =>
-        this.agentPipeline.prepareReply({
-          tenantId: account.tenantId,
-          channelAccountId: account.id,
-          chatId: input.visitorId,
-          text,
-          channelType: "онлайн-чат на сайте",
-          dealId: crmResult.dealId,
-          pageContext: {
-            pageUrl: input.pageUrl,
-            pageTitle: input.pageTitle,
-            pathname: input.pathname,
-            referrer: input.referrer,
-          },
-        }),
-      );
+    // Повторную попытку делаем только при быстром сбое (успело уложиться < 16 с) и если клиент ещё ждёт ответа
+    const firstAttemptElapsedMs = Date.now() - aiStartedAt;
+    if (outcome.kind === "llm_failed" && !input.signal?.aborted && firstAttemptElapsedMs < 16_000) {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      if (!input.signal?.aborted) {
+        const remainingBudgetMs = Math.max(10_000, aiBudgetMs - (Date.now() - aiStartedAt));
+        outcome = await runWithTenantContext(account.tenantId, () =>
+          this.agentPipeline.prepareReply({
+            tenantId: account.tenantId,
+            channelAccountId: account.id,
+            chatId: input.visitorId,
+            text,
+            channelType: "онлайн-чат на сайте",
+            dealId: crmResult.dealId,
+            pageContext: {
+              pageUrl: input.pageUrl,
+              pageTitle: input.pageTitle,
+              pathname: input.pathname,
+              referrer: input.referrer,
+            },
+            signal: input.signal,
+            totalTimeoutMs: remainingBudgetMs,
+          }),
+        );
+      }
     }
 
     const botSenderName = account.consultantName || account.botName || "Онлайн-консультант";
@@ -1007,8 +1096,63 @@ export class WebchatService {
     }
 
     // 5. Если AI-агент не ответил (нет агента, агент на паузе, ошибка модели, недостаточный баланс) —
-    // отправляем автоответ виджета и ОБЯЗАТЕЛЬНО фиксируем его в CRM в deal_messages.
+    // отправляем автоответ виджета и ОБЯЗАТЕЛЬНО фиксируем его в CRM в deal_messages,
+    // НО никогда не перезаписываем чат заглушкой, если клиент уже оборвал запрос
+    // или параллельный запрос/ретрай уже отправил живой ответ.
     if (crmResult.dealId) {
+      if (input.signal?.aborted) {
+        this.log.info(
+          {
+            outcomeKind: outcome.kind,
+            tenantId: account.tenantId,
+            dealId: crmResult.dealId,
+            channelAccountId: account.id,
+            visitorId: input.visitorId,
+          },
+          `[WebchatService] Client aborted before reply (outcome: ${outcome.kind}), skipping fallback auto-reply`,
+        );
+        return {
+          dealId: crmResult.dealId,
+          contactId: crmResult.contactId,
+          replies: [],
+          status: "operator_needed",
+        };
+      }
+
+      const hasFreshRealReply = await runWithTenantContext(account.tenantId, async () => {
+        const row = await queryOne<{ id: string }>(
+          `SELECT id FROM deal_messages
+           WHERE tenant_id = $1 AND deal_id = $2
+             AND direction = 'outbound'
+             AND (
+               created_at >= $3
+               OR (source IN ('ai', 'manager') AND created_at > now() - interval '30 seconds')
+             )
+           LIMIT 1`,
+          [account.tenantId, crmResult.dealId, requestStartedAt],
+        );
+        return row !== null;
+      }).catch(() => false);
+
+      if (hasFreshRealReply) {
+        this.log.info(
+          {
+            outcomeKind: outcome.kind,
+            tenantId: account.tenantId,
+            dealId: crmResult.dealId,
+            channelAccountId: account.id,
+            visitorId: input.visitorId,
+          },
+          "[WebchatService] Outbound reply already delivered by a parallel request, skipping fallback auto-reply",
+        );
+        return {
+          dealId: crmResult.dealId,
+          contactId: crmResult.contactId,
+          replies: [],
+          status: "replied",
+        };
+      }
+
       this.log.warn(
         {
           outcomeKind: outcome.kind,

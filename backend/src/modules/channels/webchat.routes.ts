@@ -234,37 +234,51 @@ export const webchatRoutes: FastifyPluginAsync = async (app: FastifyInstance) =>
         request.ip;
       const userAgent = (request.headers["user-agent"] as string) || "";
 
-      const result = await service.processIncomingMessage({
-        channelAccountId,
-        visitorId: body.visitorId,
-        sessionId: body.sessionId,
-        text: body.text,
-        senderName: body.senderName,
-        senderPhone: body.senderPhone,
-        senderEmail: body.senderEmail,
-        attachment: body.attachment,
-        attachmentType: body.attachmentType,
-        pageUrl: body.pageUrl,
-        pageTitle: body.pageTitle,
-        pathname: body.pathname,
-        referrer: body.referrer,
-        utmTags: body.utmTags,
-        clickIds: body.clickIds as Record<string, string> | undefined,
-        analytics: body.analytics as Record<string, string | null> | undefined,
-        deviceFingerprint: body.deviceFingerprint,
-        deviceInfo: body.deviceInfo,
-        coords: body.coords,
-        clientIp,
-        userAgent,
-        ymUid: body.ymUid,
-        gaId: body.gaId,
-        fbId: body.fbId,
-        visitCount: body.visitCount,
-        pageHistory: body.pageHistory,
-        isDraft: body.isDraft,
-      });
+      // Слушаем reply.raw, а не request.raw: в Node.js 18+/22 request.raw эмитит close сразу после чтения тела запроса
+      const abortController = new AbortController();
+      const onClose = (): void => {
+        if (!reply.raw.writableEnded) {
+          abortController.abort();
+        }
+      };
+      reply.raw.on("close", onClose);
 
-      return reply.status(200).send({ data: result });
+      try {
+        const result = await service.processIncomingMessage({
+          channelAccountId,
+          visitorId: body.visitorId,
+          sessionId: body.sessionId,
+          text: body.text,
+          senderName: body.senderName,
+          senderPhone: body.senderPhone,
+          senderEmail: body.senderEmail,
+          attachment: body.attachment,
+          attachmentType: body.attachmentType,
+          pageUrl: body.pageUrl,
+          pageTitle: body.pageTitle,
+          pathname: body.pathname,
+          referrer: body.referrer,
+          utmTags: body.utmTags,
+          clickIds: body.clickIds as Record<string, string> | undefined,
+          analytics: body.analytics as Record<string, string | null> | undefined,
+          deviceFingerprint: body.deviceFingerprint,
+          deviceInfo: body.deviceInfo,
+          coords: body.coords,
+          clientIp,
+          userAgent,
+          ymUid: body.ymUid,
+          gaId: body.gaId,
+          fbId: body.fbId,
+          visitCount: body.visitCount,
+          pageHistory: body.pageHistory,
+          isDraft: body.isDraft,
+          signal: abortController.signal,
+        });
+
+        return reply.status(200).send({ data: result });
+      } finally {
+        reply.raw.off("close", onClose);
+      }
     },
   );
 

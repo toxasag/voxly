@@ -33,25 +33,11 @@ export class KeyPoolManager {
   async getKeysForProvider(provider: string, tenantId?: string): Promise<ProviderKeySlot[]> {
     const rawKeys: string[] = [];
 
+    let hasActiveDbProviderKeys = false;
+    let hasCustomGeminiBaseUrl = false;
+
     // 1. Читаем из платформенной конфигурации в БД
     try {
-      const config = await platformConfigService.getRotatedLlmConfig();
-      if (config) {
-        const isMatch =
-          (provider === "gemini" && (config.baseUrl.includes("googleapis.com") || config.providerId?.includes("gemini") || config.chatModel?.includes("gemini"))) ||
-          (provider === "openai" && (config.baseUrl.includes("openai.com") || config.providerId?.includes("openai") || config.chatModel?.includes("gpt") || config.chatModel?.includes("o1") || config.chatModel?.includes("o3"))) ||
-          (provider === "deepseek" && (config.baseUrl.includes("deepseek.com") || config.providerId?.includes("deepseek") || config.chatModel?.includes("deepseek"))) ||
-          (provider === "openrouter" && (config.baseUrl.includes("openrouter.ai") || config.providerId?.includes("openrouter"))) ||
-          (provider === "custom" && (config.providerId?.includes("custom") || (config.baseUrl && (config.baseUrl.includes("noirlight") || !config.baseUrl.includes("googleapis.com")))));
-        if (isMatch) {
-          if (config.allKeys && config.allKeys.length > 0) {
-            rawKeys.push(...config.allKeys);
-          } else if (config.apiKey) {
-            rawKeys.push(config.apiKey);
-          }
-        }
-      }
-
       const integrations = await platformConfigService.getEffectiveIntegrations();
       const matchedProviders = integrations.llmProviders.filter((p) => {
         if (!p.isActive || !p.apiKeys || p.apiKeys.length === 0) return false;
@@ -65,13 +51,36 @@ export class KeyPoolManager {
       });
 
       for (const prov of matchedProviders) {
-        if (prov.apiKeys) {
+        if (prov.apiKeys && prov.apiKeys.length > 0) {
+          hasActiveDbProviderKeys = true;
           rawKeys.push(...prov.apiKeys);
+          if (provider === "gemini" && prov.baseUrl && !prov.baseUrl.includes("googleapis.com")) {
+            hasCustomGeminiBaseUrl = true;
+          }
+        }
+      }
+
+      if (!hasActiveDbProviderKeys) {
+        const config = await platformConfigService.getRotatedLlmConfig();
+        if (config) {
+          const isMatch =
+            (provider === "gemini" && (config.baseUrl.includes("googleapis.com") || config.providerId?.includes("gemini"))) ||
+            (provider === "openai" && (config.baseUrl.includes("openai.com") || config.providerId?.includes("openai"))) ||
+            (provider === "deepseek" && (config.baseUrl.includes("deepseek.com") || config.providerId?.includes("deepseek"))) ||
+            (provider === "openrouter" && (config.baseUrl.includes("openrouter.ai") || config.providerId?.includes("openrouter"))) ||
+            (provider === "custom" && (config.providerId?.includes("custom") || (config.baseUrl && config.baseUrl.includes("noirlight"))));
+          if (isMatch) {
+            if (config.allKeys && config.allKeys.length > 0) {
+              rawKeys.push(...config.allKeys);
+            } else if (config.apiKey) {
+              rawKeys.push(config.apiKey);
+            }
+          }
         }
       }
     } catch {}
 
-    // 2. Читаем из переменных окружения
+    // 2. Читаем из переменных окружения (только при строгом совпадении домена или отсутствии активного пула в БД)
     try {
       const env = getEnv();
       if (provider === "gemini" && env.GEMINI_API_KEYS) {
@@ -87,21 +96,25 @@ export class KeyPoolManager {
         rawKeys.push(...process.env.DEEPSEEK_API_KEYS.split(/[\r\n,]+/).map((k) => k.trim()));
       }
       if (env.LLM_API_KEY && !rawKeys.includes(env.LLM_API_KEY.trim())) {
-        // Если настроен базовый шлюз LLM_API_BASE_URL (OmniRoute, OpenRouter, LiteLLM)
-        const baseUrl = env.LLM_API_BASE_URL || "";
+        // Не подмешиваем env.LLM_API_KEY в сторонние провайдеры (устраняет 401/ложные слоты для openai/deepseek/custom)
+        const baseUrl = (env.LLM_API_BASE_URL || "").toLowerCase();
+        const isKnownExternal =
+          baseUrl.includes("googleapis.com") ||
+          baseUrl.includes("openai.com") ||
+          baseUrl.includes("deepseek.com") ||
+          baseUrl.includes("openrouter.ai");
         const isMatch =
           (provider === "gemini" && baseUrl.includes("googleapis.com")) ||
           (provider === "openai" && baseUrl.includes("openai.com")) ||
           (provider === "deepseek" && baseUrl.includes("deepseek.com")) ||
           (provider === "openrouter" && baseUrl.includes("openrouter.ai")) ||
-          provider === "custom" ||
-          Boolean(baseUrl);
+          (provider === "custom" && !hasActiveDbProviderKeys && Boolean(baseUrl) && !isKnownExternal);
         if (isMatch) {
           rawKeys.push(env.LLM_API_KEY.trim());
         }
       }
     } catch {
-      if (process.env.LLM_API_KEY) {
+      if (!hasActiveDbProviderKeys && process.env.LLM_API_KEY) {
         rawKeys.push(process.env.LLM_API_KEY.trim());
       }
     }
@@ -110,7 +123,8 @@ export class KeyPoolManager {
     const isPlausibleApiKey = (k: string): boolean => {
       if (k.length < 12 || /[\s@]/.test(k) || !/^[\x21-\x7E]+$/.test(k)) return false;
       if (provider === "gemini") {
-        return k.startsWith("AIza") || k.startsWith("AQ.") || k.startsWith("sk-");
+        if (k.startsWith("AIza") || k.startsWith("AQ.")) return true;
+        return hasCustomGeminiBaseUrl && k.startsWith("sk-");
       }
       return true;
     };

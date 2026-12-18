@@ -240,8 +240,8 @@ export async function leadsRoutes(app: FastifyInstance): Promise<void> {
           [
             tenantId,
             firstName,
-            lastName || null,
-            body.phone?.trim() || null,
+            lastName || "",
+            body.phone?.trim() || "",
             body.email?.trim() || null,
             body.telegram?.trim() || null,
             body.channel || body.source || "lead",
@@ -399,8 +399,8 @@ export async function leadsRoutes(app: FastifyInstance): Promise<void> {
             [
               tenantId,
               firstName,
-              lastName || null,
-              body.phone?.trim() || null,
+              lastName || "",
+              body.phone?.trim() || "",
               body.email?.trim() || null,
               body.telegram?.trim() || null,
               body.channel || body.source || "lead",

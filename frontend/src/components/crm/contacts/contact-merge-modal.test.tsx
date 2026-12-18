@@ -45,6 +45,63 @@ vi.mock("@/lib/api/use-contacts", () => ({
     mutateAsync: mockMutateAsync,
     isPending: false,
   }),
+  useContactRelationsPreview: () => ({
+    data: {
+      contactIds: ["contact-1", "contact-2"],
+      totalContacts: 2,
+      contacts: [],
+      counts: {
+        deals: 7,
+        repairOrders: 2,
+        tasks: 4,
+        notes: 1,
+        activities: 3,
+        messages: 12,
+        companies: 2,
+        invoices: 1,
+        paidInvoices: 0,
+        transactions: 0,
+        conversions: 0,
+      },
+      perContactCounts: {
+        "contact-1": {
+          deals: 5,
+          repairOrders: 1,
+          tasks: 3,
+          notes: 1,
+          activities: 2,
+          messages: 8,
+          invoices: 1,
+          transactions: 0,
+        },
+        "contact-2": {
+          deals: 2,
+          repairOrders: 1,
+          tasks: 1,
+          notes: 0,
+          activities: 1,
+          messages: 4,
+          invoices: 0,
+          transactions: 0,
+        },
+      },
+      hasRelations: true,
+      hasProtectedFinance: false,
+      items: { deals: [], repairOrders: [], companies: [] },
+      conflicts: {
+        names: ["Основной Иван", "Дубликатов Иван"],
+        emails: ["ivan.main@test.ru", "ivan.dup@test.ru"],
+        companies: [
+          { id: null, name: "Главная Корп" },
+          { id: null, name: "Дубль Корп" },
+        ],
+        phones: ["+79998887766", "+79991112233"],
+        socials: [],
+        hasFieldConflicts: true,
+      },
+    },
+    isLoading: false,
+  }),
 }));
 
 const mockPrimary: ContactDTO = {
@@ -135,6 +192,28 @@ describe("ContactMergeModal", () => {
       expect(onMerged).toHaveBeenCalled();
       expect(onClose).toHaveBeenCalled();
     });
+  });
+
+  it("supports bulk merge mode with selectedContacts list", () => {
+    const mockSecondary: ContactDTO = {
+      ...mockPrimary,
+      id: "contact-2",
+      firstName: "Иван",
+      lastName: "Второй",
+    };
+
+    render(
+      <ContactMergeModal
+        open={true}
+        onClose={vi.fn()}
+        primaryContact={mockPrimary}
+        selectedContacts={[mockPrimary, mockSecondary]}
+        selectedContactIds={[mockPrimary.id, mockSecondary.id]}
+      />,
+    );
+
+    expect(screen.getByText("Сводка переносимых связей")).toBeDefined();
+    expect(screen.getByLabelText("Целевой контакт")).toBeDefined();
   });
 
   it("allows swapping primary and duplicate contacts", () => {

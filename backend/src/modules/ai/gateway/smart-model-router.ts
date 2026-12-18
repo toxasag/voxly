@@ -17,7 +17,15 @@ import {
   LlmGatewayExhaustedError,
 } from "./gateway.types.js";
 
-const DEFAULT_ATTEMPT_TIMEOUT_MS = 4_000;
+const DEFAULT_ATTEMPT_TIMEOUT_MS = 15_000;
+const DEFAULT_TOTAL_TIMEOUT_MS = 32_000;
+
+class EmptyCompletionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "EmptyCompletionError";
+  }
+}
 
 export interface SmartModelRouterInput {
   model: string;
@@ -135,8 +143,10 @@ export class SmartModelRouter {
 
     const first = envelope.choices[0] as { message?: { content?: unknown } };
     const content = first?.message?.content;
-    if (typeof content !== "string") {
-      throw new Error("В ответе LLM choices[0].message.content не является строкой");
+    if (typeof content !== "string" || content.trim().length === 0) {
+      throw new EmptyCompletionError(
+        "В ответе LLM choices[0].message.content отсутствует или пуст",
+      );
     }
 
     const usage = envelope.usage as Record<string, unknown> | undefined;
@@ -170,7 +180,9 @@ export class SmartModelRouter {
       ...defaultChain,
     ]));
 
-    const maxAttempts = options.maxAttempts ?? Math.min(Math.max(candidateModels.length * 3, 15), 24);
+    const totalTimeoutMs = options.totalTimeoutMs ?? DEFAULT_TOTAL_TIMEOUT_MS;
+    const totalDeadline = startedAt + totalTimeoutMs;
+    const maxAttempts = options.maxAttempts ?? Math.min(Math.max(candidateModels.length * 2, 6), 10);
     const globallyExcludedKeyIds = new Set<string>();
     const excludedKeyModelPairs = new Set<string>();
     const excludedModels = new Set<string>();
@@ -182,6 +194,11 @@ export class SmartModelRouter {
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       if (options.signal?.aborted) {
         throw new AppError(499, "CLIENT_CLOSED_REQUEST", "Запрос к LLM был отменен клиентом");
+      }
+
+      const remainingMs = totalDeadline - Date.now();
+      if (attempt > 0 && remainingMs < 1_500) {
+        break;
       }
 
       // Находим первую доступную модель из цепочки фоллбэка, у которой есть свободный ключ
@@ -248,12 +265,15 @@ export class SmartModelRouter {
       }
 
       const activeBaseUrl = selectedSlot.baseUrl || (await this.resolveBaseUrl(selectedModelProfile.provider));
-      const attemptTimeoutMs = options.timeoutMs ?? DEFAULT_ATTEMPT_TIMEOUT_MS;
+      const perAttemptTimeout = options.timeoutMs ?? DEFAULT_ATTEMPT_TIMEOUT_MS;
+      const budgetRemaining = Math.max(1_000, totalDeadline - Date.now());
+      const attemptTimeoutMs = Math.min(perAttemptTimeout, budgetRemaining);
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), attemptTimeoutMs);
+      const onExternalAbort = (): void => controller.abort();
 
       if (options.signal) {
-        options.signal.addEventListener("abort", () => controller.abort(), { once: true });
+        options.signal.addEventListener("abort", onExternalAbort, { once: true });
       }
 
       try {
@@ -273,8 +293,6 @@ export class SmartModelRouter {
           }),
           signal: controller.signal,
         });
-
-        clearTimeout(timeoutId);
 
         // 1. Успешный ответ
         if (response.ok) {
@@ -312,6 +330,9 @@ export class SmartModelRouter {
 
         // 2. Обработка ошибок HTTP
         const responseText = await response.text().catch(() => "");
+        console.warn(
+          `[SmartModelRouter] attempt=${attempt + 1}/${maxAttempts} model=${selectedSlot.model} provider=${selectedSlot.provider} key=${selectedSlot.maskedKey} status=${response.status} elapsedMs=${Date.now() - startedAt}`,
+        );
 
         // 2.1 Проверка на временную задержку активации IAM в Google Cloud (HTTP 403 / 400 propagation delay)
         if (isGoogleCloudPropagationDelay(response.status, responseText)) {
@@ -448,13 +469,25 @@ export class SmartModelRouter {
           `Ошибка вызова модели ${selectedSlot.model} (${response.status}): ${responseText.slice(0, 200)}`,
         );
       } catch (err) {
-        clearTimeout(timeoutId);
         if (options.signal?.aborted) {
           throw new AppError(499, "CLIENT_CLOSED_REQUEST", "Запрос был отменен");
         }
 
+        // Пустой content у thinking-модели при HTTP 200 -> сразу переключаемся на другую модель
+        if (err instanceof EmptyCompletionError) {
+          console.warn(
+            `[SmartModelRouter] attempt=${attempt + 1}/${maxAttempts} model=${selectedSlot.model} provider=${selectedSlot.provider} status=empty_content elapsedMs=${Date.now() - startedAt}`,
+          );
+          excludedModels.add(selectedSlot.model);
+          lastError = new AppError(502, "LLM_EMPTY_CONTENT", err.message);
+          continue;
+        }
+
         // Если сработал таймаут попытки этой конкретной модели — исключаем модель и сразу идем к резервной
         if (controller.signal.aborted && !options.signal?.aborted) {
+          console.warn(
+            `[SmartModelRouter] attempt=${attempt + 1}/${maxAttempts} model=${selectedSlot.model} provider=${selectedSlot.provider} status=timeout(${attemptTimeoutMs}ms) elapsedMs=${Date.now() - startedAt}`,
+          );
           excludedModels.add(selectedSlot.model);
           lastError = new AppError(504, "LLM_TIMEOUT", `Модель ${selectedSlot.model} не ответила вовремя (таймаут ${attemptTimeoutMs}ms)`);
           continue;
@@ -468,6 +501,11 @@ export class SmartModelRouter {
 
         if (err instanceof AppError) throw err;
         throw new AppError(502, "LLM_FAILED", err instanceof Error ? err.message : String(err));
+      } finally {
+        clearTimeout(timeoutId);
+        if (options.signal) {
+          options.signal.removeEventListener("abort", onExternalAbort);
+        }
       }
     }
 

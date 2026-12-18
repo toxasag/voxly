@@ -45,7 +45,13 @@ export interface ModelInfo {
 }
 
 export const MODEL_CATALOG: ModelInfo[] = [
-  { id: "glm-4.5", label: "GLM 4.5 (NoirLight) — Рекомендуемая", provider: "custom", context_window: 128_000, price_in_per_1k: 0.05, price_out_per_1k: 0.20 },
+  { id: "qwen-plus", label: "Qwen Plus (NoirLight) — Рекомендуемая", provider: "custom", context_window: 128_000, price_in_per_1k: 0.05, price_out_per_1k: 0.20 },
+  { id: "qwen-plus-latest", label: "Qwen Plus Latest (NoirLight)", provider: "custom", context_window: 128_000, price_in_per_1k: 0.05, price_out_per_1k: 0.20 },
+  { id: "qwen3.6-27b", label: "Qwen 3.6 27B (NoirLight) — Быстрая диалоговая", provider: "custom", context_window: 128_000, price_in_per_1k: 0.05, price_out_per_1k: 0.20 },
+  { id: "qwen-max", label: "Qwen Max (NoirLight) — Сложная логика", provider: "custom", context_window: 128_000, price_in_per_1k: 0.20, price_out_per_1k: 0.60 },
+  { id: "glm-5.3-flash-cc", label: "GLM 5.3 Flash (NoirLight)", provider: "custom", context_window: 128_000, price_in_per_1k: 0.05, price_out_per_1k: 0.20 },
+  { id: "deepseek-v3.2-guiji-cc", label: "DeepSeek V3.2 (NoirLight)", provider: "custom", context_window: 128_000, price_in_per_1k: 0.05, price_out_per_1k: 0.20 },
+  { id: "glm-4.5", label: "GLM 4.5 (NoirLight — Legacy Alias)", provider: "custom", context_window: 128_000, price_in_per_1k: 0.05, price_out_per_1k: 0.20 },
   { id: "qwen3.8-27b", label: "Qwen 3.8 27B (NoirLight) — Быстрая диалоговая", provider: "custom", context_window: 128_000, price_in_per_1k: 0.05, price_out_per_1k: 0.20 },
   { id: "glm-5.3", label: "GLM 5.3 (NoirLight) — Рассуждения и логика", provider: "custom", context_window: 128_000, price_in_per_1k: 0.10, price_out_per_1k: 0.30 },
   { id: "qwen-omni-plus", label: "Qwen Omni Plus (NoirLight)", provider: "custom", context_window: 128_000, price_in_per_1k: 0.05, price_out_per_1k: 0.20 },

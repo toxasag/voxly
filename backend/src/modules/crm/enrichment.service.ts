@@ -69,6 +69,76 @@ export interface MessengerSourceInfo {
   isVerified?: boolean;
 }
 
+export interface ActiveMaxAccountRow {
+  id: string;
+  tenant_id?: string;
+  credentials?: Record<string, unknown> | null;
+}
+
+const CHANNEL_DISCONNECTED_ERRORS = [
+  "no active max account",
+  "no connected whatsapp instance",
+  "evolution api not configured",
+  "voxly_service_token unset",
+  "no_active_telegram_session",
+];
+
+/** Приоритезирует живые и предпочтительный MAX-аккаунт без мутации исходного списка. */
+export function prioritizeMaxLookupAccounts(
+  accounts: ReadonlyArray<ActiveMaxAccountRow>,
+  liveIds: ReadonlySet<string>,
+  preferredAccountId?: string | null,
+): ActiveMaxAccountRow[] {
+  const preferred = preferredAccountId?.trim() || "";
+  return [...accounts].sort((a, b) => {
+    const aPreferred = preferred !== "" && a.id === preferred ? 1 : 0;
+    const bPreferred = preferred !== "" && b.id === preferred ? 1 : 0;
+    if (aPreferred !== bPreferred) return bPreferred - aPreferred;
+    return Number(liveIds.has(b.id)) - Number(liveIds.has(a.id));
+  });
+}
+
+/** Собирает уникальный список instanceName WhatsApp (сначала preferred, затем аккаунты по порядку). */
+export function extractWhatsAppLookupInstances(
+  accounts: ReadonlyArray<{ credentials?: { instanceName?: string } | null }>,
+  preferredInstanceName?: string | null,
+  excludeInstances?: ReadonlySet<string>,
+): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+
+  const pushUnique = (raw: string | null | undefined) => {
+    const name = raw?.trim();
+    if (!name || seen.has(name) || excludeInstances?.has(name)) return;
+    seen.add(name);
+    result.push(name);
+  };
+
+  pushUnique(preferredInstanceName);
+  for (const account of accounts) {
+    pushUnique(account.credentials?.instanceName);
+  }
+  return result;
+}
+
+/** Формирует статус канала для аудит-сообщения сделки с разграничением «не найден» и «не подключён». */
+export function formatMessengerAuditLabel(
+  channel: "Telegram" | "WhatsApp" | "MAX",
+  res: { exists?: boolean; error?: string } | null | undefined,
+  foundDetail?: string,
+): string {
+  if (res?.exists && foundDetail) {
+    return `${channel}: ${foundDetail}`;
+  }
+  const errorText = res?.error?.trim();
+  if (errorText) {
+    const normalized = errorText.toLowerCase();
+    const isDisconnected = CHANNEL_DISCONNECTED_ERRORS.some((marker) => normalized.includes(marker));
+    return isDisconnected ? `${channel}: канал не подключён` : `${channel}: ошибка проверки`;
+  }
+  return `${channel}: не найден`;
+}
+
 export interface ClientPhoneLookupResult {
   phone: string;
   found: boolean;
@@ -675,14 +745,21 @@ export class CrmEnrichmentService {
           ? candidatePhoneDigits.map((d) => `+${d}`).join(", ")
           : `MAX ID ${maxUserId || maxChatId || contactId}`;
         const isDummy = hasValidPhone ? candidatePhoneDigits.every((d) => isFakeOrDummyPhone(d)) : false;
-        const tgLabel = tgRes?.exists
-          ? `Telegram: найден (${tgRes.username ? `@${tgRes.username}` : `ID: ${tgRes.userId}`})`
-          : "Telegram: не найден";
-        const waLabel =
-          waRes?.exists && waMatchedDigits ? `WhatsApp: активен (+${waMatchedDigits})` : "WhatsApp: не найден";
-        const maxLabel = maxRes?.exists
-          ? `MAX: найден (${maxRes.username ? `@${maxRes.username}` : maxRes.phone || maxRes.userId || "активен"})`
-          : "MAX: не найден";
+        const tgLabel = formatMessengerAuditLabel(
+          "Telegram",
+          tgRes,
+          tgRes?.exists ? `найден (${tgRes.username ? `@${tgRes.username}` : `ID: ${tgRes.userId}`})` : undefined,
+        );
+        const waLabel = formatMessengerAuditLabel(
+          "WhatsApp",
+          waRes,
+          waRes?.exists && waMatchedDigits ? `активен (+${waMatchedDigits})` : undefined,
+        );
+        const maxLabel = formatMessengerAuditLabel(
+          "MAX",
+          maxRes,
+          maxRes?.exists ? `найден (${maxRes.username ? `@${maxRes.username}` : maxRes.phone || maxRes.userId || "активен"})` : undefined,
+        );
 
         const dummyHeader = isDummy ? "⚠️ Внимание: номер определен как фиктивный/тестовый!\n" : "";
         const auditMessage = `${dummyHeader}Результат проверки мессенджеров для ${displayTarget}:\n• ${tgLabel}\n• ${waLabel}\n• ${maxLabel}`;
@@ -1054,15 +1131,28 @@ export class CrmEnrichmentService {
 
   private async getActiveMaxAccounts(
     tenantId: string,
-  ): Promise<Array<{ id: string; credentials?: Record<string, unknown> | null }>> {
+    options?: { scope?: "tenant" | "platform_fallback" },
+  ): Promise<ActiveMaxAccountRow[]> {
+    const scope = options?.scope ?? "tenant";
     const accounts = await runWithPlatformScope(() =>
-      query<{ id: string; credentials?: Record<string, unknown> | null }>(
-        `SELECT id, credentials FROM channel_accounts
-         WHERE tenant_id = $1 AND channel = 'max' AND status = 'connected' AND deleted_at IS NULL
-         ORDER BY connected_at DESC NULLS LAST`,
-        [tenantId],
-      ),
+      scope === "platform_fallback"
+        ? query<ActiveMaxAccountRow>(
+            `SELECT id, tenant_id, credentials FROM channel_accounts
+             WHERE channel = 'max' AND status = 'connected' AND deleted_at IS NULL
+               AND tenant_id::text <> $1
+             ORDER BY connected_at DESC NULLS LAST
+             LIMIT 10`,
+            [tenantId],
+          )
+        : query<ActiveMaxAccountRow>(
+            `SELECT id, tenant_id, credentials FROM channel_accounts
+             WHERE tenant_id = $1 AND channel = 'max' AND status = 'connected' AND deleted_at IS NULL
+             ORDER BY connected_at DESC NULLS LAST`,
+            [tenantId],
+          ),
     );
+    const preferredAccountId =
+      scope === "platform_fallback" ? process.env.PLATFORM_MAX_LOOKUP_ACCOUNT_ID?.trim() || null : null;
     if (accounts.length <= 1) return accounts;
 
     const { messagingRegistry } = await import("../messaging/messaging-registry.js");
@@ -1074,8 +1164,13 @@ export class CrmEnrichmentService {
     const bridgeLiveIds = hasBridgeAccount
       ? await new MaxBridgeService().getLiveBotIds().catch(() => null)
       : null;
-    const isLive = (id: string) => nativeLiveIds.has(id) || Boolean(bridgeLiveIds?.has(id));
-    return [...accounts].sort((a, b) => Number(isLive(b.id)) - Number(isLive(a.id)));
+    const liveIds = new Set<string>();
+    for (const acc of accounts) {
+      if (nativeLiveIds.has(acc.id) || bridgeLiveIds?.has(acc.id)) {
+        liveIds.add(acc.id);
+      }
+    }
+    return prioritizeMaxLookupAccounts(accounts, liveIds, preferredAccountId);
   }
 
   private async defaultMaxByContactProvider(params: {
@@ -1123,93 +1218,186 @@ export class CrmEnrichmentService {
     }
   }
 
+  private async tryMaxAccountsByPhone(
+    accounts: ReadonlyArray<ActiveMaxAccountRow>,
+    phone: string,
+    fallbackTenantId: string,
+    bridgeUrl: string,
+    token: string | undefined,
+  ): Promise<{ matched?: MaxProfileResolved; hadSuccessResponse: boolean; lastError?: string }> {
+    let lastError: string | undefined;
+    let hadSuccessResponse = false;
+
+    for (const account of accounts) {
+      const accountTenantId = account.tenant_id ?? fallbackTenantId;
+      const provider = account.credentials?.provider ?? account.credentials?.adapter;
+      if (provider === "native-ts" || provider === "ts") {
+        try {
+          const { messagingRegistry } = await import("../messaging/messaging-registry.js");
+          const nativeRes = await messagingRegistry
+            .getMaxTsAdapter()
+            .lookupProfileByPhone(accountTenantId, account.id, `+${phone}`);
+          if (nativeRes.exists) {
+            return { matched: nativeRes, hadSuccessResponse: true };
+          }
+          if (nativeRes.error) {
+            lastError = nativeRes.error;
+            continue;
+          }
+          hadSuccessResponse = true;
+          continue;
+        } catch (err) {
+          lastError = String(err);
+          continue;
+        }
+      }
+
+      if (!token) {
+        lastError = "VOXLY_SERVICE_TOKEN unset";
+        continue;
+      }
+      try {
+        const res = await fetch(`${bridgeUrl.replace(/\/$/, "")}/users/by-phone`, {
+          signal: AbortSignal.timeout(10_000),
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ botId: account.id, phone: `+${phone}` }),
+        });
+        if (!res.ok) {
+          lastError = `HTTP ${res.status}`;
+          continue;
+        }
+        const data = (await res.json()) as {
+          ok?: boolean;
+          exists?: boolean;
+          userId?: string;
+          username?: string;
+          firstName?: string;
+          lastName?: string;
+          link?: string;
+          error?: string;
+        };
+        const bridgeRes: MaxProfileResolved = {
+          exists: Boolean(data.ok && data.exists),
+          userId: data.userId,
+          username: data.username,
+          firstName: data.firstName,
+          lastName: data.lastName,
+          link: data.link,
+          error: data.error ?? undefined,
+        };
+        if (bridgeRes.exists) {
+          return { matched: bridgeRes, hadSuccessResponse: true };
+        }
+        if (bridgeRes.error || data.ok === false) {
+          lastError = bridgeRes.error ?? "Bridge lookup failed";
+          continue;
+        }
+        hadSuccessResponse = true;
+      } catch (err) {
+        lastError = String(err);
+      }
+    }
+
+    return { hadSuccessResponse, lastError };
+  }
+
   private async defaultMaxProvider(phone: string, tenantId: string): Promise<MaxProfileResolved> {
     const bridgeUrl = process.env.MAX_BRIDGE_URL ?? "http://max-bridge:3010";
     const token = process.env.VOXLY_SERVICE_TOKEN;
 
     try {
-      const accounts = await this.getActiveMaxAccounts(tenantId);
-      if (accounts.length === 0) return { exists: false, error: "No active MAX account" };
+      const ownAccounts = await this.getActiveMaxAccounts(tenantId, { scope: "tenant" });
+      let lastError: string | undefined;
 
-      let lastError = "No active MAX account";
-      let hadSuccessResponse = false;
-
-      for (const account of accounts) {
-        const provider = account.credentials?.provider ?? account.credentials?.adapter;
-        if (provider === "native-ts" || provider === "ts") {
-          try {
-            const { messagingRegistry } = await import("../messaging/messaging-registry.js");
-            const nativeRes = await messagingRegistry
-              .getMaxTsAdapter()
-              .lookupProfileByPhone(tenantId, account.id, `+${phone}`);
-            if (nativeRes.exists) {
-              return nativeRes;
-            }
-            if (nativeRes.error) {
-              lastError = nativeRes.error;
-              continue;
-            }
-            hadSuccessResponse = true;
-            continue;
-          } catch (err) {
-            lastError = String(err);
-            continue;
-          }
+      if (ownAccounts.length > 0) {
+        const ownAttempt = await this.tryMaxAccountsByPhone(ownAccounts, phone, tenantId, bridgeUrl, token);
+        if (ownAttempt.matched) {
+          return ownAttempt.matched;
         }
-
-        if (!token) {
-          lastError = "VOXLY_SERVICE_TOKEN unset";
-          continue;
+        if (ownAttempt.hadSuccessResponse) {
+          return { exists: false };
         }
-        try {
-          const res = await fetch(`${bridgeUrl.replace(/\/$/, "")}/users/by-phone`, {
-            signal: AbortSignal.timeout(10_000),
-            method: "POST",
-            headers: {
-              Authorization: `Bearer ${token}`,
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({ botId: account.id, phone: `+${phone}` }),
-          });
-          if (!res.ok) {
-            lastError = `HTTP ${res.status}`;
-            continue;
-          }
-          const data = (await res.json()) as {
-            ok?: boolean;
-            exists?: boolean;
-            userId?: string;
-            username?: string;
-            firstName?: string;
-            lastName?: string;
-            link?: string;
-            error?: string;
-          };
-          const bridgeRes: MaxProfileResolved = {
-            exists: Boolean(data.ok && data.exists),
-            userId: data.userId,
-            username: data.username,
-            firstName: data.firstName,
-            lastName: data.lastName,
-            link: data.link,
-            error: data.error ?? undefined,
-          };
-          if (bridgeRes.exists) {
-            return bridgeRes;
-          }
-          if (bridgeRes.error || data.ok === false) {
-            lastError = bridgeRes.error ?? "Bridge lookup failed";
-            continue;
-          }
-          hadSuccessResponse = true;
-        } catch (err) {
-          lastError = String(err);
-        }
+        lastError = ownAttempt.lastError;
       }
-      return hadSuccessResponse ? { exists: false } : { exists: false, error: lastError };
+
+      // Если у тенанта нет своего живого MAX-аккаунта (или все вернули ошибку), используем платформенный fallback.
+      const ownIds = new Set(ownAccounts.map((acc) => acc.id));
+      const fallbackAccounts = (await this.getActiveMaxAccounts(tenantId, { scope: "platform_fallback" })).filter(
+        (acc) => !ownIds.has(acc.id),
+      );
+      if (fallbackAccounts.length > 0) {
+        const fallbackAttempt = await this.tryMaxAccountsByPhone(
+          fallbackAccounts,
+          phone,
+          tenantId,
+          bridgeUrl,
+          token,
+        );
+        if (fallbackAttempt.matched) {
+          return fallbackAttempt.matched;
+        }
+        if (fallbackAttempt.hadSuccessResponse) {
+          return { exists: false };
+        }
+        lastError = fallbackAttempt.lastError ?? lastError;
+      }
+
+      if (ownAccounts.length === 0 && fallbackAccounts.length === 0) {
+        return { exists: false, error: "No active MAX account" };
+      }
+      return { exists: false, error: lastError ?? "No active MAX account" };
     } catch (err) {
       return { exists: false, error: String(err) };
     }
+  }
+
+  private async tryWhatsAppInstances(
+    evo: WhatsappEvolutionService,
+    instanceNames: ReadonlyArray<string>,
+    cleanDigits: string,
+  ): Promise<{ matched?: WhatsAppProfileResolved; hadExplicitNegative: boolean; lastError?: string }> {
+    let hadExplicitNegative = false;
+    let lastError: string | undefined;
+
+    for (const instanceName of instanceNames) {
+      try {
+        const res = await evo.checkNumberStatus(instanceName, [cleanDigits]);
+        const matched = res.find((r) => r.exists);
+        if (matched) {
+          let profileName: string | undefined;
+          try {
+            const profile = await evo.fetchProfile(instanceName, cleanDigits);
+            if (profile?.name) {
+              profileName = profile.name;
+            }
+          } catch {
+            // Игнорируем ошибку загрузки имени профиля: факт наличия номера уже подтверждён.
+          }
+          return {
+            matched: {
+              exists: true,
+              jid: matched.jid,
+              phone: `+${cleanDigits}`,
+              name: profileName,
+            },
+            hadExplicitNegative: false,
+          };
+        }
+        if (res.length > 0) {
+          hadExplicitNegative = true;
+          return { hadExplicitNegative: true };
+        }
+        lastError = `WhatsApp instance ${instanceName} returned empty status`;
+      } catch (err) {
+        lastError = String(err);
+      }
+    }
+
+    return { hadExplicitNegative, lastError };
   }
 
   private async defaultWhatsAppProvider(phone: string, tenantId: string): Promise<WhatsAppProfileResolved> {
@@ -1217,39 +1405,63 @@ export class CrmEnrichmentService {
     if (!evo.isConfigured) return { exists: false, error: "Evolution API not configured" };
 
     try {
-      const account = await runWithPlatformScope(() =>
-        queryOne<{ credentials: { instanceName?: string } }>(
+      const cleanDigits = phone.replace(/\D/g, "");
+      const ownAccounts = await runWithPlatformScope(() =>
+        query<{ credentials?: { instanceName?: string } | null }>(
           `SELECT credentials FROM channel_accounts
            WHERE tenant_id = $1 AND channel = 'whatsapp' AND status = 'connected' AND deleted_at IS NULL
            ORDER BY connected_at DESC NULLS LAST
-           LIMIT 1`,
+           LIMIT 5`,
           [tenantId],
         ),
       );
-      const instanceName = account?.credentials?.instanceName;
-      if (!instanceName) return { exists: false, error: "No connected WhatsApp instance" };
+      const ownInstances = extractWhatsAppLookupInstances(ownAccounts);
+      let lastError: string | undefined;
 
-      const cleanDigits = phone.replace(/\D/g, "");
-      const res = await evo.checkNumberStatus(instanceName, [cleanDigits]);
-      const matched = res.find((r) => r.exists);
-      if (matched) {
-        let profileName: string | undefined;
-        try {
-          const profile = await evo.fetchProfile(instanceName, cleanDigits);
-          if (profile?.name) {
-            profileName = profile.name;
-          }
-        } catch {
-          // ignore
+      if (ownInstances.length > 0) {
+        const ownAttempt = await this.tryWhatsAppInstances(evo, ownInstances, cleanDigits);
+        if (ownAttempt.matched) {
+          return ownAttempt.matched;
         }
-        return {
-          exists: true,
-          jid: matched.jid,
-          phone: `+${cleanDigits}`,
-          name: profileName,
-        };
+        if (ownAttempt.hadExplicitNegative) {
+          return { exists: false, phone: `+${cleanDigits}` };
+        }
+        lastError = ownAttempt.lastError;
       }
-      return { exists: false, phone: `+${cleanDigits}` };
+
+      // Платформенный fallback по активным WhatsApp-инстансам других тенантов (аналогично Telegram resolveUserByPhone).
+      const preferredInstance = process.env.PLATFORM_WHATSAPP_LOOKUP_INSTANCE?.trim() || null;
+      const fallbackAccounts = await runWithPlatformScope(() =>
+        query<{ credentials?: { instanceName?: string } | null }>(
+          `SELECT credentials FROM channel_accounts
+           WHERE channel = 'whatsapp' AND status = 'connected' AND deleted_at IS NULL
+             AND tenant_id::text <> $1
+           ORDER BY connected_at DESC NULLS LAST
+           LIMIT 10`,
+          [tenantId],
+        ),
+      );
+      const fallbackInstances = extractWhatsAppLookupInstances(
+        fallbackAccounts,
+        preferredInstance,
+        new Set(ownInstances),
+      );
+
+      if (fallbackInstances.length > 0) {
+        const fallbackAttempt = await this.tryWhatsAppInstances(evo, fallbackInstances, cleanDigits);
+        if (fallbackAttempt.matched) {
+          return fallbackAttempt.matched;
+        }
+        if (fallbackAttempt.hadExplicitNegative) {
+          return { exists: false, phone: `+${cleanDigits}` };
+        }
+        lastError = fallbackAttempt.lastError ?? lastError;
+      }
+
+      if (ownInstances.length === 0 && fallbackInstances.length === 0) {
+        return { exists: false, error: "No connected WhatsApp instance" };
+      }
+      return { exists: false, error: lastError ?? "No connected WhatsApp instance" };
     } catch (err) {
       return { exists: false, error: String(err) };
     }
