@@ -2,6 +2,7 @@ import { toIsoOrNull as toIso } from "../../../lib/date.utils.js";
 import { query, queryOne } from "../../../db/client.js";
 import { NotFoundError } from "../../../plugins/errorHandler.js";
 import { resolveOutboundSender } from "../../channels/outbound-registry.js";
+import { isMaxAccountWriteFirstRestricted } from "../../messaging/adapters/max/max-protocol.js";
 
 // ---------------------------------------------------------------------------
 // Автоворонки по этапам сделок (CRM Stage Rules & Bot Broadcasts).
@@ -344,6 +345,7 @@ export class StageRulesService {
              AND m.deal_id = d.id
              AND m.channel = $3
              AND m.channel_account_id IS NOT NULL
+             AND m.delivery_status != 'failed'
            ORDER BY m.created_at DESC
            LIMIT 1
          ) AS last_channel_account_id,
@@ -367,13 +369,21 @@ export class StageRulesService {
     let channelAccountId = channelAccountIdOverride || row.last_channel_account_id;
 
     if (!channelAccountId) {
-      const fallbackAccount = await queryOne<{ id: string }>(
-        `SELECT id FROM channel_accounts
+      const fallbackAccounts = await query<{
+        id: string;
+        credentials?: Record<string, unknown> | null;
+      }>(
+        `SELECT id, credentials FROM channel_accounts
          WHERE tenant_id = $1 AND channel = $2 AND status = 'connected' AND deleted_at IS NULL
-         ORDER BY created_at ASC LIMIT 1`,
+         ORDER BY created_at ASC`,
         [tenantId, channel],
       );
-      channelAccountId = fallbackAccount?.id ?? null;
+      const preferred =
+        channel === "max"
+          ? fallbackAccounts.find((a) => !isMaxAccountWriteFirstRestricted(a.credentials)) ??
+            fallbackAccounts[0]
+          : fallbackAccounts[0];
+      channelAccountId = preferred?.id ?? null;
     }
 
     if (!channelAccountId) return null;

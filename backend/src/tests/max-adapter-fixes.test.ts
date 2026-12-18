@@ -62,6 +62,9 @@ interface FakeSession {
   authorized: boolean;
   manuallyClosed: boolean;
   fatalError: boolean;
+  writeFirstRestricted?: boolean;
+  restrictionExpirationMs?: number | null;
+  restrictionCodes?: string[];
 }
 
 function createFakeSession(selfUserId = "345711686"): {
@@ -111,8 +114,10 @@ function createFakeSession(selfUserId = "345711686"): {
 }
 
 type TestableMaxAdapter = {
+  sessions: Map<string, FakeSession>;
   getOrCreateSession: (tenantId: string, channelAccountId: string) => Promise<FakeSession>;
   resolveTargetChatId: (session: FakeSession, recipient: string) => Promise<number | bigint>;
+  applyLoginState: (session: FakeSession, resp: Record<string, unknown>) => void;
   handleRawFrame: (session: FakeSession, rawData: Buffer) => void;
   lookupContactInfo: (
     session: FakeSession,
@@ -926,5 +931,77 @@ describe("MAX adapter & routing fixes", () => {
       chatId: "490960096",
       phone: "+79850996780",
     });
+  });
+
+  it("records LOGIN profile.restrictions[1] and preserves connected session on MSG_SEND error.user.blocked.send", async () => {
+    const adapter = new MaxTsAdapter();
+    const internal = adapter as unknown as TestableMaxAdapter;
+    const { session } = createFakeSession("345711686");
+    internal.sessions.set(`${session.tenantId}:${session.channelAccountId}`, session);
+
+    internal.applyLoginState(session, {
+      profile: {
+        contact: { id: 345711686, phone: 79918829870 },
+        restrictions: { "1": { expiration: 2110975910838 } },
+        profileOptions: [2, 3, 4],
+      },
+    });
+    expect(session.writeFirstRestricted).toBe(true);
+    expect(session.restrictionExpirationMs).toBe(2110975910838);
+    expect(adapter.isAccountWriteFirstRestricted(session.channelAccountId)).toBe(true);
+    expect(adapter.getRestrictedWriteFirstBotIds().has(session.channelAccountId)).toBe(true);
+
+    // Если ограничение снято при следующем LOGIN — сбрасываем флаг
+    internal.applyLoginState(session, {
+      profile: {
+        contact: { id: 345711686, phone: 79918829870 },
+        profileOptions: [2, 3],
+      },
+    });
+    expect(session.writeFirstRestricted).toBe(false);
+    expect(adapter.isAccountWriteFirstRestricted(session.channelAccountId)).toBe(false);
+
+    // Ошибка MSG_SEND error.user.blocked.send должна помечать writeFirstRestricted, но не отключать WS
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const persistSpy = vi.fn(async () => {});
+    internal.persistSessionUpdate = persistSpy;
+
+    const pendingPromise = new Promise<Record<string, unknown>>((resolve, reject) => {
+      session.pendingRequests.set(77, {
+        opcode: MaxOpcode.MSG_SEND,
+        payload: {},
+        retryable: true,
+        resolve,
+        reject,
+        timer: setTimeout(() => {}, 5000),
+      });
+    });
+
+    internal.handleRawFrame(
+      session,
+      packMaxFrame({
+        cmd: MaxCommand.ERROR,
+        seq: 77,
+        opcode: MaxOpcode.MSG_SEND,
+        payload: {
+          error: "error.user.blocked.send",
+          localizedMessage: "Начать диалог не получится. Возможности профиля ограничены",
+        },
+      }),
+    );
+
+    await expect(pendingPromise).rejects.toThrow("Начать диалог не получится. Возможности профиля ограничены");
+    expect(session.fatalError).toBe(false);
+    expect(session.wsClosed).toBe(false);
+    expect(session.writeFirstRestricted).toBe(true);
+    expect(adapter.isAccountWriteFirstRestricted(session.channelAccountId)).toBe(true);
+    expect(persistSpy).toHaveBeenCalledWith(
+      session,
+      expect.objectContaining({
+        status: "connected",
+        statusMessage: expect.stringContaining("Ограничение MAX"),
+      }),
+    );
+    warnSpy.mockRestore();
   });
 });

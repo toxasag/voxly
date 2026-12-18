@@ -12,6 +12,7 @@ import { query, queryOne, withTenant, type SqlParam, type TransactionClient } fr
 import { AppError, NotFoundError, ValidationError } from "../../plugins/errorHandler.js";
 import { liveContactFullNameSql } from "../../lib/contact-name.js";
 import { dealsService } from "../crm/deals/deals.service.js";
+import { isMaxAccountWriteFirstRestricted } from "../messaging/adapters/max/max-protocol.js";
 import {
   appendExcludedIdsCondition,
   buildSortOrderBy,
@@ -1373,8 +1374,12 @@ export class InvoicesService {
       tenantId: tenant,
     });
 
-    const connectedAccounts = await query<{ id: string; channel: string }>(
-      `SELECT id, channel
+    const connectedAccounts = await query<{
+      id: string;
+      channel: string;
+      credentials?: Record<string, unknown> | null;
+    }>(
+      `SELECT id, channel, credentials
        FROM channel_accounts
        WHERE tenant_id = $1
          AND channel IN ('telegram', 'whatsapp', 'max')
@@ -1446,7 +1451,12 @@ export class InvoicesService {
 
       for (const ch of requestedChannels) {
         const sender = resolveOutboundSender(ch);
-        const acc = connectedAccounts.find((a) => a.channel === ch);
+        const acc =
+          ch === "max"
+            ? connectedAccounts.find(
+                (a) => a.channel === "max" && !isMaxAccountWriteFirstRestricted(a.credentials),
+              ) ?? connectedAccounts.find((a) => a.channel === "max")
+            : connectedAccounts.find((a) => a.channel === ch);
         if (!sender || !acc) {
           errors.push(`${channelLabel(ch)}: канал не подключён`);
           continue;
