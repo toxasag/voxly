@@ -5,7 +5,9 @@ import { extractMaxIdentity, normalizeMaxPhone, type MaxRawName } from "../../..
 import type { MaxBridgeDialog, MaxBridgeDialogMessage, MaxPrivateDialogsResponse } from "../../../channels/max-bridge.service.js";
 import {
   buildMaxUserAgent,
+  formatMaxRestrictionStatusMessage,
   isFatalMaxAuthError,
+  isMaxProfileRestrictedError,
   MAX_DEFAULT_HEADER_UA,
   MAX_SEQ_LIMIT,
   MAX_WS_ENDPOINT,
@@ -14,6 +16,7 @@ import {
   normalizeUuidDeviceId,
   openMaxWebSocket,
   packMaxFrame,
+  parseMaxProfileRestrictions,
   toMaxIdValue,
   unpackMaxFrame,
 } from "./max-protocol.js";
@@ -239,6 +242,9 @@ interface ActiveSession {
   authorized: boolean;
   manuallyClosed: boolean;
   fatalError: boolean;
+  writeFirstRestricted?: boolean;
+  restrictionExpirationMs?: number | null;
+  restrictionCodes?: string[];
 }
 
 export class MaxProtocolError extends Error {
@@ -308,6 +314,30 @@ export class MaxTsAdapter implements IMessagingAdapter {
     const out = new Set<string>();
     for (const sess of this.sessions.values()) {
       if (sess.connected && sess.authorized && !sess.fatalError) {
+        out.add(sess.channelAccountId);
+      }
+    }
+    return out;
+  }
+
+  isAccountWriteFirstRestricted(channelAccountId: string, nowMs = Date.now()): boolean {
+    const sess = this.findSessionByAccountId(channelAccountId);
+    if (!sess || sess.writeFirstRestricted !== true) return false;
+    if (
+      sess.restrictionExpirationMs !== null &&
+      sess.restrictionExpirationMs !== undefined &&
+      sess.restrictionExpirationMs > 0 &&
+      sess.restrictionExpirationMs <= nowMs
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  getRestrictedWriteFirstBotIds(nowMs = Date.now()): Set<string> {
+    const out = new Set<string>();
+    for (const sess of this.sessions.values()) {
+      if (this.isAccountWriteFirstRestricted(sess.channelAccountId, nowMs)) {
         out.add(sess.channelAccountId);
       }
     }
@@ -397,6 +427,15 @@ export class MaxTsAdapter implements IMessagingAdapter {
 
     const encryptedSession = updates.clearSession ? null : encryptSecret(JSON.stringify(backupPayload));
     const encryptedToken = updates.clearSession ? null : encryptSecret(session.token);
+    const restrictionPayload =
+      !updates.clearSession && session.writeFirstRestricted
+        ? JSON.stringify({
+            write_first_restricted: true,
+            expiration_ms: session.restrictionExpirationMs ?? null,
+            codes: session.restrictionCodes && session.restrictionCodes.length > 0 ? session.restrictionCodes : ["1"],
+            updated_at: new Date().toISOString(),
+          })
+        : null;
 
     await withTenant(session.tenantId, async (tx) => {
       await tx.query(
@@ -407,13 +446,14 @@ export class MaxTsAdapter implements IMessagingAdapter {
              connected_at = CASE WHEN $3 = 'connected' AND connected_at IS NULL THEN now() ELSE connected_at END,
              last_sync_at = CASE WHEN $3 = 'connected' THEN now() ELSE last_sync_at END,
              credentials = CASE
-               WHEN $6::boolean THEN COALESCE(credentials, '{}'::jsonb) - 'encrypted_session' - 'encrypted_token' - 'token' - 'session_backed_up_at'
-               ELSE COALESCE(credentials, '{}'::jsonb) || jsonb_build_object(
+               WHEN $6::boolean THEN COALESCE(credentials, '{}'::jsonb) - 'encrypted_session' - 'encrypted_token' - 'token' - 'session_backed_up_at' - 'max_restrictions'
+               ELSE (COALESCE(credentials, '{}'::jsonb) - 'max_restrictions') || jsonb_build_object(
                  'deviceId', $7::text,
                  'encrypted_session', $8::text,
                  'encrypted_token', $9::text,
                  'session_backed_up_at', to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
                ) || CASE WHEN $10::text <> '' THEN jsonb_build_object('phone', $10::text) ELSE '{}'::jsonb END
+                 || CASE WHEN $11::jsonb IS NOT NULL THEN jsonb_build_object('max_restrictions', $11::jsonb) ELSE '{}'::jsonb END
              END,
              credentials_encrypted = CASE WHEN $6::boolean THEN false ELSE true END
          WHERE tenant_id = $1 AND id = $2 AND channel = 'max' AND deleted_at IS NULL`,
@@ -428,6 +468,7 @@ export class MaxTsAdapter implements IMessagingAdapter {
           encryptedSession,
           encryptedToken,
           session.selfPhone ?? "",
+          restrictionPayload,
         ],
       );
     }).catch(() => {});
@@ -509,6 +550,9 @@ export class MaxTsAdapter implements IMessagingAdapter {
       authorized: false,
       manuallyClosed: false,
       fatalError: false,
+      writeFirstRestricted: false,
+      restrictionExpirationMs: null,
+      restrictionCodes: [],
     };
 
     session.ws = ws;
@@ -555,10 +599,16 @@ export class MaxTsAdapter implements IMessagingAdapter {
 
           this.startHeartbeat(session);
           this.sessions.set(key, session);
+          const restrictionStatusMessage = formatMaxRestrictionStatusMessage({
+            restricted: Boolean(session.writeFirstRestricted),
+            writeFirstRestricted: Boolean(session.writeFirstRestricted),
+            expirationMs: session.restrictionExpirationMs ?? null,
+            codes: session.restrictionCodes ?? [],
+          });
           await this.persistSessionUpdate(session, {
             token: typeof loginResp.token === "string" && loginResp.token ? loginResp.token : undefined,
             status: "connected",
-            statusMessage: "",
+            statusMessage: restrictionStatusMessage,
             maxUserId: session.selfUserId,
           });
 
@@ -623,6 +673,11 @@ export class MaxTsAdapter implements IMessagingAdapter {
     if (meContact?.phone !== undefined) {
       session.selfPhone = normalizeMaxPhone(String(meContact.phone), null) ?? session.selfPhone;
     }
+
+    const restrictionInfo = parseMaxProfileRestrictions(resp.profile);
+    session.writeFirstRestricted = restrictionInfo.writeFirstRestricted;
+    session.restrictionExpirationMs = restrictionInfo.expirationMs;
+    session.restrictionCodes = restrictionInfo.codes;
 
     if (typeof resp.chatsSync === "number") session.chatsSync = resp.chatsSync;
     if (typeof resp.contactsSync === "number") session.contactsSync = resp.contactsSync;
@@ -816,6 +871,31 @@ export class MaxTsAdapter implements IMessagingAdapter {
               try {
                 session.ws.close();
               } catch {}
+            } else if (
+              frame.opcode === MaxOpcode.MSG_SEND &&
+              (isMaxProfileRestrictedError(errCode) || isMaxProfileRestrictedError(errMsg))
+            ) {
+              console.warn("[MaxTsAdapter] Outbound dialog restricted by MAX", {
+                channelAccountId: session.channelAccountId,
+                code: errCode,
+                message: errMsg,
+              });
+              if (!session.writeFirstRestricted) {
+                session.writeFirstRestricted = true;
+                session.restrictionCodes = Array.from(
+                  new Set([...(session.restrictionCodes ?? []), "1"]),
+                );
+                const restrictionMsg = formatMaxRestrictionStatusMessage({
+                  restricted: true,
+                  writeFirstRestricted: true,
+                  expirationMs: session.restrictionExpirationMs ?? null,
+                  codes: session.restrictionCodes,
+                });
+                void this.persistSessionUpdate(session, {
+                  status: "connected",
+                  statusMessage: restrictionMsg,
+                });
+              }
             }
             pending.reject(new MaxProtocolError(errCode, errMsg, frame.opcode));
           } else {

@@ -78,6 +78,114 @@ export function isFatalMaxAuthError(codeOrMessage?: string | null): boolean {
   return false;
 }
 
+export interface MaxProfileRestrictionInfo {
+  restricted: boolean;
+  writeFirstRestricted: boolean;
+  expirationMs: number | null;
+  codes: string[];
+}
+
+function parseExpirationMs(value: unknown): number | null {
+  if (typeof value === "bigint") {
+    const num = Number(value);
+    return Number.isFinite(num) && num >= 0 ? num : null;
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value) && value >= 0 ? Math.trunc(value) : null;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    const num = Number(trimmed);
+    return Number.isFinite(num) && num >= 0 ? Math.trunc(num) : null;
+  }
+  return null;
+}
+
+/**
+ * Разбирает объект `profile.restrictions` из ответа `LOGIN (opcode 19)` протокола MAX.
+ * Код `"1"` означает запрет на инициацию новых исходящих диалогов (`error.user.blocked.send`),
+ * при этом входящие сообщения и ответы в уже открытые диалоги продолжают работать.
+ */
+export function parseMaxProfileRestrictions(
+  profile: unknown,
+  nowMs = Date.now(),
+): MaxProfileRestrictionInfo {
+  if (!profile || typeof profile !== "object") {
+    return { restricted: false, writeFirstRestricted: false, expirationMs: null, codes: [] };
+  }
+  const restrictions = (profile as Record<string, unknown>).restrictions;
+  if (!restrictions || typeof restrictions !== "object" || Array.isArray(restrictions)) {
+    return { restricted: false, writeFirstRestricted: false, expirationMs: null, codes: [] };
+  }
+
+  const codes: string[] = [];
+  let maxExpirationMs: number | null = null;
+
+  for (const [code, rawEntry] of Object.entries(restrictions as Record<string, unknown>)) {
+    if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) {
+      codes.push(code);
+      continue;
+    }
+    const expMs = parseExpirationMs((rawEntry as Record<string, unknown>).expiration);
+    if (expMs !== null && expMs > 0 && expMs <= nowMs) {
+      continue;
+    }
+    codes.push(code);
+    if (expMs !== null && expMs > 0 && (maxExpirationMs === null || expMs > maxExpirationMs)) {
+      maxExpirationMs = expMs;
+    }
+  }
+
+  return {
+    restricted: codes.length > 0,
+    writeFirstRestricted: codes.includes("1"),
+    expirationMs: maxExpirationMs,
+    codes,
+  };
+}
+
+export function isMaxProfileRestrictedError(codeOrMessage?: string | null): boolean {
+  if (!codeOrMessage) return false;
+  const lower = codeOrMessage.toLowerCase();
+  return (
+    lower.includes("error.user.blocked.send") ||
+    lower.includes("возможности профиля ограничены") ||
+    lower.includes("начать диалог не получится") ||
+    lower.includes("user is restricted")
+  );
+}
+
+export function isMaxAccountWriteFirstRestricted(
+  credentials?: Record<string, unknown> | null,
+  nowMs = Date.now(),
+): boolean {
+  if (!credentials || typeof credentials !== "object") return false;
+  const meta = credentials.max_restrictions;
+  if (!meta || typeof meta !== "object" || Array.isArray(meta)) return false;
+  const record = meta as Record<string, unknown>;
+  if (record.write_first_restricted !== true) return false;
+  const expMs = parseExpirationMs(record.expiration_ms);
+  if (expMs !== null && expMs > 0 && expMs <= nowMs) {
+    return false;
+  }
+  return true;
+}
+
+export function formatMaxRestrictionStatusMessage(info: MaxProfileRestrictionInfo): string {
+  if (!info.writeFirstRestricted) return "";
+  if (info.expirationMs !== null && info.expirationMs > 0) {
+    const dateStr = new Intl.DateTimeFormat("ru-RU", {
+      day: "2-digit",
+      month: "2-digit",
+      year: "numeric",
+      timeZone: "Europe/Moscow",
+    }).format(new Date(info.expirationMs));
+    return `Ограничение MAX: запрещено начинать новые диалоги (до ${dateStr}); ответы на входящие работают`;
+  }
+  return "Ограничение MAX: запрещено начинать новые диалоги; ответы на входящие работают";
+}
+
 type WebSocketWithHeadersCtor = new (
   url: string,
   init?: { headers?: Record<string, string> },
