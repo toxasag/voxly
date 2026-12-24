@@ -494,8 +494,7 @@ describe("LLM Gateway & Webchat Resilience (Prod Incident 2026-12-10)", () => {
 
     it("подключает активный агрегатор tooken.club (claude-sonnet-5) при 526 у основного провайдера", async () => {
       vi.spyOn(modelHealthService, "isModelAvailable").mockReturnValue(true);
-      vi.spyOn(redisLuaLimiter, "consumeRateLimit").mockResolvedValue({ allowed: true, retryAfterSec: 0 });
-      vi.spyOn(platformConfigService, "getEffectiveIntegrations").mockResolvedValue({
+      platformConfigMocks.getEffectiveIntegrations.mockResolvedValue({
         llmProviders: [
           {
             id: "prov-custom-noirlight",
@@ -520,16 +519,15 @@ describe("LLM Gateway & Webchat Resilience (Prod Incident 2026-12-10)", () => {
             isDefault: false,
           },
         ],
-      } as Awaited<ReturnType<typeof platformConfigService.getEffectiveIntegrations>>);
+      });
 
       vi.spyOn(keyPoolManager, "acquireKeySlot")
         .mockResolvedValueOnce({
-          id: "slot-nl",
-          provider: "custom",
-          key: "rimu-noirlight-key",
+          keyId: "slot-nl",
+          apiKey: "rimu-noirlight-key",
           maskedKey: "rimu••••_key",
-          status: "active",
-          cooldownUntil: 0,
+          provider: "custom",
+          model: "qwen-plus",
           baseUrl: "https://noirlight.pro/v1",
           tier: "FAST_CHEAP",
           isFallback: false,
@@ -537,12 +535,11 @@ describe("LLM Gateway & Webchat Resilience (Prod Incident 2026-12-10)", () => {
           loadScore: 0,
         })
         .mockResolvedValueOnce({
-          id: "slot-tooken",
-          provider: "anthropic",
-          key: "tc_live_tooken_key_123456",
+          keyId: "slot-tooken",
+          apiKey: "tc_live_tooken_key_123456",
           maskedKey: "tc_l••••3456",
-          status: "active",
-          cooldownUntil: 0,
+          provider: "anthropic",
+          model: "claude-sonnet-5",
           baseUrl: "https://tooken.club/v1",
           tier: "REASONING_HEAVY",
           isFallback: true,
