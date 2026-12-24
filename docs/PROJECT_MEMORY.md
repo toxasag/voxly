@@ -2780,3 +2780,15 @@
   - `backend/src/modules/ai/gateway/smart-model-router.ts`: HTTP `520..530` (включая `526`) сразу помечает модель `unavailable` (TTL 300с) и исключает ключ origin на текущий запрос.
   - `backend/src/modules/channels/webchat.service.ts`: fallback при `llm_failed` проверяет реальный `contacts.phone` и прямо просит номер телефона, если его нет (без «чат временно недоступен»).
   - Тесты: `backend/src/tests/outbound-media-echo-dedup.test.ts`, `backend/src/tests/llm-webchat-resilience.test.ts`.
+
+### 2026-12-24 — Аудит провайдера `tooken.club` (`claude-sonnet-5`) и мульти-провайдерный fallback в `SmartModelRouter`
+- **Факты с прода (`getvoxly-backend-1` + `ai_usage_log`):**
+  1. Причина сбоев в чатах: `noirlight.pro` (`qwen-plus`) отдавал Cloudflare `526`, а резервные модели Gemini — `503` и таймауты `15000ms` (`ai_usage_log`: `2026-12-24 09:48:57+00`, `Модель gemini-3.5-flash не ответила вовремя`).
+  2. Подключение `tooken.club` (`prov-openai-my1gesci`, `providerType: "openai"`, `baseUrl: "https://tooken.club/v1"`, `chatModel: "claude-sonnet-5"`, `isActive: true`) живо (`GET /v1/models` → `200`, `POST /v1/chat/completions` с `max_tokens: 512` → `200`, `"ОК"`, `38` reasoning tokens + `8` output tokens).
+  3. Почему `tooken.club` не спасал при падении `noirlight`: (а) `ModelTierRouter.resolveProvider("claude-sonnet-5")` возвращал `"anthropic"`, а `KeyPoolManager` искал только `baseUrl.includes("anthropic")` — `0` ключей; (б) `SmartModelRouter.execute` не включал `chatModel` активных резервных провайдеров из БД в `candidateModels`; (в) `claude-sonnet-5` отсутствовал в `AI_MODEL_IDS`/`AI_MODEL_CATALOG` (`isAiModelId` возвращал `false`).
+- **Что изменено:**
+  - `backend/src/modules/ai/gateway/key-pool-manager.ts`: OpenAI-совместимые агрегаторы (`providerType: "openai"` с кастомным `baseUrl` вне `api.openai.com` / `openrouter`) подключены для маршрутизации `anthropic`, `deepseek` и резервного `gemini`.
+  - `backend/src/modules/ai/gateway/smart-model-router.ts`: в `execute()` в `candidateModels` автоматически добавляются `chatModel` активных провайдеров из `platformConfigService.getEffectiveIntegrations()`.
+  - `backend/src/modules/ai/ai-pricing.ts` и `frontend/src/lib/ai-bots/ai-bots.types.ts`: добавлены модели `tooken.club` (`claude-sonnet-5`, `claude-haiku-5-5`, `gpt-5.5`, `gemini-3.8-flash`, `deepseek-v4.1-flash`, `glm-5.3-flash`, `qwen3.8-flash`).
+  - `backend/src/tests/llm-webchat-resilience.test.ts`: добавлен тест автоматического переключения на `tooken.club` (`claude-sonnet-5`) при `526` у `noirlight.pro`.
+- **Верификация:** `git diff --check` и strict TS grep чистые; `tsc --noEmit` и `vitest` в worktree не запускались из-за отсутствия `node_modules`; деплой на прод не запускался.
