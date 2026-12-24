@@ -1361,14 +1361,29 @@ export class TelegramTransportService {
     phone?: string;
     attachment?: string;
     attachmentType?: string;
-  }): Promise<{ ok: true } | { ok: false; reason: string }> {
+  }): Promise<{ ok: true; externalMessageId?: string } | { ok: false; reason: string }> {
     const connection = this.connections.get(message.channelAccountId);
 
     if (connection === undefined) {
       return { ok: false, reason: "Аккаунт Telegram не подключён к транспорту" };
     }
 
-    const sendToTarget = async (target: Parameters<TelegramClient["sendMessage"]>[0]) => {
+    const extractSentId = (sent: unknown): string | undefined => {
+      if (sent && typeof sent === "object" && "id" in sent) {
+        const rawId = (sent as { id?: number | bigint | string }).id;
+        if (typeof rawId === "number" || typeof rawId === "bigint") {
+          return String(rawId);
+        }
+        if (typeof rawId === "string" && rawId.trim().length > 0) {
+          return rawId.trim();
+        }
+      }
+      return undefined;
+    };
+
+    const sendToTarget = async (
+      target: Parameters<TelegramClient["sendMessage"]>[0],
+    ): Promise<string | undefined> => {
       if (message.attachment) {
         const media = await resolveOutboundMedia(
           message.attachment,
@@ -1390,7 +1405,7 @@ export class TelegramTransportService {
           const isVideo = media.category === "video";
           const isDoc = media.category === "document";
 
-          await connection.client.sendFile(target, {
+          const sent = await connection.client.sendFile(target, {
             file: customFile,
             caption,
             forceDocument: isDoc,
@@ -1398,11 +1413,12 @@ export class TelegramTransportService {
             supportsStreaming: isVideo,
             workers: 1,
           });
-          return;
+          return extractSentId(sent);
         }
       }
 
-      await connection.client.sendMessage(target, { message: message.text });
+      const sent = await connection.client.sendMessage(target, { message: message.text });
+      return extractSentId(sent);
     };
 
     const rawTarget = (message.recipient || "").trim();
@@ -1420,7 +1436,7 @@ export class TelegramTransportService {
         if (phoneResolve.exists && phoneResolve.userId) {
           const resolvedUserId = phoneResolve.userId;
           const resolvedUsername = phoneResolve.username ?? null;
-          await sendToTarget(resolvedUserId);
+          const sentId = await sendToTarget(resolvedUserId);
 
           // Связываем найденный Telegram ID и username с контактом в БД
           void runWithPlatformScope(async () => {
@@ -1435,7 +1451,7 @@ export class TelegramTransportService {
             );
           }).catch(() => {});
 
-          return { ok: true };
+          return { ok: true, ...(sentId ? { externalMessageId: sentId } : {}) };
         } else {
           return {
             ok: false,
@@ -1448,8 +1464,8 @@ export class TelegramTransportService {
     }
 
     try {
-      await sendToTarget(message.recipient);
-      return { ok: true };
+      const sentId = await sendToTarget(message.recipient);
+      return { ok: true, ...(sentId ? { externalMessageId: sentId } : {}) };
     } catch (error) {
       const errStr = error instanceof Error ? error.message : String(error);
 
@@ -1471,8 +1487,8 @@ export class TelegramTransportService {
             const uname = message.username.replace(/^@/, "");
             const entity = await connection.client.getEntity(uname);
             if (entity) {
-              await sendToTarget(entity);
-              return { ok: true };
+              const sentId = await sendToTarget(entity);
+              return { ok: true, ...(sentId ? { externalMessageId: sentId } : {}) };
             }
           } catch (unameErr) {
             this.log.warn({ unameErr, username: message.username }, "Failed to resolve peer by username");
@@ -1482,8 +1498,8 @@ export class TelegramTransportService {
         // 2. Прогрев кэша сущностей через getDialogs (загружает активные чаты с их access_hash)
         try {
           await connection.client.getDialogs({ limit: 100 });
-          await sendToTarget(message.recipient);
-          return { ok: true };
+          const sentId = await sendToTarget(message.recipient);
+          return { ok: true, ...(sentId ? { externalMessageId: sentId } : {}) };
         } catch (dialogsErr) {
           this.log.warn({ dialogsErr }, "Failed to resolve peer via getDialogs");
         }
@@ -1495,8 +1511,8 @@ export class TelegramTransportService {
               deleteContactAfter: false,
             });
             if (phoneResolve.exists && phoneResolve.userId) {
-              await sendToTarget(phoneResolve.userId);
-              return { ok: true };
+              const sentId = await sendToTarget(phoneResolve.userId);
+              return { ok: true, ...(sentId ? { externalMessageId: sentId } : {}) };
             } else {
               return {
                 ok: false,

@@ -19,6 +19,7 @@ import {
 } from "../../../services/chat.service.js";
 import { KnowledgeBaseService } from "../../ai/knowledge.service.js";
 import { MaxBridgeService } from "../../channels/max-bridge.service.js";
+import { isMaxAccountWriteFirstRestricted } from "../../messaging/adapters/max/max-protocol.js";
 
 // ---------------------------------------------------------------------------
 // Отправка ответа менеджера в канал клиента.
@@ -152,6 +153,62 @@ export class DealMessagingService {
     return this.maxBridge.getLiveBotIds();
   }
 
+  private async getLiveRestrictedNativeMaxIds(
+    accounts: Array<{ channel: string; credentials?: Record<string, unknown> | null }>,
+  ): Promise<Set<string>> {
+    if (!accounts.some((a) => this.isNativeTsMaxAccount(a))) {
+      return new Set();
+    }
+    try {
+      const { messagingRegistry } = await import("../../messaging/messaging-registry.js");
+      return messagingRegistry.getMaxTsAdapter().getRestrictedWriteFirstBotIds();
+    } catch {
+      return new Set();
+    }
+  }
+
+  private isMaxAccountWriteFirstBlocked(
+    acc: { id: string; channel: string; credentials?: Record<string, unknown> | null },
+    liveRestrictedIds: Set<string>,
+  ): boolean {
+    if (acc.channel !== "max" && acc.channel !== "rumax") return false;
+    return liveRestrictedIds.has(acc.id) || isMaxAccountWriteFirstRestricted(acc.credentials);
+  }
+
+  private async getExistingMaxAccountIds(
+    tenantId: string,
+    target: { dealId?: string; contactId?: string | null },
+  ): Promise<Set<string>> {
+    const cleanContactId = target.contactId?.trim() || null;
+    const cleanDealId = target.dealId?.trim() || null;
+    if (!cleanContactId && !cleanDealId) return new Set();
+
+    const rows = await query<{ channel_account_id: string }>(
+      `SELECT DISTINCT dm.channel_account_id
+       FROM deal_messages dm
+       JOIN deals d ON d.id = dm.deal_id AND d.tenant_id = dm.tenant_id
+       WHERE dm.tenant_id = $1
+         AND dm.channel = 'max'
+         AND dm.channel_account_id IS NOT NULL
+         AND dm.delivery_status != 'failed'
+         AND (
+           ($2::uuid IS NOT NULL AND dm.deal_id = $2::uuid)
+           OR (
+             $3::uuid IS NOT NULL
+             AND (
+               d.contact_id = $3::uuid
+               OR d.contact_id IN (
+                 SELECT c2.id FROM contacts c2
+                 WHERE c2.tenant_id = $1 AND c2.custom_fields->>'merged_into' = $3::text
+               )
+             )
+           )
+         )`,
+      [tenantId, cleanDealId, cleanContactId],
+    );
+    return new Set(rows.map((r) => r.channel_account_id));
+  }
+
   /**
    * Возвращает список доступных аккаунтов («Пишем от:») для сделки с учетом контактных данных клиента.
    */
@@ -213,6 +270,7 @@ export class DealMessagingService {
       `SELECT channel_account_id, channel FROM deal_messages
        WHERE tenant_id = $1 AND deal_id = $2
          AND channel != 'system'
+         AND delivery_status != 'failed'
        ORDER BY created_at DESC LIMIT 1`,
       [tenantId, dealId],
     );
@@ -220,6 +278,13 @@ export class DealMessagingService {
     const lastChannel = lastMsgAccountRow[0]?.channel;
 
     const liveMaxBotIds = await this.getLiveMaxBotIds(accounts);
+    const liveRestrictedMaxIds = await this.getLiveRestrictedNativeMaxIds(accounts);
+    const hasRestrictedMaxAccount = accounts.some((acc) =>
+      this.isMaxAccountWriteFirstBlocked(acc, liveRestrictedMaxIds),
+    );
+    const existingMaxAccountIds = hasRestrictedMaxAccount
+      ? await this.getExistingMaxAccountIds(tenantId, { dealId, contactId: contact.contact_id })
+      : new Set<string>();
 
     const options = accounts.map((acc) => {
       let available = false;
@@ -261,6 +326,16 @@ export class DealMessagingService {
       } else if (available && this.isNativeTsMaxAccount(acc) && acc.status === "error") {
         available = false;
         unavailableReason = "Сессия MAX истекла — переподключите в «Интеграции → MAX»";
+      }
+
+      if (
+        available &&
+        this.isMaxAccountWriteFirstBlocked(acc, liveRestrictedMaxIds) &&
+        !existingMaxAccountIds.has(acc.id)
+      ) {
+        available = false;
+        unavailableReason =
+          "Профиль MAX ограничен — нельзя начинать новые диалоги (ответы на входящие работают)";
       }
 
       let channelPrefix = acc.channel.toUpperCase();
@@ -359,6 +434,7 @@ export class DealMessagingService {
       message.id,
       result.ok ? "sent" : "failed",
       result.ok ? null : result.reason,
+      result.ok ? result.externalMessageId ?? null : null,
     );
 
     return updated ?? message;
@@ -453,6 +529,7 @@ export class DealMessagingService {
              AND m.deal_id = d.id
              AND m.channel = $3
              AND m.channel_account_id IS NOT NULL
+             AND m.delivery_status != 'failed'
            ORDER BY m.created_at DESC
            LIMIT 1
          ) AS channel_account_id,
@@ -497,15 +574,22 @@ export class DealMessagingService {
           fallbackAccounts.map((a) => ({ channel: a.channel ?? "max", credentials: a.credentials })),
         );
         let liveNativeIds: Set<string> = new Set();
+        let liveRestrictedIds: Set<string> = new Set();
         if (
           fallbackAccounts.some((a) =>
             this.isNativeTsMaxAccount({ channel: a.channel ?? "max", credentials: a.credentials }),
           )
         ) {
           const { messagingRegistry } = await import("../../messaging/messaging-registry.js");
-          liveNativeIds = messagingRegistry.getMaxTsAdapter().getLiveBotIds();
+          const maxTs = messagingRegistry.getMaxTsAdapter();
+          liveNativeIds = maxTs.getLiveBotIds();
+          liveRestrictedIds = maxTs.getRestrictedWriteFirstBotIds();
         }
-        const healthy = fallbackAccounts.find((a) => {
+        const isLive = (a: {
+          id: string;
+          channel?: string;
+          credentials?: Record<string, unknown> | null;
+        }): boolean => {
           const accObj = { channel: a.channel ?? "max", credentials: a.credentials };
           if (this.isNativeTsMaxAccount(accObj)) {
             return liveNativeIds.size === 0 || liveNativeIds.has(a.id);
@@ -514,8 +598,23 @@ export class DealMessagingService {
             return liveMaxBotIds === null || liveMaxBotIds.has(a.id);
           }
           return true;
-        });
-        channelAccountId = healthy?.id ?? fallbackAccounts[0]?.id ?? null;
+        };
+        const isRestricted = (a: {
+          id: string;
+          channel?: string;
+          credentials?: Record<string, unknown> | null;
+        }): boolean =>
+          this.isMaxAccountWriteFirstBlocked(
+            { id: a.id, channel: a.channel ?? "max", credentials: a.credentials },
+            liveRestrictedIds,
+          );
+
+        const preferred =
+          fallbackAccounts.find((a) => isLive(a) && !isRestricted(a)) ??
+          fallbackAccounts.find((a) => !isRestricted(a)) ??
+          fallbackAccounts.find((a) => isLive(a)) ??
+          fallbackAccounts[0];
+        channelAccountId = preferred?.id ?? null;
       } else {
         channelAccountId = fallbackAccounts[0]?.id ?? null;
       }
@@ -878,6 +977,7 @@ export class DealMessagingService {
        FROM deal_messages dm
        JOIN deals d ON d.id = dm.deal_id AND d.tenant_id = dm.tenant_id
        WHERE dm.tenant_id = $1
+         AND dm.delivery_status != 'failed'
          AND (
            d.contact_id = $2
            OR d.contact_id IN (
@@ -892,6 +992,13 @@ export class DealMessagingService {
     const lastChannel = lastMsgAccountRow[0]?.channel;
 
     const liveMaxBotIds = await this.getLiveMaxBotIds(accounts);
+    const liveRestrictedMaxIds = await this.getLiveRestrictedNativeMaxIds(accounts);
+    const hasRestrictedMaxAccount = accounts.some((acc) =>
+      this.isMaxAccountWriteFirstBlocked(acc, liveRestrictedMaxIds),
+    );
+    const existingMaxAccountIds = hasRestrictedMaxAccount
+      ? await this.getExistingMaxAccountIds(tenantId, { contactId })
+      : new Set<string>();
 
     const options = accounts.map((acc) => {
       let available = false;
@@ -929,6 +1036,16 @@ export class DealMessagingService {
       } else if (available && this.isNativeTsMaxAccount(acc) && acc.status === "error") {
         available = false;
         unavailableReason = "Сессия MAX истекла — переподключите в «Интеграции → MAX»";
+      }
+
+      if (
+        available &&
+        this.isMaxAccountWriteFirstBlocked(acc, liveRestrictedMaxIds) &&
+        !existingMaxAccountIds.has(acc.id)
+      ) {
+        available = false;
+        unavailableReason =
+          "Профиль MAX ограничен — нельзя начинать новые диалоги (ответы на входящие работают)";
       }
 
       let channelPrefix = acc.channel.toUpperCase();

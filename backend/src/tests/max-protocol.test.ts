@@ -2,7 +2,10 @@ import { describe, it, expect } from "vitest";
 import {
   decodeMsgpack,
   encodeMsgpack,
+  formatMaxRestrictionStatusMessage,
   isFatalMaxAuthError,
+  isMaxAccountWriteFirstRestricted,
+  isMaxProfileRestrictedError,
   lz4CompressBlock,
   lz4DecompressBlock,
   MAX_APP_VERSION,
@@ -12,6 +15,7 @@ import {
   MaxCommand,
   MaxOpcode,
   packMaxFrame,
+  parseMaxProfileRestrictions,
   toMaxIdValue,
   unpackMaxFrame,
 } from "../modules/messaging/adapters/max/max-protocol.js";
@@ -179,5 +183,65 @@ describe("max-protocol (web.max.ru ver=10 binary framing)", () => {
     expect(isFatalMaxAuthError("user.not.found")).toBe(true);
     expect(isFatalMaxAuthError("MAX RPC timeout opcode=64")).toBe(false);
     expect(isFatalMaxAuthError("ECONNRESET")).toBe(false);
+  });
+
+  it("parses MAX LOGIN profile.restrictions, detects write-first limits, and ignores expired limits", () => {
+    const nowMs = Date.UTC(2026, 11, 18, 10, 0, 0);
+    const activeExp = 2110975910838; // 2036-11-22T14:11:50.838Z (реальный payload MAX)
+    const active = parseMaxProfileRestrictions(
+      {
+        restrictions: { "1": { expiration: activeExp } },
+        profileOptions: [2, 3, 4],
+      },
+      nowMs,
+    );
+    expect(active).toEqual({
+      restricted: true,
+      writeFirstRestricted: true,
+      expirationMs: activeExp,
+      codes: ["1"],
+    });
+    expect(formatMaxRestrictionStatusMessage(active)).toBe(
+      "Ограничение MAX: запрещено начинать новые диалоги (до 22.11.2036); ответы на входящие работают",
+    );
+
+    const expired = parseMaxProfileRestrictions(
+      {
+        restrictions: { "1": { expiration: nowMs - 1000 } },
+      },
+      nowMs,
+    );
+    expect(expired).toEqual({
+      restricted: false,
+      writeFirstRestricted: false,
+      expirationMs: null,
+      codes: [],
+    });
+    expect(formatMaxRestrictionStatusMessage(expired)).toBe("");
+
+    const unrestricted = parseMaxProfileRestrictions({ profileOptions: [2, 3] }, nowMs);
+    expect(unrestricted.restricted).toBe(false);
+    expect(unrestricted.writeFirstRestricted).toBe(false);
+
+    expect(
+      isMaxAccountWriteFirstRestricted(
+        { max_restrictions: { write_first_restricted: true, expiration_ms: activeExp } },
+        nowMs,
+      ),
+    ).toBe(true);
+    expect(
+      isMaxAccountWriteFirstRestricted(
+        { max_restrictions: { write_first_restricted: true, expiration_ms: nowMs - 1 } },
+        nowMs,
+      ),
+    ).toBe(false);
+    expect(isMaxAccountWriteFirstRestricted({ provider: "native-ts" }, nowMs)).toBe(false);
+
+    expect(isMaxProfileRestrictedError("error.user.blocked.send")).toBe(true);
+    expect(
+      isMaxProfileRestrictedError("Начать диалог не получится. Возможности профиля ограничены"),
+    ).toBe(true);
+    expect(isMaxProfileRestrictedError("User is restricted [error.user.blocked.send]")).toBe(true);
+    expect(isMaxProfileRestrictedError("not.found")).toBe(false);
   });
 });

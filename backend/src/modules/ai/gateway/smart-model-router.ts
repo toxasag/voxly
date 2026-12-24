@@ -449,6 +449,30 @@ export class SmartModelRouter {
           continue;
         }
 
+        // 2.5a Ошибки SSL/origin на стороне Cloudflare (HTTP 520-530, включая 526 Invalid SSL)
+        // -> Весь origin провайдера временно нерабочий: исключаем и модель, и ключ, сразу переходим к следующему провайдеру
+        if (response.status >= 520 && response.status <= 530) {
+          excludedModels.add(selectedSlot.model);
+          globallyExcludedKeyIds.add(selectedSlot.keyId);
+          await this.limiter.recordFailure(selectedModelProfile.provider, selectedSlot.model);
+          modelHealthService.recordModelHealth(
+            selectedSlot.provider,
+            selectedSlot.model,
+            "unavailable",
+            {
+              statusCode: response.status,
+              failureReason: `HTTP ${response.status} (origin/SSL)`,
+              ttlSeconds: 300,
+            },
+          );
+          lastError = new AppError(
+            502,
+            "LLM_ORIGIN_UNAVAILABLE",
+            `Origin провайдера ${selectedModelProfile.provider} недоступен (${response.status}): переход к резервному провайдеру`,
+          );
+          continue;
+        }
+
         // 2.6 Прочие ошибки сервера провайдера (HTTP 5xx) -> Circuit Breaker
         if (response.status >= 500) {
           await this.limiter.recordFailure(selectedModelProfile.provider, selectedSlot.model);
