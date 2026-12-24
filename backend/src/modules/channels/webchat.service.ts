@@ -1163,20 +1163,20 @@ export class WebchatService {
         },
         `[WebchatService] AI agent did not reply (outcome: ${outcome.kind}), sending fallback auto-reply`,
       );
-      const hasRecentOutbound = await runWithTenantContext(account.tenantId, async () => {
-        const row = await queryOne<{ id: string }>(
-          `SELECT id FROM deal_messages
-           WHERE tenant_id = $1 AND deal_id = $2 AND direction = 'outbound'
-             AND created_at > now() - interval '15 minutes'
+      const hasContactPhone = await runWithTenantContext(account.tenantId, async () => {
+        const row = await queryOne<{ phone: string | null }>(
+          `SELECT phone FROM contacts
+           WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
            LIMIT 1`,
-          [account.tenantId, crmResult.dealId],
+          [account.tenantId, crmResult.contactId],
         );
-        return row !== null;
+        const digits = (row?.phone ?? "").replace(/\D/g, "");
+        return digits.length >= 10;
       }).catch(() => false);
 
-      const autoReplyText = hasRecentOutbound
-        ? "Извините, этот чат сейчас временно недоступен по технической причине. Если вы ещё не оставляли номер телефона — напишите его, пожалуйста, и мы перезвоним вам в ближайшее время."
-        : "Извините, этот чат сейчас временно недоступен по технической причине. Оставьте, пожалуйста, ваш номер телефона — мы перезвоним вам в ближайшее время и поможем по вашему вопросу.";
+      const autoReplyText = hasContactPhone
+        ? "Передал ваш вопрос специалисту — мы уже видим ваш номер телефона и свяжемся с вами в ближайшее время."
+        : "Подключаю специалиста к вашему вопросу — оставьте, пожалуйста, ваш номер телефона, и менеджер свяжется с вами в ближайшее время.";
 
       await runWithTenantContext(account.tenantId, () =>
         this.crm.saveAgentReply({

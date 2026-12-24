@@ -384,5 +384,112 @@ describe("LLM Gateway & Webchat Resilience (Prod Incident 2026-12-10)", () => {
       expect(saveAgentReply).toHaveBeenCalledTimes(1);
       expect(result.status).toBe("operator_needed");
     });
+
+    it("asks for phone number directly when contacts.phone is empty on llm_failed", async () => {
+      const { service, prepareReply, saveAgentReply } = createWebchatFixture();
+      prepareReply.mockResolvedValue({ kind: "llm_failed" as const, reason: "LLM_TIMEOUT" });
+      dbMocks.queryOne.mockImplementation(async (sql: string) => {
+        if (sql.includes("FROM contacts")) {
+          return { phone: "" };
+        }
+        return null;
+      });
+
+      const result = await service.processIncomingMessage({
+        channelAccountId: "de84ffb4-6734-4630-8db1-2c19a55cd317",
+        visitorId: "usr_a79g2v_fokaf",
+        text: "Если заказать просто ремкомплект",
+      });
+
+      expect(saveAgentReply).toHaveBeenCalledTimes(1);
+      expect(result.replies[0]).toContain("оставьте, пожалуйста, ваш номер телефона");
+      expect(result.replies[0]).not.toContain("временно недоступен");
+      expect(result.status).toBe("operator_needed");
+    });
+
+    it("does not re-ask phone number when contacts.phone is already filled on llm_failed", async () => {
+      const { service, prepareReply, saveAgentReply } = createWebchatFixture();
+      prepareReply.mockResolvedValue({ kind: "llm_failed" as const, reason: "LLM_TIMEOUT" });
+      dbMocks.queryOne.mockImplementation(async (sql: string) => {
+        if (sql.includes("FROM contacts")) {
+          return { phone: "+79991234567" };
+        }
+        return null;
+      });
+
+      const result = await service.processIncomingMessage({
+        channelAccountId: "de84ffb4-6734-4630-8db1-2c19a55cd317",
+        visitorId: "usr_a79g2v_fokaf",
+        text: "Если заказать просто ремкомплект",
+      });
+
+      expect(saveAgentReply).toHaveBeenCalledTimes(1);
+      expect(result.replies[0]).toContain("мы уже видим ваш номер телефона");
+      expect(result.replies[0]).not.toContain("временно недоступен");
+      expect(result.status).toBe("operator_needed");
+    });
+  });
+
+  describe("SmartModelRouter Cloudflare origin errors (520..530)", () => {
+    it("marks HTTP 526 model unavailable immediately and falls back to Gemini", async () => {
+      vi.spyOn(modelHealthService, "isModelAvailable").mockReturnValue(true);
+      const recordHealthSpy = vi.spyOn(modelHealthService, "recordModelHealth");
+      vi.spyOn(keyPoolManager, "acquireKeySlot")
+        .mockResolvedValueOnce({
+          keyId: "key-noirlight",
+          apiKey: "sk-noirlight",
+          maskedKey: "sk-n••••ight",
+          provider: "custom",
+          model: "qwen-plus",
+          baseUrl: "https://noirlight.pro/v1",
+          tier: "FAST_CHEAP",
+          isFallback: false,
+          originalModel: "qwen-plus",
+          loadScore: 0,
+        })
+        .mockResolvedValueOnce({
+          keyId: "key-gemini",
+          apiKey: "AIza-test",
+          maskedKey: "AIza••••test",
+          provider: "gemini",
+          model: "gemini-3.5-flash-lite",
+          baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+          tier: "FAST_CHEAP",
+          isFallback: true,
+          originalModel: "qwen-plus",
+          loadScore: 0,
+        });
+
+      const mockFetch = vi
+        .fn()
+        .mockResolvedValueOnce(new Response("error code: 526", { status: 526 }))
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              choices: [{ message: { content: "Ответ Gemini" } }],
+              usage: { prompt_tokens: 10, completion_tokens: 5 },
+              model: "gemini-3.5-flash-lite",
+            }),
+            { status: 200 },
+          ),
+        );
+      globalThis.fetch = mockFetch as unknown as typeof fetch;
+
+      const router = new SmartModelRouter(keyPoolManager, modelTierRouter, redisLuaLimiter);
+      const result = await router.execute({
+        model: "qwen-plus",
+        messages: [{ role: "user", content: "Привет" }],
+      });
+
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      expect(recordHealthSpy).toHaveBeenCalledWith(
+        "custom",
+        "qwen-plus",
+        "unavailable",
+        expect.objectContaining({ statusCode: 526, ttlSeconds: 300 }),
+      );
+      expect(result.model).toBe("gemini-3.5-flash-lite");
+      expect(result.isFallback).toBe(true);
+    });
   });
 });

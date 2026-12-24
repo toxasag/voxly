@@ -631,7 +631,10 @@ export class MessagingRegistry {
           });
 
           if (res.ok) {
-            return { ok: true };
+            return {
+              ok: true,
+              ...(res.messageId ? { externalMessageId: res.messageId } : {}),
+            };
           }
           return {
             ok: false,
