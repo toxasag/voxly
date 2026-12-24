@@ -704,3 +704,20 @@ upsert по `(tenant_id, user_id, table_id)`.
 `requiredPermission` через API не меняются — они задают семантику вкладки при
 вставке. Неизвестный ключ → `404 TAB_NOT_FOUND`. Пустое тело → `404`.
 
+---
+
+## Модуль «Маркетинг → Авто сообщение» (`/api/v1/crm/stage-rules`)
+
+Права: чтение — `deals:read`, изменение/удаление/переключение — `deals:write`.
+
+| Метод | Путь | Назначение |
+|---|---|---|
+| `GET` | `/` | Список активных/выключенных правил (`?stageId=`, `?triggerType=stage_change\|retention_inactive`). Возвращает `sentCount` / `failedCount`. |
+| `GET` | `/deliveries` | Журнал доставок `auto_message_deliveries` (`?ruleId=`, `?status=`, `?limit=`, `?offset=`). |
+| `POST` | `/preview` | Dry-run предпросмотр на реальной сделке (`{ ruleId?, draftRule?, dealId }`): возвращает найденные каналы/адресатов, сводку контекста, сгенерированный текст и источник (`template \| ai \| ai_fallback_template`). |
+| `GET` | `/:id` | Одно правило по ID. |
+| `POST` | `/` | Создание правила (`triggerType`, `generationMode`, `aiPromptFormat`, `externalLinkUrl`, `externalLinkLabel`, `contextDepth`, `languageMode`, `channelMode`, `targetChannels`, `channelAccountOverrides`, `retentionDays`, `retentionStageFilter`, `retentionCooldownDays`, `quietHoursStart/End`, `timezone`). |
+| `PATCH` | `/:id` | Частичное обновление правила. |
+| `PATCH` | `/:id/toggle` | Быстрое переключение `{ isActive: boolean }`. |
+| `DELETE` | `/:id` | Мягкое удаление (`deleted_at = now()`, `is_active = false`). |
+
