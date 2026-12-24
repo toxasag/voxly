@@ -18,6 +18,13 @@ export type AiModelId =
   | "qwen-long"
   | "glm-5.3-flash-cc"
   | "deepseek-v3.2-guiji-cc"
+  | "claude-sonnet-5"
+  | "claude-haiku-5-5"
+  | "gpt-5.5"
+  | "gemini-3.8-flash"
+  | "deepseek-v4.1-flash"
+  | "glm-5.3-flash"
+  | "qwen3.8-flash"
   | "glm-4.5"
   | "glm-5.3"
   | "qwen3.8-27b"
@@ -44,6 +51,13 @@ export const AI_MODEL_IDS: readonly string[] = [
   "qwen-long",
   "glm-5.3-flash-cc",
   "deepseek-v3.2-guiji-cc",
+  "claude-sonnet-5",
+  "claude-haiku-5-5",
+  "gpt-5.5",
+  "gemini-3.8-flash",
+  "deepseek-v4.1-flash",
+  "glm-5.3-flash",
+  "qwen3.8-flash",
   "glm-4.5",
   "qwen3.8-27b",
   "glm-5.3",
@@ -132,6 +146,62 @@ export const AI_MODEL_CATALOG: Record<AiModelId, AiModelPricing> = {
     id: "deepseek-v3.2-guiji-cc",
     label: "DeepSeek V3.2 (NoirLight)",
     provider: "custom",
+    contextWindow: 128_000,
+    costInPer1k: 5,
+    costOutPer1k: 20,
+  },
+  "claude-sonnet-5": {
+    id: "claude-sonnet-5",
+    label: "Claude Sonnet 5 (Tooken.club)",
+    provider: "openai",
+    contextWindow: 200_000,
+    costInPer1k: 20,
+    costOutPer1k: 60,
+  },
+  "claude-haiku-5-5": {
+    id: "claude-haiku-5-5",
+    label: "Claude Haiku 5.5 (Tooken.club)",
+    provider: "openai",
+    contextWindow: 200_000,
+    costInPer1k: 5,
+    costOutPer1k: 20,
+  },
+  "gpt-5.5": {
+    id: "gpt-5.5",
+    label: "GPT-5.5 (Tooken.club)",
+    provider: "openai",
+    contextWindow: 128_000,
+    costInPer1k: 15,
+    costOutPer1k: 45,
+  },
+  "gemini-3.8-flash": {
+    id: "gemini-3.8-flash",
+    label: "Gemini 3.8 Flash",
+    provider: "google",
+    contextWindow: 1_000_000,
+    costInPer1k: 10,
+    costOutPer1k: 40,
+  },
+  "deepseek-v4.1-flash": {
+    id: "deepseek-v4.1-flash",
+    label: "DeepSeek V4.1 Flash (Tooken.club)",
+    provider: "openai",
+    contextWindow: 128_000,
+    costInPer1k: 5,
+    costOutPer1k: 20,
+  },
+  "glm-5.3-flash": {
+    id: "glm-5.3-flash",
+    label: "GLM 5.3 Flash (Tooken.club)",
+    provider: "openai",
+    contextWindow: 128_000,
+    costInPer1k: 5,
+    costOutPer1k: 20,
+  },
+  "qwen3.8-flash": {
+    id: "qwen3.8-flash",
+    label: "Qwen 3.8 Flash (Tooken.club)",
+    provider: "openai",
     contextWindow: 128_000,
     costInPer1k: 5,
     costOutPer1k: 20,
