@@ -26,7 +26,7 @@ import type { ChannelSlug } from "../../types/index.js";
 
 /** Результат попытки отправки: причина отказа нужна пользователю в таймлайне. */
 export type OutboundSendResult =
-  | { ok: true }
+  | { ok: true; externalMessageId?: string }
   | { ok: false; reason: string };
 
 export interface OutboundMessage {

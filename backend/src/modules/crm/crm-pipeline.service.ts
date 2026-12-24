@@ -1798,8 +1798,17 @@ export class CrmPipelineService {
           : typeof input.messageTimestamp === "string" && input.messageTimestamp.trim().length > 0
             ? input.messageTimestamp
             : null;
+      const mediaPrefix = input.attachmentType?.split("/")[0]?.trim().toLowerCase() || "";
+      const isGenericMediaEcho =
+        Boolean(input.attachment) &&
+        (contentText === "" ||
+          /^(фотография|вложение|\[фото\]|\[видео\]|\[аудио\]|\[голосовое\]|\[файл\]|\[документ\]|\[файл:\s*.+\])$/i.test(
+            contentText,
+          ));
 
-      // Дедупликация исходящих сообщений: по external_message_id / вложению или в пределах 60 секунд для строк без external_message_id
+      // Дедупликация исходящих сообщений: по external_message_id / вложению,
+      // по тексту в окне 60 секунд или по эхо-вложению с generic-подписью того же типа медиа
+      // (когда сообщение ушло из CRM с именем файла и вернулось из мессенджера как «Фотография»/«Вложение»).
       const existingOutbound = await tx.queryOne<{ id: string }>(
         `SELECT id FROM deal_messages
          WHERE tenant_id = $1 AND deal_id = $2
@@ -1820,6 +1829,24 @@ export class CrmPipelineService {
                  OR ($7::timestamptz IS NULL AND created_at >= now() - interval '60 seconds')
                )
              )
+             OR (
+               $9::boolean = true
+               AND attachment IS NOT NULL
+               AND COALESCE(NULLIF(metadata->>'external_message_id', ''), '') = ''
+               AND (
+                 $8::text = ''
+                 OR COALESCE(attachment_type, '') = ''
+                 OR lower(split_part(attachment_type, '/', 1)) = $8::text
+                 OR (
+                   $8::text NOT IN ('image', 'video', 'audio')
+                   AND lower(split_part(COALESCE(attachment_type, ''), '/', 1)) NOT IN ('image', 'video', 'audio')
+                 )
+               )
+               AND (
+                 ($7::timestamptz IS NOT NULL AND created_at >= $7::timestamptz - interval '60 seconds' AND created_at <= $7::timestamptz + interval '60 seconds')
+                 OR ($7::timestamptz IS NULL AND created_at >= now() - interval '60 seconds')
+               )
+             )
            )
          ORDER BY created_at DESC LIMIT 1`,
         [
@@ -1830,10 +1857,22 @@ export class CrmPipelineService {
           input.channel,
           externalMsgId,
           messageCreatedAtIso,
+          mediaPrefix,
+          isGenericMediaEcho,
         ],
       );
 
       if (existingOutbound) {
+        if (externalMsgId !== null) {
+          await tx.query(
+            `UPDATE deal_messages
+             SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{external_message_id}', to_jsonb($3::text), true)
+             WHERE tenant_id = $1 AND id = $2
+               AND COALESCE(NULLIF(metadata->>'external_message_id', ''), '') = ''`,
+            [input.tenantId, existingOutbound.id, externalMsgId],
+          );
+        }
+
         // Убеждаемся, что при повторном событии или дубле сделка и контакт гарантированно остаются на паузе
         await tx.query(
           `UPDATE deals

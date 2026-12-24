@@ -434,6 +434,7 @@ export class DealMessagingService {
       message.id,
       result.ok ? "sent" : "failed",
       result.ok ? null : result.reason,
+      result.ok ? result.externalMessageId ?? null : null,
     );
 
     return updated ?? message;

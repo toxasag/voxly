@@ -1439,6 +1439,7 @@ export class DealsService {
     messageId: string,
     status: DeliveryStatus,
     error: string | null = null,
+    externalMessageId?: string | null,
   ): Promise<DealMessageDTO | null> {
     return withTenant(tenantId, async (tx) => {
       let extraSet = "";
@@ -1448,12 +1449,21 @@ export class DealsService {
         extraSet = ", read_at = COALESCE(read_at, now()), delivered_at = COALESCE(delivered_at, now())";
       }
 
+      const cleanExternalId = externalMessageId?.trim() || null;
+      const params: Array<string | null> = [tenantId, messageId, status, error];
+      let metadataSet = "";
+      if (cleanExternalId) {
+        params.push(cleanExternalId);
+        metadataSet =
+          ", metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{external_message_id}', to_jsonb($5::text), true)";
+      }
+
       const row = await tx.queryOne<DealMessageRow>(
         `UPDATE deal_messages
-         SET delivery_status = $3, delivery_error = $4${extraSet}
+         SET delivery_status = $3, delivery_error = $4${extraSet}${metadataSet}
          WHERE tenant_id = $1 AND id = $2
          RETURNING ${MESSAGE_COLUMNS}`,
-        [tenantId, messageId, status, error],
+        params,
       );
 
       return row === null ? null : toDealMessageDTO(row);
