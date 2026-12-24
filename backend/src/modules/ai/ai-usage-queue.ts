@@ -29,7 +29,7 @@ export function buildUsageChargeKey(parts: UsageChargeKeyParts): string {
 
 export interface ChargeAiUsageParams {
   tenantId: string;
-  agentId: string;
+  agentId?: string | null;
   model: AiModelId;
   tokensIn: number;
   tokensOut: number;
@@ -140,7 +140,7 @@ export async function chargeAiUsage(params: ChargeAiUsageParams): Promise<Charge
        VALUES ($1, $2, NULL, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
       [
         tenantId,
-        agentId,
+        agentId ?? null,
         model,
         tokensIn,
         tokensOut,

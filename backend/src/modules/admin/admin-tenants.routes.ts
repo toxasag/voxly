@@ -645,6 +645,7 @@ export default async function adminTenantRoutes(app: FastifyInstance): Promise<v
       await tx.query("DELETE FROM deal_messages WHERE tenant_id = $1", [tenantId]);
       await tx.query("DELETE FROM deal_stage_history WHERE tenant_id = $1", [tenantId]);
       await tx.query("DELETE FROM story_posts WHERE tenant_id = $1", [tenantId]);
+      await tx.query("DELETE FROM auto_message_deliveries WHERE tenant_id = $1", [tenantId]);
       await tx.query("DELETE FROM mailing_stage_rules WHERE tenant_id = $1", [tenantId]);
       await tx.query("DELETE FROM notes WHERE tenant_id = $1", [tenantId]);
       await tx.query("DELETE FROM crm_tasks WHERE tenant_id = $1", [tenantId]);
