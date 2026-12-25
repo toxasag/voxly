@@ -559,6 +559,10 @@ CREATE INDEX IF NOT EXISTS idx_page_layout_tabs_object_active
 ALTER TABLE contacts   ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
 ALTER TABLE contacts   ADD COLUMN IF NOT EXISTS suppress_deal_creation BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE contacts   ADD COLUMN IF NOT EXISTS is_personal BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE contacts   ADD COLUMN IF NOT EXISTS auto_messages_opt_out BOOLEAN NOT NULL DEFAULT false;
+CREATE INDEX IF NOT EXISTS idx_contacts_auto_messages_opt_out
+  ON contacts (tenant_id, id)
+  WHERE deleted_at IS NULL AND auto_messages_opt_out = true;
 ALTER TABLE companies  ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
 ALTER TABLE deals      ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
 ALTER TABLE crm_tasks  ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;

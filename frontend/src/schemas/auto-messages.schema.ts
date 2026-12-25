@@ -117,3 +117,8 @@ export const DEFAULT_AUTO_MESSAGE_FORM_VALUES: AutoMessageRuleFormValues = {
   quietHoursEnd: 9,
   timezone: "Europe/Moscow",
 };
+
+export const contactAutoMessageOptOutSchema = z.object({
+  contactId: z.string().uuid("Некорректный ID контакта"),
+  optOut: z.boolean(),
+});

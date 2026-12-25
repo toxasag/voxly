@@ -43,6 +43,7 @@ interface DealContactRow {
   custom_fields: Record<string, unknown> | null;
   is_personal: boolean | null;
   suppress_deal_creation: boolean | null;
+  auto_messages_opt_out: boolean | null;
 }
 
 interface ChannelAccountRow {
@@ -341,7 +342,8 @@ export class ContactChannelResolver {
               c.socials,
               c.custom_fields,
               c.is_personal,
-              c.suppress_deal_creation
+              c.suppress_deal_creation,
+              c.auto_messages_opt_out
        FROM deals d
        LEFT JOIN contacts c
          ON c.id = d.contact_id
@@ -358,6 +360,14 @@ export class ContactChannelResolver {
 
     if (!contact.contact_id) {
       return { contactBlocked: true, blockReason: "no_contact", targets: [] };
+    }
+
+    if (contact.auto_messages_opt_out) {
+      return {
+        contactBlocked: true,
+        blockReason: "contact_auto_messages_opt_out",
+        targets: [],
+      };
     }
 
     if (contact.is_personal || contact.suppress_deal_creation) {

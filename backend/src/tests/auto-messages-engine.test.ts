@@ -9,6 +9,7 @@ import {
   StageRulesService,
   adjustForQuietHours,
 } from "../modules/crm/deals/stage-rules.service.js";
+import { ContactChannelResolver } from "../modules/crm/deals/contact-channel-resolver.js";
 import { scanAndEnqueueRetentionMessages } from "../modules/crm/deals/auto-messages-retention.service.js";
 import * as dbClient from "../db/client.js";
 import * as aiUsageQueue from "../modules/ai/ai-usage-queue.js";
@@ -453,5 +454,160 @@ describe("StageRulesService cancellation & reuse", () => {
         cycle: 1,
       }),
     );
+  });
+
+  it("блокирует контакт с auto_messages_opt_out в ContactChannelResolver", async () => {
+    const resolver = new ContactChannelResolver();
+    vi.spyOn(dbClient, "query").mockResolvedValueOnce([
+      {
+        contact_id: "c-optout",
+        telegram_chat_id: "123456",
+        telegram_username: "user_optout",
+        whatsapp: null,
+        phone: "+79991112233",
+        additional_phones: [],
+        socials: [],
+        custom_fields: {},
+        is_personal: false,
+        suppress_deal_creation: false,
+        auto_messages_opt_out: true,
+      },
+    ] as unknown as never);
+
+    const res = await resolver.resolveChannelsForDeal({
+      tenantId,
+      dealId: "deal-1",
+      channelMode: "all_connected",
+      targetChannels: ["telegram"],
+    });
+
+    expect(res).toEqual({
+      contactBlocked: true,
+      blockReason: "contact_auto_messages_opt_out",
+      targets: [],
+    });
+  });
+
+  it("пропускает доставку в processDeliveryJob, если у контакта стоит auto_messages_opt_out", async () => {
+    const service = new StageRulesService();
+    vi.spyOn(dbClient, "query").mockResolvedValueOnce([] as unknown as never);
+    vi.spyOn(dbClient, "queryOne").mockImplementation(async (sql: string) => {
+      if (sql.includes("status = 'processing'")) {
+        return {
+          id: "del-optout",
+          tenant_id: tenantId,
+          rule_id: "rule-1",
+          deal_id: "deal-1",
+          contact_id: "c-optout",
+          trigger_type: "stage_change",
+          idempotency_key: "stage:rule-1:deal-1:telegram",
+          channel: "telegram",
+          channel_account_id: "acc-1",
+          recipient: "123456",
+          status: "processing",
+        } as unknown as never;
+      }
+      if (sql.includes("FROM mailing_stage_rules")) {
+        return {
+          id: "rule-1",
+          tenant_id: tenantId,
+          stage_id: "stage-won",
+          delay_seconds: 0,
+          is_active: true,
+          channel: "telegram",
+          name: "Review",
+          template_text: "Hi",
+          created_at: new Date(),
+          updated_at: new Date(),
+        } as unknown as never;
+      }
+      if (sql.includes("FROM deals d")) {
+        return {
+          id: "deal-1",
+          stage_id: "stage-won",
+          contact_id: "c-optout",
+          closed_at: null,
+          is_personal: false,
+          suppress_deal_creation: false,
+          auto_messages_opt_out: true,
+        } as unknown as never;
+      }
+      return null as unknown as never;
+    });
+
+    const res = await service.processDeliveryJob({ tenantId, deliveryId: "del-optout" });
+    expect(res).toEqual({ status: "skipped", reason: "contact_auto_messages_opt_out" });
+  });
+
+  it("setContactOptOut обновляет флаг на контакте и отменяет scheduled доставки", async () => {
+    const service = new StageRulesService();
+    vi.spyOn(dbClient, "queryOne").mockResolvedValueOnce({
+      id: "c-1",
+      auto_messages_opt_out: true,
+    } as unknown as never);
+    const querySpy = vi
+      .spyOn(dbClient, "query")
+      .mockResolvedValueOnce([{ id: "del-1" }, { id: "del-2" }] as unknown as never);
+
+    const res = await service.setContactOptOut(tenantId, "c-1", true);
+    expect(res).toEqual({
+      contactId: "c-1",
+      optOut: true,
+      cancelledDeliveries: 2,
+    });
+    expect(querySpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("listDeliveries возвращает данные контакта, дату закрытия сделки и количество дней", async () => {
+    const service = new StageRulesService();
+    const closedTenDaysAgo = new Date(Date.now() - 10 * 86_400_000 - 3_600_000).toISOString();
+
+    vi.spyOn(dbClient, "queryOne").mockResolvedValueOnce({ cnt: "1" } as unknown as never);
+    vi.spyOn(dbClient, "query").mockResolvedValueOnce([
+      {
+        id: "del-list-1",
+        tenant_id: tenantId,
+        rule_id: "rule-1",
+        rule_name: "Возврат",
+        deal_id: "deal-1",
+        deal_title: "Ремонт Toua",
+        deal_closed_at: closedTenDaysAgo,
+        contact_id: null,
+        resolved_contact_id: "c-1",
+        first_name: "Андрей",
+        last_name: "Пятковский",
+        contact_phone: "+79257653726",
+        contact_telegram_username: null,
+        contact_email: null,
+        contact_auto_messages_opt_out: true,
+        trigger_type: "retention_inactive",
+        idempotency_key: "retention:rule-1:deal-1:max:1",
+        channel: "max",
+        channel_account_id: "acc-1",
+        recipient: "user:1",
+        deal_message_id: "msg-1",
+        generated_text: "Привет!",
+        generation_source: "ai",
+        ai_model: "gemini-3.5-flash-lite",
+        status: "sent",
+        skip_reason: null,
+        error_message: null,
+        scheduled_for: closedTenDaysAgo,
+        sent_at: closedTenDaysAgo,
+        created_at: closedTenDaysAgo,
+      },
+    ] as unknown as never);
+
+    const res = await service.listDeliveries(tenantId);
+    expect(res.total).toBe(1);
+    expect(res.items[0]).toMatchObject({
+      contactId: "c-1",
+      contactName: "Андрей Пятковский",
+      contactPhone: "+79257653726",
+      contactIdentifier: "+79257653726",
+      contactOptOut: true,
+      dealClosedAt: closedTenDaysAgo,
+      daysSinceClosed: 10,
+    });
   });
 });

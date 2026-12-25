@@ -114,6 +114,7 @@ export async function scanAndEnqueueRetentionMessages(
                ${pipelineCondition}
                AND c.is_personal = false
                AND c.suppress_deal_creation = false
+               AND c.auto_messages_opt_out = false
                AND NOT EXISTS (
                  SELECT 1
                  FROM deals d2

@@ -41,6 +41,12 @@ const MOCK_RULE: StageRuleDTO = {
   updatedAt: "2026-12-24T12:00:00.000Z",
 };
 
+const mockOptOutMutateAsync = vi.fn().mockResolvedValue({
+  contactId: "contact-1",
+  optOut: true,
+  cancelledDeliveries: 1,
+});
+
 const MOCK_DELIVERY: AutoMessageDeliveryDTO = {
   id: "del-1",
   ruleId: "rule-1",
@@ -49,6 +55,11 @@ const MOCK_DELIVERY: AutoMessageDeliveryDTO = {
   dealTitle: "Ремонт Toua GSN50",
   contactId: "contact-1",
   contactName: "Максим",
+  contactPhone: "+79991234567",
+  contactIdentifier: "+79991234567",
+  contactOptOut: false,
+  dealClosedAt: "2026-12-10T10:00:00.000Z",
+  daysSinceClosed: 15,
   triggerType: "stage_change",
   idempotencyKey: "stage:rule-1:deal-1:max",
   channel: "max",
@@ -94,6 +105,10 @@ vi.mock("@/lib/api/use-deals", () => ({
 vi.mock("@/lib/api/use-stage-rules", () => ({
   useStageRules: () => ({ data: [MOCK_RULE], isLoading: false }),
   useToggleStageRule: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  useSetContactAutoMessageOptOut: () => ({
+    mutateAsync: mockOptOutMutateAsync,
+    isPending: false,
+  }),
   useAutoMessageDeliveries: () => ({
     data: { items: [MOCK_DELIVERY], total: 1 },
     isLoading: false,
@@ -127,17 +142,32 @@ describe("MarketingAutoMessagesPage table cell spacing", () => {
     }
   });
 
-  it("оборачивает все ячейки журнала доставок в RecordCellShell", () => {
+  it("оборачивает все ячейки журнала доставок в RecordCellShell, показывает ссылки, закрытие сделки и opt-out", () => {
     const { container } = render(<MarketingAutoMessagesPage />);
 
     fireEvent.click(screen.getByText("Журнал отправок"));
 
-    expect(screen.getByText(/Ремонт Toua GSN50/)).toBeDefined();
+    const dealLink = screen.getByText("Ремонт Toua GSN50").closest("a");
+    expect(dealLink?.getAttribute("href")).toBe("/crm/deals?record=deal-1");
+
+    const contactLink = screen.getByText("Максим").closest("a");
+    expect(contactLink?.getAttribute("href")).toBe("/crm/contacts?record=contact-1");
+
+    expect(screen.getByText("+79991234567")).toBeDefined();
+    expect(screen.getByText("15 дн.")).toBeDefined();
+
     const cellWrappers = container.querySelectorAll(".group\\/cell");
-    expect(cellWrappers.length).toBe(6);
+    expect(cellWrappers.length).toBe(9);
     for (const wrapper of cellWrappers) {
       expect(wrapper.className).toContain("px-1");
       expect(wrapper.firstElementChild?.className).toContain("px-1.5");
     }
+
+    const optOutSwitch = screen.getByRole("switch", { name: /Не писать контакту Максим/i });
+    fireEvent.click(optOutSwitch);
+    expect(mockOptOutMutateAsync).toHaveBeenCalledWith({
+      contactId: "contact-1",
+      optOut: true,
+    });
   });
 });

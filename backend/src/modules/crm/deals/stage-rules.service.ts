@@ -91,6 +91,11 @@ export interface AutoMessageDeliveryDTO {
   dealTitle: string | null;
   contactId: string | null;
   contactName: string | null;
+  contactPhone: string | null;
+  contactIdentifier: string | null;
+  contactOptOut: boolean;
+  dealClosedAt: string | null;
+  daysSinceClosed: number | null;
   triggerType: AutoMessageTriggerType;
   idempotencyKey: string;
   channel: string;
@@ -190,8 +195,14 @@ interface DeliveryRow {
   created_at: Date | string;
   rule_name?: string | null;
   deal_title?: string | null;
+  deal_closed_at?: Date | string | null;
+  resolved_contact_id?: string | null;
   first_name?: string | null;
   last_name?: string | null;
+  contact_phone?: string | null;
+  contact_telegram_username?: string | null;
+  contact_email?: string | null;
+  contact_auto_messages_opt_out?: boolean | null;
 }
 
 export interface CreateStageRulePayload {
@@ -278,6 +289,23 @@ function toDeliveryDTO(row: DeliveryRow): AutoMessageDeliveryDTO {
     .filter((p): p is string => typeof p === "string" && p.trim().length > 0)
     .join(" ")
     .trim();
+  const contactPhone =
+    row.contact_phone && row.contact_phone.trim().length > 0
+      ? row.contact_phone.trim()
+      : null;
+  const tgUsername =
+    row.contact_telegram_username && row.contact_telegram_username.trim().length > 0
+      ? `@${row.contact_telegram_username.trim().replace(/^@/, "")}`
+      : null;
+  const contactEmail =
+    row.contact_email && row.contact_email.trim().length > 0
+      ? row.contact_email.trim()
+      : null;
+  const dealClosedAt = toIso(row.deal_closed_at ?? null);
+  const daysSinceClosed =
+    dealClosedAt !== null
+      ? Math.max(0, Math.floor((Date.now() - new Date(dealClosedAt).getTime()) / 86_400_000))
+      : null;
 
   return {
     id: row.id,
@@ -285,8 +313,13 @@ function toDeliveryDTO(row: DeliveryRow): AutoMessageDeliveryDTO {
     ruleName: row.rule_name ?? null,
     dealId: row.deal_id,
     dealTitle: row.deal_title ?? null,
-    contactId: row.contact_id,
+    contactId: row.contact_id ?? row.resolved_contact_id ?? null,
     contactName: contactName || null,
+    contactPhone,
+    contactIdentifier: contactPhone ?? tgUsername ?? contactEmail,
+    contactOptOut: Boolean(row.contact_auto_messages_opt_out),
+    dealClosedAt,
+    daysSinceClosed,
     triggerType: row.trigger_type,
     idempotencyKey: row.idempotency_key,
     channel: row.channel,
@@ -620,12 +653,20 @@ export class StageRulesService {
       `SELECT ad.*,
               r.name AS rule_name,
               d.title AS deal_title,
+              d.closed_at AS deal_closed_at,
+              COALESCE(ad.contact_id, d.contact_id) AS resolved_contact_id,
               c.first_name,
-              c.last_name
+              c.last_name,
+              c.phone AS contact_phone,
+              c.telegram_username AS contact_telegram_username,
+              c.email AS contact_email,
+              c.auto_messages_opt_out AS contact_auto_messages_opt_out
        FROM auto_message_deliveries ad
        LEFT JOIN mailing_stage_rules r ON r.id = ad.rule_id AND r.tenant_id = ad.tenant_id
        LEFT JOIN deals d ON d.id = ad.deal_id AND d.tenant_id = ad.tenant_id
-       LEFT JOIN contacts c ON c.id = ad.contact_id AND c.tenant_id = ad.tenant_id
+       LEFT JOIN contacts c
+         ON c.id = COALESCE(ad.contact_id, d.contact_id)
+        AND c.tenant_id = ad.tenant_id
        WHERE ${whereClause}
        ORDER BY ad.created_at DESC
        LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
@@ -635,6 +676,53 @@ export class StageRulesService {
     return {
       items: rows.map(toDeliveryDTO),
       total: Number(countRow?.cnt ?? rows.length),
+    };
+  }
+
+  /**
+   * Включает или снимает запрет на отправку автосообщений для контакта (opt-out).
+   * При включении отменяет все запланированные, но ещё не отправленные доставки.
+   */
+  async setContactOptOut(
+    tenantId: string,
+    contactId: string,
+    optOut: boolean,
+  ): Promise<{ contactId: string; optOut: boolean; cancelledDeliveries: number }> {
+    const updated = await queryOne<{ id: string; auto_messages_opt_out: boolean }>(
+      `UPDATE contacts
+       SET auto_messages_opt_out = $3, updated_at = now()
+       WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
+       RETURNING id, auto_messages_opt_out`,
+      [tenantId, contactId, optOut],
+    );
+
+    if (updated === null) {
+      throw new NotFoundError("Контакт не найден");
+    }
+
+    let cancelledDeliveries = 0;
+    if (optOut) {
+      const cancelledRows = await query<{ id: string }>(
+        `UPDATE auto_message_deliveries
+         SET status = 'cancelled',
+             skip_reason = 'contact_auto_messages_opt_out',
+             updated_at = now()
+         WHERE tenant_id = $1
+           AND status = 'scheduled'
+           AND (
+             contact_id = $2
+             OR deal_id IN (SELECT id FROM deals WHERE tenant_id = $1 AND contact_id = $2)
+           )
+         RETURNING id`,
+        [tenantId, contactId],
+      );
+      cancelledDeliveries = cancelledRows.length;
+    }
+
+    return {
+      contactId: updated.id,
+      optOut: updated.auto_messages_opt_out,
+      cancelledDeliveries,
     };
   }
 
@@ -1074,9 +1162,10 @@ export class StageRulesService {
       closed_at: Date | string | null;
       is_personal: boolean | null;
       suppress_deal_creation: boolean | null;
+      auto_messages_opt_out?: boolean | null;
     }>(
       `SELECT d.id, d.stage_id, d.contact_id, d.closed_at,
-              c.is_personal, c.suppress_deal_creation
+              c.is_personal, c.suppress_deal_creation, c.auto_messages_opt_out
        FROM deals d
        LEFT JOIN contacts c
          ON c.id = d.contact_id AND c.tenant_id = d.tenant_id AND c.deleted_at IS NULL
@@ -1086,6 +1175,10 @@ export class StageRulesService {
 
     if (!dealCheck) {
       return markTerminal("cancelled", "deal_deleted");
+    }
+
+    if (dealCheck.auto_messages_opt_out) {
+      return markTerminal("skipped", "contact_auto_messages_opt_out");
     }
 
     if (dealCheck.is_personal || dealCheck.suppress_deal_creation) {
