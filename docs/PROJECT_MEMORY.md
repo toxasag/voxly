@@ -23,7 +23,7 @@
   - `frontend/src/lib/api/use-stage-rules.ts`, `frontend/src/app/(dashboard)/marketing/auto-messages/page.tsx`: бейджи `Резерв` и `→ <каналы>` / `Резерв: N`, приоритетный показ `errorMessage` для `failed`-строк в `RecordCellShell`.
   - Тесты: расширены `backend/src/tests/auto-messages-engine.test.ts` и `frontend/src/app/marketing-auto-messages.test.tsx`.
 - **Где ещё используется:** `ContactChannelResolver` (`stage-rules.service.ts`, тесты), `StageRulesService` (`app.ts`, `worker.ts`, `stage-rules.routes.ts`, `auto-messages-retention.service.ts`, тесты).
-- **Статус выкладки:** не деплоилось и не коммитилось (по условию задачи).
+- **Статус выкладки:** коммит, push в GitHub и деплой на прод (`vf-deploy GETVOXLY`, миграция `0154`).
 
 ## 2026-12-14: Устранение дубля приветствия при автооткрытии виджета и мужского рода в тексте
 - **Root Cause:**
