@@ -2846,3 +2846,14 @@
   - `backend/src/modules/channels/telegram-bot-integration.routes.ts`: учёт `rights.can_reply` при обработке `business_connection` и `getBusinessConnection`.
   - `backend/src/modules/crm/deals/deal-messaging.service.ts`: префикс `Telegram Бот` вместо `TELEGRAM_BOT` в `getSendFromOptions` и `getContactSendFromOptions` (без автосмены дефолтного аккаунта на MTProto).
   - `backend/src/tests/telegram-bot-business-routing.test.ts`: добавлены 3 юнит-теста (окно > 24 ч, окно ≤ 24 ч, лейбл `Telegram Бот — фрилансхантер2`).
+
+### 2026-12-25 — Форензика сделки `6df92564` (`remtoua`): перезапись имени «Даниил Доносов» на «Школьников Андрей»
+- **Root Cause (подтверждено read-only на проде `150.241.98.135`, БД `remtoua`):**
+  1. `2026-11-19 09:01:02 UTC`: сотрудник **Даниил Доносов** (`users.id=99582f69`, `max_user_id=50198709`, `+79878781789`) написал в MAX-чат `232200592` (`232200592 ^ 254468389 = 50198709` на аккаунте `021eb35f`); созданы контакт `7165824d-da6b-40cf-84b9-91fbb99cbc23` («Даниил Доносов») и сделка `5cb444a9-ecbc-4ced-8cc7-fb04a51ca086` («Заявка от Даниил Доносов (MAX)»).
+  2. `2026-11-19 12:04:24 UTC`: в сообщении `18684478-48cc-488d-95c5-0b24ac55ec4c` (`sender_name="Даниил Доносов"`) он отправил банковские реквизиты `ИП СИДОРОВ ВЛАДИМИР ВЛАДИМИРОВИЧ` с подписью `С Уважением, Школьников Андрей`.
+  3. Сработали два бага кода (ручных правок в `tenant_audit_log` нет): `extractNameFromText` (`backend/src/modules/crm/identity-resolution.ts`) по правилу `с уважением` вытащил `Школьников Андрей` из текста реквизитов (`source="message_body"`), а `CrmPipelineService.processIncoming` (`backend/src/modules/crm/crm-pipeline.service.ts`) разрешил `message_body` / `email_signature` перезаписывать уже заполненное реальное `Имя + Фамилия` и передавал `input.text` в резолвер даже для пересланных сообщений (`is_forwarded: true`).
+  4. `2026-11-21 22:23:59 UTC`: сделка `5cb444a9` удалена (soft-delete), а контакт `7165824d` остался с именем «Школьников Андрей». `2026-11-26 08:38:04 UTC` при отправке `[файл: 032.pdf]` создана сделка `6df92564-084d-4168-83e4-8852422c2643` с заголовком «Заявка от Школьников Андрей (MAX)», при этом во всех 68 сообщениях `sender_name = "Даниил Доносов"`.
+- **Что изменено (локально, без деплоя и без правки прод-БД):**
+  - `backend/src/modules/crm/identity-resolution.ts`: добавлен фильтр `isRequisitesText` (отсекает текст с ≥ 2 маркерами реквизитов в `extractNameFromText`).
+  - `backend/src/modules/crm/crm-pipeline.service.ts`: запрещена перезапись уже заполненного реального `Имя + Фамилия` (`hasFullRealName`) из текста сообщения/подписи и отключён парсинг `messageText` при `sourceMetadata.is_forwarded === true` (для существующих и новых контактов).
+  - `backend/src/tests/identity-resolution.test.ts`, `backend/src/tests/crm-pipeline-null-safety.test.ts`: добавлены регрессионные тесты на кейс «Школьников Андрей» и пересланные сообщения.
