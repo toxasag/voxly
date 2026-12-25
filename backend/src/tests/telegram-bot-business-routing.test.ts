@@ -249,4 +249,179 @@ describe("Telegram Business Bot routing and can_reply diagnostics", () => {
       expect(res.reason).toContain("can_reply = false");
     }
   });
+
+  it("explains Telegram Business 24-hour reply window when can_reply is true and last inbound > 24h ago", async () => {
+    const accountWithRights = {
+      credentials: {
+        token: "123456:TEST_TOKEN",
+        business_connection_id: DEFAULT_BIZ,
+        business_connections: {
+          [ALYA_BIZ]: {
+            id: ALYA_BIZ,
+            user_id: "8201434585",
+            username: "Genadich5181",
+            first_name: "Антон",
+            can_reply: true,
+            is_enabled: true,
+          },
+        },
+      },
+    };
+    queryOneMock.mockImplementation(async (sql: string) => {
+      if (sql.includes("FROM channel_accounts")) return accountWithRights;
+      if (sql.includes("FROM deals")) return { conn_id: ALYA_BIZ };
+      if (sql.includes("MAX(created_at)")) return { last_inbound_at: "2026-12-22T11:32:08.000Z" };
+      return null;
+    });
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ ok: false, error_code: 400, description: "Bad Request: PEER_ID_INVALID" }),
+          { status: 400 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            ok: true,
+            result: {
+              id: ALYA_BIZ,
+              user: { id: 8201434585, is_bot: false, first_name: "Антон", username: "Genadich5181" },
+              user_chat_id: 8201434585,
+              date: 1795480175,
+              is_enabled: true,
+              can_reply: true,
+              rights: { can_reply: true },
+            },
+          }),
+          { status: 200 },
+        ),
+      );
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const svc = new TelegramBotService();
+    const res = await svc.sendOutbound({
+      tenantId: TENANT_ID,
+      channelAccountId: BOT_ACC_ID,
+      recipient: "9263011511",
+      text: "Здравствуйте",
+      dealId: DEAL_ALYA,
+    });
+
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.reason).toContain("24 часов");
+      expect(res.reason).toContain("@Genadich5181");
+      expect(res.reason).toContain("прошло");
+    }
+  });
+
+  it("explains chat exclusion when can_reply is true and last inbound is within 24h", async () => {
+    const accountWithRights = {
+      credentials: {
+        token: "123456:TEST_TOKEN",
+        business_connection_id: DEFAULT_BIZ,
+        business_connections: {
+          [ALYA_BIZ]: {
+            id: ALYA_BIZ,
+            user_id: "8201434585",
+            username: "Genadich5181",
+            first_name: "Антон",
+            can_reply: true,
+            is_enabled: true,
+          },
+        },
+      },
+    };
+    const twoHoursAgo = new Date(Date.now() - 2 * 3600 * 1000).toISOString();
+    queryOneMock.mockImplementation(async (sql: string) => {
+      if (sql.includes("FROM channel_accounts")) return accountWithRights;
+      if (sql.includes("FROM deals")) return { conn_id: ALYA_BIZ };
+      if (sql.includes("MAX(created_at)")) return { last_inbound_at: twoHoursAgo };
+      return null;
+    });
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ ok: false, error_code: 400, description: "Bad Request: PEER_ID_INVALID" }),
+          { status: 400 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            ok: true,
+            result: {
+              id: ALYA_BIZ,
+              user: { id: 8201434585, is_bot: false, first_name: "Антон", username: "Genadich5181" },
+              user_chat_id: 8201434585,
+              date: 1795480175,
+              is_enabled: true,
+              can_reply: true,
+              rights: { can_reply: true },
+            },
+          }),
+          { status: 200 },
+        ),
+      );
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const svc = new TelegramBotService();
+    const res = await svc.sendOutbound({
+      tenantId: TENANT_ID,
+      channelAccountId: BOT_ACC_ID,
+      recipient: "9263011511",
+      text: "Здравствуйте",
+      dealId: DEAL_ALYA,
+    });
+
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.reason).toContain("@Genadich5181");
+      expect(res.reason).toContain("не исключён");
+    }
+  });
+
+  it("formats telegram_bot account label as 'Telegram Бот' in getSendFromOptions", async () => {
+    queryMock.mockImplementation(async (sql: string) => {
+      if (sql.includes("FROM deals d")) {
+        return [
+          {
+            contact_id: "contact-1",
+            telegram_chat_id: "9263011511",
+            telegram_username: "NkoyiBet_aff",
+            whatsapp: null,
+            phone: "",
+            socials: [],
+            custom_fields: {},
+          },
+        ];
+      }
+      if (sql.includes("FROM channel_accounts")) {
+        return [
+          {
+            id: BOT_ACC_ID,
+            channel: "telegram_bot",
+            label: "фрилансхантер2",
+            status: "connected",
+            credentials: {},
+          },
+        ];
+      }
+      if (sql.includes("FROM deal_messages")) {
+        return [{ channel_account_id: BOT_ACC_ID, channel: "telegram_bot" }];
+      }
+      return [];
+    });
+
+    const svc = new DealMessagingService();
+    const options = await svc.getSendFromOptions(TENANT_ID, DEAL_ALYA);
+
+    expect(options).toHaveLength(1);
+    expect(options[0]?.label).toBe("Telegram Бот — фрилансхантер2");
+  });
 });

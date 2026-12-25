@@ -340,12 +340,13 @@ export class DealMessagingService {
 
       let channelPrefix = acc.channel.toUpperCase();
       if (acc.channel === "max" || acc.channel === "rumax") channelPrefix = "MAX";
+      else if (acc.channel === "telegram_bot") channelPrefix = "Telegram Бот";
       else if (acc.channel === "telegram") channelPrefix = "Telegram";
       else if (acc.channel === "whatsapp") channelPrefix = "WhatsApp";
       else if (acc.channel === "webchat") channelPrefix = "Онлайн-чат";
 
       const cleanLabel = (acc.label || acc.name || "")
-        .replace(/\s*\((telegram|whatsapp|max|rumax|webchat)\)/gi, "")
+        .replace(/\s*\((telegram_bot|telegram|whatsapp|max|rumax|webchat)\)/gi, "")
         .trim();
       const accountLabel = cleanLabel || acc.label || acc.name || channelPrefix;
 
@@ -1051,12 +1052,13 @@ export class DealMessagingService {
 
       let channelPrefix = acc.channel.toUpperCase();
       if (acc.channel === "max" || acc.channel === "rumax") channelPrefix = "MAX";
+      else if (acc.channel === "telegram_bot") channelPrefix = "Telegram Бот";
       else if (acc.channel === "telegram") channelPrefix = "Telegram";
       else if (acc.channel === "whatsapp") channelPrefix = "WhatsApp";
       else if (acc.channel === "webchat") channelPrefix = "Онлайн-чат";
 
       const cleanLabel = (acc.label || acc.name || "")
-        .replace(/\s*\((telegram|whatsapp|max|rumax|webchat)\)/gi, "")
+        .replace(/\s*\((telegram_bot|telegram|whatsapp|max|rumax|webchat)\)/gi, "")
         .trim();
       const accountLabel = cleanLabel || acc.label || acc.name || channelPrefix;
 

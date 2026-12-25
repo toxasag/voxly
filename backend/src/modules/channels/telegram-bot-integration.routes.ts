@@ -120,7 +120,8 @@ export default async function telegramBotIntegrationRoutes(app: FastifyInstance)
       const username = typeof user?.username === "string" ? user.username.replace(/^@/, "").trim() : undefined;
       const firstName = typeof user?.first_name === "string" ? user.first_name.trim() : undefined;
       const lastName = typeof user?.last_name === "string" ? user.last_name.trim() : undefined;
-      const canReply = Boolean(businessConnection.can_reply);
+      const rights = businessConnection.rights as { can_reply?: boolean } | undefined;
+      const canReply = Boolean(businessConnection.can_reply ?? rights?.can_reply);
       const isEnabled = Boolean(businessConnection.is_enabled);
 
       request.log.info(
@@ -257,7 +258,7 @@ export default async function telegramBotIntegrationRoutes(app: FastifyInstance)
               username: fetched.result.user.username ? fetched.result.user.username.replace(/^@/, "").trim() : undefined,
               first_name: fetched.result.user.first_name,
               last_name: fetched.result.user.last_name,
-              can_reply: Boolean(fetched.result.can_reply),
+              can_reply: Boolean(fetched.result.can_reply || fetched.result.rights?.can_reply),
               is_enabled: Boolean(fetched.result.is_enabled),
               date: fetched.result.date,
               updated_at: new Date().toISOString(),
