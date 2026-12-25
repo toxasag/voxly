@@ -107,6 +107,14 @@ const toggleSchema = z.object({
   isActive: z.boolean(),
 });
 
+const contactOptOutParamsSchema = z.object({
+  contactId: z.string().uuid("Некорректный ID контакта"),
+});
+
+const contactOptOutBodySchema = z.object({
+  optOut: z.boolean(),
+});
+
 const previewSchema = z.object({
   ruleId: z.string().uuid().optional(),
   draftRule: z.object(baseRuleFields).optional(),
@@ -186,6 +194,34 @@ export default async function stageRulesRoutes(app: FastifyInstance): Promise<vo
         dealId: parsed.data.dealId,
       });
       return reply.send({ data: preview });
+    },
+  );
+
+  app.patch(
+    "/contacts/:contactId/opt-out",
+    { preHandler: [app.requirePermission("deals:write")] },
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const { tenant_id } = request;
+      const parsedParams = contactOptOutParamsSchema.safeParse(request.params);
+      const parsedBody = contactOptOutBodySchema.safeParse(request.body);
+      if (!parsedParams.success || !parsedBody.success) {
+        return reply.status(400).send({
+          statusCode: 400,
+          error: "VALIDATION_ERROR",
+          message: "Некорректные данные для обновления запрета автосообщений",
+          details: {
+            ...(parsedParams.success ? {} : parsedParams.error.flatten().fieldErrors),
+            ...(parsedBody.success ? {} : parsedBody.error.flatten().fieldErrors),
+          },
+        });
+      }
+
+      const result = await service.setContactOptOut(
+        tenant_id,
+        parsedParams.data.contactId,
+        parsedBody.data.optOut,
+      );
+      return reply.send({ data: result });
     },
   );
 

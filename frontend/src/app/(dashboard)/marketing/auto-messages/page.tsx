@@ -1,7 +1,8 @@
 "use client";
 
 import React, { useMemo, useState } from "react";
-import { Plus, Send, Loader2, History } from "lucide-react";
+import Link from "next/link";
+import { ExternalLink, Plus, Send, Loader2, History } from "lucide-react";
 import { toast } from "sonner";
 import { Guard } from "@/components/shared/Guard";
 import {
@@ -17,6 +18,7 @@ import { Button } from "@/components/ui/button";
 import { AutoMessageRuleSheet } from "@/components/marketing/AutoMessageRuleSheet";
 import {
   useAutoMessageDeliveries,
+  useSetContactAutoMessageOptOut,
   useStageRules,
   useToggleStageRule,
   type AutoMessageDeliveryDTO,
@@ -39,6 +41,25 @@ const STATUS_META: Record<
   failed: { label: "Ошибка", color: "rose" },
   cancelled: { label: "Отменено", color: "slate" },
 };
+
+const SKIP_REASON_LABELS: Record<string, string> = {
+  contact_auto_messages_opt_out: "Исключён из автосообщений (Не писать)",
+  contact_personal_or_suppressed: "Личный / скрытый контакт",
+  max_write_first_restricted: "MAX: запрещено писать первым",
+  stage_changed_before_send: "Этап сделки изменился до отправки",
+  new_deal_exists: "У клиента появилась новая сделка",
+  daily_rate_limit_exceeded: "Превышен дневной лимит аккаунта",
+  rule_inactive_or_deleted: "Правило отключено или удалено",
+  deal_deleted: "Сделка удалена",
+  no_contact: "К сделке не привязан контакт",
+  no_connected_channels: "Нет подключённых мессенджеров",
+  missing_channel_account_or_recipient: "Не найден аккаунт или адресат",
+};
+
+function formatSkipReason(reason: string | null): string | null {
+  if (!reason) return null;
+  return SKIP_REASON_LABELS[reason] ?? reason;
+}
 
 function formatDateTime(iso: string | null): string {
   if (!iso) return "—";
@@ -76,6 +97,7 @@ export default function MarketingAutoMessagesPage() {
   );
   const { data: allRules = [] } = useStageRules();
   const toggleMutation = useToggleStageRule();
+  const optOutMutation = useSetContactAutoMessageOptOut();
 
   const { data: pipelines = [] } = usePipelines();
   const { data: kanbanColumns = [] } = useKanban(pipelines[0]?.id ?? null);
@@ -111,6 +133,26 @@ export default function MarketingAutoMessagesPage() {
     } catch (err: unknown) {
       toast.error(
         err instanceof Error ? err.message : "Не удалось обновить статус правила",
+      );
+    }
+  };
+
+  const handleToggleContactOptOut = async (contactId: string, nextOptOut: boolean) => {
+    if (!canWrite) return;
+    try {
+      const res = await optOutMutation.mutateAsync({ contactId, optOut: nextOptOut });
+      if (nextOptOut) {
+        const extra =
+          res.cancelledDeliveries > 0
+            ? ` (отменено запланированных: ${res.cancelledDeliveries})`
+            : "";
+        toast.success(`Контакт исключён из автосообщений${extra}`);
+      } else {
+        toast.success("Автосообщения для контакта разрешены");
+      }
+    } catch (err: unknown) {
+      toast.error(
+        err instanceof Error ? err.message : "Не удалось обновить флаг «Не писать»",
       );
     }
   };
@@ -261,7 +303,7 @@ export default function MarketingAutoMessagesPage() {
       {
         id: "ruleName",
         header: "Правило",
-        width: 190,
+        width: 170,
         render: (d) => (
           <RecordCellShell>
             <span
@@ -274,26 +316,99 @@ export default function MarketingAutoMessagesPage() {
         ),
       },
       {
-        id: "deal",
-        header: "Сделка / клиент",
+        id: "contact",
+        header: "Контакт",
         width: 220,
         render: (d) => {
-          const dealLabel = `${d.dealTitle ?? d.dealId}${
-            d.contactName ? ` · ${d.contactName}` : ""
-          }`;
+          if (!d.contactId) {
+            return (
+              <RecordCellShell>
+                <span className="text-xs text-[#888888]">—</span>
+              </RecordCellShell>
+            );
+          }
+          const primaryLabel = d.contactName ?? d.contactIdentifier ?? "Контакт";
+          const showIdentifier =
+            d.contactIdentifier && d.contactIdentifier !== primaryLabel;
           return (
             <RecordCellShell>
-              <span className="truncate text-xs text-[#333333]" title={dealLabel}>
-                {dealLabel}
-              </span>
+              <Link
+                href={`/crm/contacts?record=${d.contactId}`}
+                onClick={(e) => e.stopPropagation()}
+                className="group/link flex min-w-0 items-center gap-1.5 text-xs text-[#111111] transition-colors hover:text-[#4a38f5]"
+                title={
+                  d.contactIdentifier
+                    ? `${primaryLabel} · ${d.contactIdentifier}`
+                    : primaryLabel
+                }
+              >
+                <span className="truncate font-medium group-hover/link:underline">
+                  {primaryLabel}
+                </span>
+                {showIdentifier && (
+                  <span className="shrink-0 font-mono text-[11px] tabular-nums text-[#888888]">
+                    {d.contactIdentifier}
+                  </span>
+                )}
+                {d.contactOptOut && (
+                  <TagPill color="rose" className="shrink-0">
+                    Стоп
+                  </TagPill>
+                )}
+                <ExternalLink className="h-3 w-3 shrink-0 text-[#888888] opacity-0 transition-opacity group-hover/link:opacity-100" />
+              </Link>
             </RecordCellShell>
           );
         },
       },
       {
+        id: "deal",
+        header: "Сделка",
+        width: 210,
+        render: (d) => {
+          const dealLabel = d.dealTitle ?? d.dealId;
+          return (
+            <RecordCellShell>
+              <Link
+                href={`/crm/deals?record=${d.dealId}`}
+                onClick={(e) => e.stopPropagation()}
+                className="group/link flex min-w-0 items-center gap-1.5 text-xs text-[#333333] transition-colors hover:text-[#4a38f5]"
+                title={dealLabel}
+              >
+                <span className="truncate group-hover/link:underline">{dealLabel}</span>
+                <ExternalLink className="h-3 w-3 shrink-0 text-[#888888] opacity-0 transition-opacity group-hover/link:opacity-100" />
+              </Link>
+            </RecordCellShell>
+          );
+        },
+      },
+      {
+        id: "dealClosed",
+        header: "Закрытие сделки",
+        width: 190,
+        render: (d) => (
+          <RecordCellShell>
+            {d.dealClosedAt ? (
+              <div className="flex min-w-0 items-center gap-1.5">
+                <span className="shrink-0 font-mono text-xs tabular-nums text-[#666666]">
+                  {formatDateTime(d.dealClosedAt)}
+                </span>
+                <TagPill color="slate" className="shrink-0 font-mono tabular-nums">
+                  {d.daysSinceClosed === 0
+                    ? "сегодня"
+                    : `${d.daysSinceClosed ?? 0} дн.`}
+                </TagPill>
+              </div>
+            ) : (
+              <span className="text-xs text-[#888888]">Не закрыта</span>
+            )}
+          </RecordCellShell>
+        ),
+      },
+      {
         id: "channel",
         header: "Канал",
-        width: 100,
+        width: 96,
         render: (d) => (
           <RecordCellShell>
             <span className="text-xs uppercase text-[#333333]">{d.channel}</span>
@@ -303,7 +418,7 @@ export default function MarketingAutoMessagesPage() {
       {
         id: "status",
         header: "Статус",
-        width: 130,
+        width: 126,
         render: (d) => {
           const meta = STATUS_META[d.status] ?? {
             label: d.status,
@@ -319,9 +434,10 @@ export default function MarketingAutoMessagesPage() {
       {
         id: "text",
         header: "Текст / причина",
-        width: 320,
+        width: 280,
         render: (d) => {
-          const textValue = d.generatedText || d.skipReason || d.errorMessage || "—";
+          const textValue =
+            d.generatedText || formatSkipReason(d.skipReason) || d.errorMessage || "—";
           return (
             <RecordCellShell>
               <span
@@ -334,8 +450,41 @@ export default function MarketingAutoMessagesPage() {
           );
         },
       },
+      {
+        id: "optOut",
+        header: "Не писать",
+        width: 104,
+        align: "center",
+        render: (d) => (
+          <RecordCellShell align="center">
+            {d.contactId ? (
+              <div
+                className="flex items-center justify-center"
+                onClick={(e) => e.stopPropagation()}
+                title={
+                  d.contactOptOut
+                    ? "Контакт исключён из автосообщений. Нажмите, чтобы разрешить."
+                    : "Не писать контакту автосообщения"
+                }
+              >
+                <Switch
+                  aria-label={`Не писать контакту ${d.contactName ?? d.contactIdentifier ?? ""}`.trim()}
+                  checked={d.contactOptOut}
+                  disabled={!canWrite || optOutMutation.isPending}
+                  onCheckedChange={(checked) =>
+                    handleToggleContactOptOut(d.contactId as string, checked)
+                  }
+                />
+              </div>
+            ) : (
+              <span className="text-xs text-[#888888]">—</span>
+            )}
+          </RecordCellShell>
+        ),
+      },
     ],
-    [],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [canWrite, optOutMutation.isPending],
   );
 
   return (

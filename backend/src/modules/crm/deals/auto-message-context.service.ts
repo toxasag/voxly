@@ -64,6 +64,7 @@ export interface AutoMessageContextDTO {
     city: string | null;
     isPersonal: boolean;
     suppressDealCreation: boolean;
+    autoMessagesOptOut?: boolean;
   };
   deal: {
     id: string;
@@ -205,6 +206,7 @@ export class AutoMessageContextService {
       city: string | null;
       is_personal: boolean | null;
       suppress_deal_creation: boolean | null;
+      auto_messages_opt_out?: boolean | null;
     }>(
       `SELECT d.id, d.title, d.description, d.budget, d.currency, d.custom_fields,
               d.created_at, d.closed_at,
@@ -212,7 +214,7 @@ export class AutoMessageContextService {
               t.name AS tenant_name,
               d.contact_id,
               c.first_name, c.last_name, c.company_name, c.city,
-              c.is_personal, c.suppress_deal_creation
+              c.is_personal, c.suppress_deal_creation, c.auto_messages_opt_out
        FROM deals d
        JOIN tenants t ON t.id = d.tenant_id
        JOIN stages s ON s.id = d.stage_id
@@ -500,6 +502,7 @@ export class AutoMessageContextService {
         city: dealRow.city && dealRow.city.trim() ? dealRow.city.trim() : null,
         isPersonal: Boolean(dealRow.is_personal),
         suppressDealCreation: Boolean(dealRow.suppress_deal_creation),
+        autoMessagesOptOut: Boolean(dealRow.auto_messages_opt_out),
       },
       deal: {
         id: dealRow.id,

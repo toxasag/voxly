@@ -173,6 +173,7 @@ export interface ContactRow {
   notes: string;
   is_personal?: boolean;
   suppress_deal_creation?: boolean;
+  auto_messages_opt_out?: boolean;
   name?: string | null;
   messenger_id?: string | null;
   messenger_name?: string | null;
@@ -232,6 +233,7 @@ export interface ContactDTO {
   notes: string;
   isPersonal?: boolean;
   suppressDealCreation?: boolean;
+  autoMessagesOptOut?: boolean;
   contactType: ContactType;
   createdBy: string | null;
   /** Отображаемое имя создателя для группы «Система» на карточке. */
@@ -325,6 +327,7 @@ export function toContactDTO(row: ContactRow): ContactDTO {
     notes: row.notes,
     isPersonal: Boolean(row.is_personal),
     suppressDealCreation: Boolean(row.suppress_deal_creation),
+    autoMessagesOptOut: Boolean(row.auto_messages_opt_out),
     contactType: (row.contact_type as ContactType) === "vendor" ? "vendor" : "customer",
     createdBy: row.created_by,
     createdByName: row.created_by_name ?? null,

@@ -100,6 +100,11 @@ export interface AutoMessageDeliveryDTO {
   dealTitle: string | null;
   contactId: string | null;
   contactName: string | null;
+  contactPhone: string | null;
+  contactIdentifier: string | null;
+  contactOptOut: boolean;
+  dealClosedAt: string | null;
+  daysSinceClosed: number | null;
   triggerType: AutoMessageTriggerType;
   idempotencyKey: string;
   channel: string;
@@ -274,6 +279,34 @@ export function usePreviewAutoMessage(): UseMutationResult<
     mutationFn: async (payload) => {
       const res = await apiClient.post<AutoMessagePreviewDTO>(`${BASE_PATH}/preview`, payload);
       return res.data;
+    },
+  });
+}
+
+export interface SetContactOptOutResult {
+  contactId: string;
+  optOut: boolean;
+  cancelledDeliveries: number;
+}
+
+export function useSetContactAutoMessageOptOut(): UseMutationResult<
+  SetContactOptOutResult,
+  ApiClientError,
+  { contactId: string; optOut: boolean }
+> {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: async ({ contactId, optOut }) => {
+      const res = await apiClient.patch<SetContactOptOutResult>(
+        `${BASE_PATH}/contacts/${contactId}/opt-out`,
+        { optOut },
+      );
+      return res.data;
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: AUTO_MESSAGE_DELIVERIES_QUERY_KEY });
+      void queryClient.invalidateQueries({ queryKey: ["contacts"] });
     },
   });
 }
