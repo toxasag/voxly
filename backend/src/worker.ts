@@ -43,6 +43,24 @@ export function initBackgroundWorker(): void {
     // Отправка рассылок с контролем rate limit
   });
 
+  // 3.1. Очередь auto-messages (модуль «Маркетинг → Авто сообщение»)
+  queueManager.registerHandler<{ tenantId: string; deliveryId: string }>(
+    "auto-messages",
+    async (job: QueueJob<{ tenantId: string; deliveryId: string }>) => {
+      const [{ runWithTenantContext }, { StageRulesService }] = await Promise.all([
+        import("./db/client.js"),
+        import("./modules/crm/deals/stage-rules.service.js"),
+      ]);
+      const stageRulesService = new StageRulesService();
+      await runWithTenantContext(job.tenantId, () =>
+        stageRulesService.processDeliveryJob({
+          tenantId: job.tenantId,
+          deliveryId: job.data.deliveryId,
+        }),
+      );
+    },
+  );
+
   // 4. Очередь task-reminders (Twenty CRM Parity)
   const remindersService = new TaskRemindersService();
   queueManager.registerHandler<{ tenantId: string }>("task-reminders", async (job: QueueJob<{ tenantId: string }>) => {

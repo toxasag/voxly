@@ -1291,16 +1291,30 @@ export class DealsService {
     tenantId: string,
     payload: BulkActionPayload & { stage_id: string },
   ): Promise<{ count: number }> {
+    const targetStage = await queryOne<{ is_won: boolean; is_lost: boolean }>(
+      `SELECT s.is_won, s.is_lost
+       FROM stages s
+       JOIN pipelines p ON p.id = s.pipeline_id
+       WHERE s.id = $1 AND p.tenant_id = $2`,
+      [payload.stage_id, tenantId],
+    );
+    const isTerminal = Boolean(targetStage?.is_won || targetStage?.is_lost);
+
     if (payload.mode === "ids") {
       const ids = payload.ids ?? [];
       if (ids.length === 0) return { count: 0 };
       const rows = await query<{ id: string }>(
         `UPDATE deals
-         SET stage_id = $3, updated_at = now()
-         WHERE tenant_id = $1 AND id = ANY($2::uuid[]) AND deleted_at IS NULL
+         SET stage_id = $3,
+             closed_at = CASE WHEN $4::boolean THEN COALESCE(closed_at, now()) ELSE NULL END,
+             updated_at = now()
+         WHERE tenant_id = $1 AND id = ANY($2::uuid[]) AND deleted_at IS NULL AND stage_id <> $3
          RETURNING id`,
-        [tenantId, ids, payload.stage_id],
+        [tenantId, ids, payload.stage_id, isTerminal],
       );
+      for (const row of rows) {
+        notifyDealStageChanged({ tenantId, dealId: row.id, stageId: payload.stage_id });
+      }
       return { count: rows.length };
     }
 
@@ -1325,15 +1339,23 @@ export class DealsService {
 
     params.push(payload.stage_id);
     const stageParamIdx = params.length;
+    params.push(isTerminal);
+    const terminalParamIdx = params.length;
 
     const rows = await query<{ id: string }>(
       `UPDATE deals d
-       SET stage_id = $${stageParamIdx}, updated_at = now()
+       SET stage_id = $${stageParamIdx},
+           closed_at = CASE WHEN $${terminalParamIdx}::boolean THEN COALESCE(d.closed_at, now()) ELSE NULL END,
+           updated_at = now()
        FROM stages st
-       WHERE d.stage_id = st.id AND ${where}
+       WHERE d.stage_id = st.id AND d.stage_id <> $${stageParamIdx} AND ${where}
        RETURNING d.id`,
       params,
     );
+
+    for (const row of rows) {
+      notifyDealStageChanged({ tenantId, dealId: row.id, stageId: payload.stage_id });
+    }
 
     return { count: rows.length };
   }

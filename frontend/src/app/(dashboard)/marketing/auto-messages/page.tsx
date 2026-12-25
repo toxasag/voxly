@@ -1,0 +1,510 @@
+"use client";
+
+import React, { useMemo, useState } from "react";
+import { Plus, Send, Loader2, History } from "lucide-react";
+import { toast } from "sonner";
+import { Guard } from "@/components/shared/Guard";
+import {
+  RecordTable,
+  TableEmptyState,
+  type RecordColumn,
+} from "@/components/crm/shared/RecordTable";
+import { RecordCellShell } from "@/components/crm/shared/RecordCell";
+import { Switch } from "@/components/ui/switch";
+import { TagPill, type TagColor } from "@/components/ui/tag";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Button } from "@/components/ui/button";
+import { AutoMessageRuleSheet } from "@/components/marketing/AutoMessageRuleSheet";
+import {
+  useAutoMessageDeliveries,
+  useStageRules,
+  useToggleStageRule,
+  type AutoMessageDeliveryDTO,
+  type AutoMessageDeliveryStatus,
+  type StageRuleDTO,
+} from "@/lib/api/use-stage-rules";
+import { useKanban, usePipelines } from "@/lib/api/use-deals";
+import { useRecordParam } from "@/lib/utils/use-record-param";
+import { useAuth } from "@/lib/auth/use-auth";
+import { cn } from "@/lib/utils";
+
+const STATUS_META: Record<
+  AutoMessageDeliveryStatus,
+  { label: string; color: TagColor }
+> = {
+  sent: { label: "Отправлено", color: "emerald" },
+  scheduled: { label: "Запланировано", color: "sky" },
+  processing: { label: "Отправка", color: "violet" },
+  skipped: { label: "Пропущено", color: "amber" },
+  failed: { label: "Ошибка", color: "rose" },
+  cancelled: { label: "Отменено", color: "slate" },
+};
+
+function formatDateTime(iso: string | null): string {
+  if (!iso) return "—";
+  try {
+    return new Date(iso).toLocaleString("ru-RU", {
+      day: "2-digit",
+      month: "2-digit",
+      year: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return iso;
+  }
+}
+
+export default function MarketingAutoMessagesPage() {
+  const { user } = useAuth();
+  const permissions = user?.permissions ?? null;
+  const canWrite =
+    permissions !== null &&
+    (permissions.has("deals:write") || permissions.has("tenant:admin"));
+
+  const [activeTab, setActiveTab] = useState<"rules" | "deliveries">("rules");
+  const [triggerFilter, setTriggerFilter] = useState<
+    "all" | "stage_change" | "retention_inactive"
+  >("all");
+  const [deliveryStatusFilter, setDeliveryStatusFilter] = useState<string>("all");
+  const [deliveryRuleFilter, setDeliveryRuleFilter] = useState<string>("");
+
+  const { recordId, openRecord, closeRecord } = useRecordParam("record");
+
+  const { data: rules = [], isLoading: isLoadingRules } = useStageRules(
+    triggerFilter === "all" ? undefined : { triggerType: triggerFilter },
+  );
+  const { data: allRules = [] } = useStageRules();
+  const toggleMutation = useToggleStageRule();
+
+  const { data: pipelines = [] } = usePipelines();
+  const { data: kanbanColumns = [] } = useKanban(pipelines[0]?.id ?? null);
+
+  const stageNames = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const col of kanbanColumns) {
+      map.set(col.stageId, col.stageName);
+    }
+    return map;
+  }, [kanbanColumns]);
+
+  const { data: deliveriesData, isLoading: isLoadingDeliveries } =
+    useAutoMessageDeliveries({
+      ruleId: deliveryRuleFilter || undefined,
+      status: deliveryStatusFilter === "all" ? undefined : deliveryStatusFilter,
+      limit: 100,
+    });
+  const deliveries = deliveriesData?.items ?? [];
+
+  const activeRule = useMemo(() => {
+    if (!recordId || recordId === "new") return null;
+    return allRules.find((r) => r.id === recordId) ?? null;
+  }, [recordId, allRules]);
+
+  const isSheetOpen = recordId !== null;
+
+  const handleToggleRule = async (rule: StageRuleDTO, nextActive: boolean) => {
+    if (!canWrite) return;
+    try {
+      await toggleMutation.mutateAsync({ id: rule.id, isActive: nextActive });
+      toast.success(nextActive ? "Правило активировано" : "Правило поставлено на паузу");
+    } catch (err: unknown) {
+      toast.error(
+        err instanceof Error ? err.message : "Не удалось обновить статус правила",
+      );
+    }
+  };
+
+  const ruleColumns: RecordColumn<StageRuleDTO>[] = useMemo(
+    () => [
+      {
+        id: "name",
+        header: "Название",
+        width: 240,
+        hideable: false,
+        render: (r) => (
+          <RecordCellShell isLabelIdentifier>
+            <span className="truncate text-xs font-medium text-[#111111]" title={r.name}>
+              {r.name}
+            </span>
+          </RecordCellShell>
+        ),
+      },
+      {
+        id: "triggerType",
+        header: "Триггер",
+        width: 150,
+        render: (r) => (
+          <RecordCellShell>
+            <TagPill color={r.triggerType === "retention_inactive" ? "violet" : "sky"}>
+              {r.triggerType === "retention_inactive" ? "Возврат клиента" : "Смена статуса"}
+            </TagPill>
+          </RecordCellShell>
+        ),
+      },
+      {
+        id: "condition",
+        header: "Условие",
+        width: 230,
+        render: (r) => {
+          const conditionText =
+            r.triggerType === "retention_inactive"
+              ? `Закрыта > ${r.retentionDays ?? 0} дн. без новых сделок`
+              : `${r.stageId ? stageNames.get(r.stageId) ?? "Этап" : "—"}${
+                  r.delaySeconds > 0 ? ` · ${Math.round(r.delaySeconds / 60)} мин` : ""
+                }`;
+          return (
+            <RecordCellShell>
+              <span className="truncate text-xs text-[#666666]" title={conditionText}>
+                {conditionText}
+              </span>
+            </RecordCellShell>
+          );
+        },
+      },
+      {
+        id: "mode",
+        header: "Контент",
+        width: 110,
+        render: (r) => (
+          <RecordCellShell>
+            <TagPill color={r.generationMode === "ai" ? "cyan" : "slate"}>
+              {r.generationMode === "ai" ? "AI" : "Шаблон"}
+            </TagPill>
+          </RecordCellShell>
+        ),
+      },
+      {
+        id: "channels",
+        header: "Каналы",
+        width: 160,
+        render: (r) => {
+          const isSelected =
+            r.channelMode !== "all_connected" && r.channelMode !== "last_active";
+          const channelsText =
+            r.channelMode === "all_connected"
+              ? "Все подключённые"
+              : r.channelMode === "last_active"
+                ? "Последний активный"
+                : r.targetChannels.join(", ");
+          return (
+            <RecordCellShell>
+              <span
+                className={cn(
+                  "truncate text-xs text-[#333333]",
+                  isSelected && "uppercase",
+                )}
+                title={channelsText}
+              >
+                {channelsText}
+              </span>
+            </RecordCellShell>
+          );
+        },
+      },
+      {
+        id: "sentCount",
+        header: "Отправлено",
+        width: 110,
+        align: "right",
+        render: (r) => (
+          <RecordCellShell align="right">
+            <span className="font-mono text-xs tabular-nums text-[#111111]">
+              {r.sentCount}
+              {r.failedCount > 0 && (
+                <span className="ml-1 text-rose-600">/ {r.failedCount}</span>
+              )}
+            </span>
+          </RecordCellShell>
+        ),
+      },
+      {
+        id: "isActive",
+        header: "Активно",
+        width: 96,
+        align: "center",
+        render: (r) => (
+          <RecordCellShell align="center">
+            <div
+              className="flex items-center justify-center"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <Switch
+                checked={r.isActive}
+                disabled={!canWrite || toggleMutation.isPending}
+                onCheckedChange={(checked) => handleToggleRule(r, checked)}
+              />
+            </div>
+          </RecordCellShell>
+        ),
+      },
+    ],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [stageNames, canWrite, toggleMutation.isPending],
+  );
+
+  const deliveryColumns: RecordColumn<AutoMessageDeliveryDTO>[] = useMemo(
+    () => [
+      {
+        id: "createdAt",
+        header: "Дата",
+        width: 130,
+        hideable: false,
+        render: (d) => (
+          <RecordCellShell isLabelIdentifier>
+            <span className="font-mono text-xs tabular-nums text-[#666666]">
+              {formatDateTime(d.sentAt ?? d.scheduledFor)}
+            </span>
+          </RecordCellShell>
+        ),
+      },
+      {
+        id: "ruleName",
+        header: "Правило",
+        width: 190,
+        render: (d) => (
+          <RecordCellShell>
+            <span
+              className="truncate text-xs font-medium text-[#111111]"
+              title={d.ruleName ?? undefined}
+            >
+              {d.ruleName ?? "—"}
+            </span>
+          </RecordCellShell>
+        ),
+      },
+      {
+        id: "deal",
+        header: "Сделка / клиент",
+        width: 220,
+        render: (d) => {
+          const dealLabel = `${d.dealTitle ?? d.dealId}${
+            d.contactName ? ` · ${d.contactName}` : ""
+          }`;
+          return (
+            <RecordCellShell>
+              <span className="truncate text-xs text-[#333333]" title={dealLabel}>
+                {dealLabel}
+              </span>
+            </RecordCellShell>
+          );
+        },
+      },
+      {
+        id: "channel",
+        header: "Канал",
+        width: 100,
+        render: (d) => (
+          <RecordCellShell>
+            <span className="text-xs uppercase text-[#333333]">{d.channel}</span>
+          </RecordCellShell>
+        ),
+      },
+      {
+        id: "status",
+        header: "Статус",
+        width: 130,
+        render: (d) => {
+          const meta = STATUS_META[d.status] ?? {
+            label: d.status,
+            color: "slate" as TagColor,
+          };
+          return (
+            <RecordCellShell>
+              <TagPill color={meta.color}>{meta.label}</TagPill>
+            </RecordCellShell>
+          );
+        },
+      },
+      {
+        id: "text",
+        header: "Текст / причина",
+        width: 320,
+        render: (d) => {
+          const textValue = d.generatedText || d.skipReason || d.errorMessage || "—";
+          return (
+            <RecordCellShell>
+              <span
+                className="truncate text-xs text-[#666666]"
+                title={textValue !== "—" ? textValue : undefined}
+              >
+                {textValue}
+              </span>
+            </RecordCellShell>
+          );
+        },
+      },
+    ],
+    [],
+  );
+
+  return (
+    <Guard requiredPermission="deals:read">
+      <div className="flex min-w-0 flex-1 flex-col gap-4 bg-white text-[#111111]">
+        {/* Шапка */}
+        <div className="flex items-center justify-between gap-3 border-b border-[#e5e5e5] pb-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Send className="h-4 w-4 shrink-0 text-[#4a38f5]" />
+            <div className="min-w-0">
+              <h1 className="truncate text-[13px] font-semibold text-[#111111]">
+                Авто сообщение
+              </h1>
+              <p className="hidden truncate text-[11px] text-[#666666] md:block">
+                Событийные и отложенные сообщения с AI-анализом сделок во все подключённые мессенджеры
+              </p>
+            </div>
+          </div>
+
+          {canWrite && (
+            <Button
+              type="button"
+              onClick={() => openRecord("new")}
+              className="h-8 shrink-0 rounded-[8px] bg-[#4a38f5] px-3 text-[13px] font-medium text-white shadow-xs transition-colors hover:bg-[#3d2ee0]"
+            >
+              <Plus className="mr-1.5 h-3.5 w-3.5" />
+              Новое правило
+            </Button>
+          )}
+        </div>
+
+        {/* Контент */}
+        <div className="min-w-0 flex-1">
+          <Tabs
+            value={activeTab}
+            onValueChange={(v) => setActiveTab(v as "rules" | "deliveries")}
+          >
+            <TabsList>
+              <TabsTrigger value="rules">Правила ({allRules.length})</TabsTrigger>
+              <TabsTrigger value="deliveries">
+                <span className="inline-flex items-center gap-1.5">
+                  <History className="h-3.5 w-3.5" />
+                  Журнал отправок
+                </span>
+              </TabsTrigger>
+            </TabsList>
+
+            <TabsContent value="rules" className="space-y-3">
+              {/* Фильтры по типу */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    { id: "all", label: "Все" },
+                    { id: "stage_change", label: "Смена статуса" },
+                    { id: "retention_inactive", label: "Возврат клиента" },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setTriggerFilter(item.id)}
+                    className={cn(
+                      "h-7 rounded-[6px] border px-2.5 text-xs font-medium transition-colors",
+                      triggerFilter === item.id
+                        ? "border-[#4a38f5] bg-[#4a38f5]/5 text-[#4a38f5]"
+                        : "border-[#e5e5e5] bg-white text-[#666666] hover:bg-[#fafafa] hover:text-[#111111]",
+                    )}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+
+              {isLoadingRules ? (
+                <div className="flex items-center justify-center gap-2 py-12 text-xs text-[#888888]">
+                  <Loader2 className="h-4 w-4 animate-spin text-[#4a38f5]" />
+                  Загрузка правил...
+                </div>
+              ) : (
+                <RecordTable
+                  rows={rules}
+                  columns={ruleColumns}
+                  getRowId={(r) => r.id}
+                  tableId="marketing_auto_messages_rules"
+                  onRowClick={(r) => openRecord(r.id)}
+                  emptyState={
+                    <TableEmptyState
+                      icon={Send}
+                      title="Правила ещё не настроены"
+                      description="Создайте первое правило, чтобы автоматически отправлять сообщения клиентам."
+                      action={
+                        canWrite ? (
+                          <Button
+                            type="button"
+                            onClick={() => openRecord("new")}
+                            className="h-8 rounded-[8px] bg-[#4a38f5] px-3 text-[13px] font-medium text-white shadow-xs transition-colors hover:bg-[#3d2ee0]"
+                          >
+                            <Plus className="mr-1.5 h-3.5 w-3.5" />
+                            Новое правило
+                          </Button>
+                        ) : undefined
+                      }
+                    />
+                  }
+                />
+              )}
+            </TabsContent>
+
+            <TabsContent value="deliveries" className="space-y-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={deliveryRuleFilter}
+                  onChange={(e) => setDeliveryRuleFilter(e.target.value)}
+                  className="h-8 rounded-[8px] border border-[#e5e5e5] bg-white px-2.5 text-xs text-[#111111] focus:border-[#4a38f5] focus:outline-none"
+                >
+                  <option value="">Все правила</option>
+                  {allRules.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.name}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  value={deliveryStatusFilter}
+                  onChange={(e) => setDeliveryStatusFilter(e.target.value)}
+                  className="h-8 rounded-[8px] border border-[#e5e5e5] bg-white px-2.5 text-xs text-[#111111] focus:border-[#4a38f5] focus:outline-none"
+                >
+                  <option value="all">Все статусы</option>
+                  <option value="sent">Отправлено</option>
+                  <option value="scheduled">Запланировано</option>
+                  <option value="skipped">Пропущено</option>
+                  <option value="failed">Ошибка</option>
+                  <option value="cancelled">Отменено</option>
+                </select>
+              </div>
+
+              {isLoadingDeliveries ? (
+                <div className="flex items-center justify-center gap-2 py-12 text-xs text-[#888888]">
+                  <Loader2 className="h-4 w-4 animate-spin text-[#4a38f5]" />
+                  Загрузка журнала...
+                </div>
+              ) : (
+                <RecordTable
+                  rows={deliveries}
+                  columns={deliveryColumns}
+                  getRowId={(d) => d.id}
+                  tableId="marketing_auto_messages_deliveries"
+                  emptyState={
+                    <TableEmptyState
+                      icon={History}
+                      title="Отправок пока нет"
+                      description="После срабатывания правил здесь появится журнал доставок и статусов."
+                    />
+                  }
+                />
+              )}
+            </TabsContent>
+          </Tabs>
+        </div>
+
+        {/* Правая боковая шторка */}
+        <AutoMessageRuleSheet
+          open={isSheetOpen}
+          onClose={closeRecord}
+          rule={activeRule}
+          canWrite={canWrite}
+        />
+      </div>
+    </Guard>
+  );
+}

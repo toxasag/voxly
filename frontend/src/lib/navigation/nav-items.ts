@@ -12,8 +12,8 @@ import {
   Settings,
   UserCircle,
   MessageSquare,
+  Send,
   Sparkles,
-  GitMerge,
   Globe,
   Boxes,
   PackagePlus,
@@ -66,10 +66,16 @@ export const INBOX_NAV: NavItem = {
   always: true,
 };
 
-/** Раздел маркетинга (Сторис, Автоворонки, AI-боты) */
+/** Раздел маркетинга (Сторис, Авто сообщение, AI-боты) */
 export const MARKETING_NAV: NavItem[] = [
   { label: "Сторис", href: "/marketing/stories", icon: Sparkles, always: true },
-  { label: "Автоворонки", href: "/marketing/funnels", icon: GitMerge, always: true },
+  {
+    label: "Авто сообщение",
+    href: "/marketing/auto-messages",
+    icon: Send,
+    always: true,
+    permission: "deals:read",
+  },
   {
     label: MODULE_REGISTRY.ai_bots.label,
     href: MODULE_REGISTRY.ai_bots.href,

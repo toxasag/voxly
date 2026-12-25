@@ -1454,11 +1454,75 @@ CREATE TABLE IF NOT EXISTS mailing_stage_rules (
   media_url TEXT,
   media_type TEXT,
   is_active BOOLEAN NOT NULL DEFAULT true,
+  trigger_type TEXT NOT NULL DEFAULT 'stage_change'
+    CHECK (trigger_type IN ('stage_change', 'retention_inactive')),
+  retention_days INT NULL
+    CHECK (retention_days IS NULL OR (retention_days >= 1 AND retention_days <= 3650)),
+  retention_stage_filter TEXT NOT NULL DEFAULT 'won'
+    CHECK (retention_stage_filter IN ('won', 'specific_stage', 'any_closed')),
+  retention_cooldown_days INT NULL
+    CHECK (retention_cooldown_days IS NULL OR (retention_cooldown_days >= 1 AND retention_cooldown_days <= 3650)),
+  generation_mode TEXT NOT NULL DEFAULT 'template'
+    CHECK (generation_mode IN ('template', 'ai')),
+  ai_prompt_format TEXT NOT NULL DEFAULT '',
+  external_link_url TEXT NULL,
+  external_link_label TEXT NULL,
+  context_depth TEXT NOT NULL DEFAULT 'last_deal_with_items'
+    CHECK (context_depth IN ('last_deal', 'last_deal_with_items', 'all_contact_deals')),
+  language_mode TEXT NOT NULL DEFAULT 'auto'
+    CHECK (language_mode IN ('auto', 'ru', 'en')),
+  channel_mode TEXT NOT NULL DEFAULT 'selected'
+    CHECK (channel_mode IN ('all_connected', 'selected', 'last_active')),
+  target_channels TEXT[] NOT NULL DEFAULT ARRAY['telegram']::TEXT[],
+  channel_account_overrides JSONB NOT NULL DEFAULT '{}'::jsonb,
+  quiet_hours_start SMALLINT NULL
+    CHECK (quiet_hours_start IS NULL OR (quiet_hours_start >= 0 AND quiet_hours_start <= 23)),
+  quiet_hours_end SMALLINT NULL
+    CHECK (quiet_hours_end IS NULL OR (quiet_hours_end >= 0 AND quiet_hours_end <= 23)),
+  timezone TEXT NOT NULL DEFAULT 'Europe/Moscow',
+  deleted_at TIMESTAMPTZ NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE INDEX IF NOT EXISTS idx_mailing_stage_rules_lookup ON mailing_stage_rules(tenant_id, stage_id, is_active);
+CREATE INDEX IF NOT EXISTS idx_mailing_stage_rules_trigger_active
+  ON mailing_stage_rules(tenant_id, trigger_type, is_active)
+  WHERE deleted_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS auto_message_deliveries (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  rule_id UUID NOT NULL REFERENCES mailing_stage_rules(id) ON DELETE CASCADE,
+  deal_id UUID NOT NULL REFERENCES deals(id) ON DELETE CASCADE,
+  contact_id UUID REFERENCES contacts(id) ON DELETE SET NULL,
+  trigger_type TEXT NOT NULL CHECK (trigger_type IN ('stage_change', 'retention_inactive')),
+  idempotency_key TEXT NOT NULL,
+  channel TEXT NOT NULL,
+  channel_account_id UUID REFERENCES channel_accounts(id) ON DELETE SET NULL,
+  recipient TEXT,
+  deal_message_id UUID REFERENCES deal_messages(id) ON DELETE SET NULL,
+  generated_text TEXT NOT NULL DEFAULT '',
+  generation_source TEXT NOT NULL DEFAULT 'template'
+    CHECK (generation_source IN ('template', 'ai', 'ai_fallback_template')),
+  ai_model TEXT,
+  status TEXT NOT NULL DEFAULT 'scheduled'
+    CHECK (status IN ('scheduled', 'processing', 'sent', 'skipped', 'failed', 'cancelled')),
+  skip_reason TEXT,
+  error_message TEXT,
+  scheduled_for TIMESTAMPTZ NOT NULL DEFAULT now(),
+  sent_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_auto_msg_deliveries_idem
+  ON auto_message_deliveries (tenant_id, idempotency_key);
+CREATE INDEX IF NOT EXISTS idx_auto_msg_deliveries_rule_created
+  ON auto_message_deliveries (tenant_id, rule_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_auto_msg_deliveries_contact_rule
+  ON auto_message_deliveries (tenant_id, contact_id, rule_id, sent_at DESC)
+  WHERE status = 'sent';
 
 CREATE TABLE IF NOT EXISTS ai_sales_examples (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -1675,7 +1739,7 @@ BEGIN
     'ai_agents', 'ai_usage_log', 'ai_balance_topups',
     'knowledge_base_documents', 'knowledge_base_chunks', 'ai_agent_channel_bindings',
     'subscriptions', 'billing_payments',
-    'story_posts', 'mailing_stage_rules', 'ai_sales_examples'
+    'story_posts', 'mailing_stage_rules', 'auto_message_deliveries', 'ai_sales_examples'
   ]
   LOOP
     EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', target_table);
