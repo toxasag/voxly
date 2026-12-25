@@ -2804,6 +2804,15 @@
   - `backend/src/tests/telegram-outbound-target.test.ts`: регрессионные тесты на `classifyTelegramRecipient` и `sendOutbound` (кейс `c10e3391`, cache miss с `getDialogs`, write-first по `+7...`).
 - **Верификация (локально, без деплоя на прод):** `tsc --noEmit` (exit 0) и `vitest run` по 4 сьютам (все тесты зелёные).
 
+### 2026-12-25 — Фикс маршрутизации `telegram_bot` Business (`voxly`, сделки `8332109b` и `1508ec52`)
+- **Root Cause (две причины одновременно):**
+  1. **Баг кода:** `DealMessagingService.deliver` и `StageRulesService` не передавали `dealId` в `OutboundMessage`, из-за чего `TelegramBotService.sendOutbound` не читал `deals.custom_fields->>'business_connection_id'` (`TSsWGWC7...` / `@Genadich5181` для `8332109b`, `Qx8ktjD5...` / `@Genadich5177` для `1508ec52`) и подставлял дефолтный `_5YvgKh9...` (`@Genadich5271`), который с клиентами не переписывался → `Bad Request: PEER_ID_INVALID`.
+  2. **Внешняя настройка Telegram Business:** живой `getBusinessConnection` на `7c3e7432` (`фрилансхантер2`) показал, что у всех 3 подключённых аккаунтов (`@Genadich5177`, `@Genadich5181`, `@Genadich5271`) сейчас `"is_enabled": true`, `"can_reply": false` (в Telegram нужно включить право «Отвечать на сообщения» для бота).
+- **Что изменено:**
+  - `backend/src/modules/crm/deals/deal-messaging.service.ts` и `stage-rules.service.ts`: проброс `dealId` в `sender(...)`.
+  - `backend/src/modules/channels/telegram-bot.service.ts`: фоллбэк на `deal_messages.metadata->>'business_connection_id'`, возврат `externalMessageId`, проверка `getBusinessConnection` при отказе отправки и понятное русское сообщение об отключённом боте или `can_reply = false`.
+  - `backend/src/tests/telegram-bot-business-routing.test.ts`: 4 юнит-теста.
+
 ### 2026-12-24 — Аудит провайдера `tooken.club` (`claude-sonnet-5`) и мульти-провайдерный fallback в `SmartModelRouter`
 - **Факты с прода (`getvoxly-backend-1` + `ai_usage_log`):**
   1. Причина сбоев в чатах: `noirlight.pro` (`qwen-plus`) отдавал Cloudflare `526`, а резервные модели Gemini — `503` и таймауты `15000ms` (`ai_usage_log`: `2026-12-24 09:48:57+00`, `Модель gemini-3.5-flash не ответила вовремя`).
