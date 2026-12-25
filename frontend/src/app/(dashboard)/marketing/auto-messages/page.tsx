@@ -4,7 +4,12 @@ import React, { useMemo, useState } from "react";
 import { Plus, Send, Loader2, History } from "lucide-react";
 import { toast } from "sonner";
 import { Guard } from "@/components/shared/Guard";
-import { RecordTable, type RecordColumn } from "@/components/crm/shared/RecordTable";
+import {
+  RecordTable,
+  TableEmptyState,
+  type RecordColumn,
+} from "@/components/crm/shared/RecordTable";
+import { RecordCellShell } from "@/components/crm/shared/RecordCell";
 import { Switch } from "@/components/ui/switch";
 import { TagPill, type TagColor } from "@/components/ui/tag";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -118,7 +123,11 @@ export default function MarketingAutoMessagesPage() {
         width: 240,
         hideable: false,
         render: (r) => (
-          <span className="truncate font-medium text-[#111111]">{r.name}</span>
+          <RecordCellShell isLabelIdentifier>
+            <span className="truncate text-xs font-medium text-[#111111]" title={r.name}>
+              {r.name}
+            </span>
+          </RecordCellShell>
         ),
       },
       {
@@ -126,9 +135,11 @@ export default function MarketingAutoMessagesPage() {
         header: "Триггер",
         width: 150,
         render: (r) => (
-          <TagPill color={r.triggerType === "retention_inactive" ? "violet" : "sky"}>
-            {r.triggerType === "retention_inactive" ? "Возврат клиента" : "Смена статуса"}
-          </TagPill>
+          <RecordCellShell>
+            <TagPill color={r.triggerType === "retention_inactive" ? "violet" : "sky"}>
+              {r.triggerType === "retention_inactive" ? "Возврат клиента" : "Смена статуса"}
+            </TagPill>
+          </RecordCellShell>
         ),
       },
       {
@@ -136,21 +147,18 @@ export default function MarketingAutoMessagesPage() {
         header: "Условие",
         width: 230,
         render: (r) => {
-          if (r.triggerType === "retention_inactive") {
-            return (
-              <span className="truncate text-xs text-[#666666]">
-                Закрыта &gt; {r.retentionDays ?? 0} дн. без новых сделок
-              </span>
-            );
-          }
-          const stageName = r.stageId ? stageNames.get(r.stageId) ?? "Этап" : "—";
-          const delayText =
-            r.delaySeconds > 0 ? ` · ${Math.round(r.delaySeconds / 60)} мин` : "";
+          const conditionText =
+            r.triggerType === "retention_inactive"
+              ? `Закрыта > ${r.retentionDays ?? 0} дн. без новых сделок`
+              : `${r.stageId ? stageNames.get(r.stageId) ?? "Этап" : "—"}${
+                  r.delaySeconds > 0 ? ` · ${Math.round(r.delaySeconds / 60)} мин` : ""
+                }`;
           return (
-            <span className="truncate text-xs text-[#666666]">
-              {stageName}
-              {delayText}
-            </span>
+            <RecordCellShell>
+              <span className="truncate text-xs text-[#666666]" title={conditionText}>
+                {conditionText}
+              </span>
+            </RecordCellShell>
           );
         },
       },
@@ -159,9 +167,11 @@ export default function MarketingAutoMessagesPage() {
         header: "Контент",
         width: 110,
         render: (r) => (
-          <TagPill color={r.generationMode === "ai" ? "cyan" : "slate"}>
-            {r.generationMode === "ai" ? "AI" : "Шаблон"}
-          </TagPill>
+          <RecordCellShell>
+            <TagPill color={r.generationMode === "ai" ? "cyan" : "slate"}>
+              {r.generationMode === "ai" ? "AI" : "Шаблон"}
+            </TagPill>
+          </RecordCellShell>
         ),
       },
       {
@@ -169,16 +179,26 @@ export default function MarketingAutoMessagesPage() {
         header: "Каналы",
         width: 160,
         render: (r) => {
-          if (r.channelMode === "all_connected") {
-            return <span className="text-xs text-[#333333]">Все подключённые</span>;
-          }
-          if (r.channelMode === "last_active") {
-            return <span className="text-xs text-[#333333]">Последний активный</span>;
-          }
+          const isSelected =
+            r.channelMode !== "all_connected" && r.channelMode !== "last_active";
+          const channelsText =
+            r.channelMode === "all_connected"
+              ? "Все подключённые"
+              : r.channelMode === "last_active"
+                ? "Последний активный"
+                : r.targetChannels.join(", ");
           return (
-            <span className="truncate text-xs uppercase text-[#333333]">
-              {r.targetChannels.join(", ")}
-            </span>
+            <RecordCellShell>
+              <span
+                className={cn(
+                  "truncate text-xs text-[#333333]",
+                  isSelected && "uppercase",
+                )}
+                title={channelsText}
+              >
+                {channelsText}
+              </span>
+            </RecordCellShell>
           );
         },
       },
@@ -188,12 +208,14 @@ export default function MarketingAutoMessagesPage() {
         width: 110,
         align: "right",
         render: (r) => (
-          <span className="font-mono text-xs tabular-nums text-[#111111]">
-            {r.sentCount}
-            {r.failedCount > 0 && (
-              <span className="ml-1 text-rose-600">/ {r.failedCount}</span>
-            )}
-          </span>
+          <RecordCellShell align="right">
+            <span className="font-mono text-xs tabular-nums text-[#111111]">
+              {r.sentCount}
+              {r.failedCount > 0 && (
+                <span className="ml-1 text-rose-600">/ {r.failedCount}</span>
+              )}
+            </span>
+          </RecordCellShell>
         ),
       },
       {
@@ -202,16 +224,18 @@ export default function MarketingAutoMessagesPage() {
         width: 96,
         align: "center",
         render: (r) => (
-          <div
-            className="flex items-center justify-center"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <Switch
-              checked={r.isActive}
-              disabled={!canWrite || toggleMutation.isPending}
-              onCheckedChange={(checked) => handleToggleRule(r, checked)}
-            />
-          </div>
+          <RecordCellShell align="center">
+            <div
+              className="flex items-center justify-center"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <Switch
+                checked={r.isActive}
+                disabled={!canWrite || toggleMutation.isPending}
+                onCheckedChange={(checked) => handleToggleRule(r, checked)}
+              />
+            </div>
+          </RecordCellShell>
         ),
       },
     ],
@@ -227,9 +251,11 @@ export default function MarketingAutoMessagesPage() {
         width: 130,
         hideable: false,
         render: (d) => (
-          <span className="font-mono text-xs tabular-nums text-[#666666]">
-            {formatDateTime(d.sentAt ?? d.scheduledFor)}
-          </span>
+          <RecordCellShell isLabelIdentifier>
+            <span className="font-mono text-xs tabular-nums text-[#666666]">
+              {formatDateTime(d.sentAt ?? d.scheduledFor)}
+            </span>
+          </RecordCellShell>
         ),
       },
       {
@@ -237,28 +263,41 @@ export default function MarketingAutoMessagesPage() {
         header: "Правило",
         width: 190,
         render: (d) => (
-          <span className="truncate text-xs font-medium text-[#111111]">
-            {d.ruleName ?? "—"}
-          </span>
+          <RecordCellShell>
+            <span
+              className="truncate text-xs font-medium text-[#111111]"
+              title={d.ruleName ?? undefined}
+            >
+              {d.ruleName ?? "—"}
+            </span>
+          </RecordCellShell>
         ),
       },
       {
         id: "deal",
         header: "Сделка / клиент",
         width: 220,
-        render: (d) => (
-          <span className="truncate text-xs text-[#333333]">
-            {d.dealTitle ?? d.dealId}
-            {d.contactName ? ` · ${d.contactName}` : ""}
-          </span>
-        ),
+        render: (d) => {
+          const dealLabel = `${d.dealTitle ?? d.dealId}${
+            d.contactName ? ` · ${d.contactName}` : ""
+          }`;
+          return (
+            <RecordCellShell>
+              <span className="truncate text-xs text-[#333333]" title={dealLabel}>
+                {dealLabel}
+              </span>
+            </RecordCellShell>
+          );
+        },
       },
       {
         id: "channel",
         header: "Канал",
         width: 100,
         render: (d) => (
-          <span className="text-xs uppercase text-[#333333]">{d.channel}</span>
+          <RecordCellShell>
+            <span className="text-xs uppercase text-[#333333]">{d.channel}</span>
+          </RecordCellShell>
         ),
       },
       {
@@ -266,19 +305,34 @@ export default function MarketingAutoMessagesPage() {
         header: "Статус",
         width: 130,
         render: (d) => {
-          const meta = STATUS_META[d.status] ?? { label: d.status, color: "slate" as TagColor };
-          return <TagPill color={meta.color}>{meta.label}</TagPill>;
+          const meta = STATUS_META[d.status] ?? {
+            label: d.status,
+            color: "slate" as TagColor,
+          };
+          return (
+            <RecordCellShell>
+              <TagPill color={meta.color}>{meta.label}</TagPill>
+            </RecordCellShell>
+          );
         },
       },
       {
         id: "text",
         header: "Текст / причина",
         width: 320,
-        render: (d) => (
-          <span className="truncate text-xs text-[#666666]">
-            {d.generatedText || d.skipReason || d.errorMessage || "—"}
-          </span>
-        ),
+        render: (d) => {
+          const textValue = d.generatedText || d.skipReason || d.errorMessage || "—";
+          return (
+            <RecordCellShell>
+              <span
+                className="truncate text-xs text-[#666666]"
+                title={textValue !== "—" ? textValue : undefined}
+              >
+                {textValue}
+              </span>
+            </RecordCellShell>
+          );
+        },
       },
     ],
     [],
@@ -286,9 +340,9 @@ export default function MarketingAutoMessagesPage() {
 
   return (
     <Guard requiredPermission="deals:read">
-      <div className="flex min-h-[calc(100vh-3rem)] flex-1 flex-col bg-white text-[#111111]">
+      <div className="flex min-w-0 flex-1 flex-col gap-4 bg-white text-[#111111]">
         {/* Шапка */}
-        <header className="sticky top-0 z-10 flex h-14 shrink-0 items-center justify-between gap-3 border-b border-[#e5e5e5] bg-white px-4 md:px-6">
+        <div className="flex items-center justify-between gap-3 border-b border-[#e5e5e5] pb-3">
           <div className="flex items-center gap-2.5 min-w-0">
             <Send className="h-4 w-4 shrink-0 text-[#4a38f5]" />
             <div className="min-w-0">
@@ -311,10 +365,10 @@ export default function MarketingAutoMessagesPage() {
               Новое правило
             </Button>
           )}
-        </header>
+        </div>
 
         {/* Контент */}
-        <div className="flex-1 px-4 py-4 md:px-6">
+        <div className="min-w-0 flex-1">
           <Tabs
             value={activeTab}
             onValueChange={(v) => setActiveTab(v as "rules" | "deliveries")}
@@ -368,9 +422,23 @@ export default function MarketingAutoMessagesPage() {
                   tableId="marketing_auto_messages_rules"
                   onRowClick={(r) => openRecord(r.id)}
                   emptyState={
-                    <div className="py-12 text-center text-xs text-[#888888]">
-                      Правила ещё не настроены. Нажмите «Новое правило», чтобы создать первое.
-                    </div>
+                    <TableEmptyState
+                      icon={Send}
+                      title="Правила ещё не настроены"
+                      description="Создайте первое правило, чтобы автоматически отправлять сообщения клиентам."
+                      action={
+                        canWrite ? (
+                          <Button
+                            type="button"
+                            onClick={() => openRecord("new")}
+                            className="h-8 rounded-[8px] bg-[#4a38f5] px-3 text-[13px] font-medium text-white shadow-xs transition-colors hover:bg-[#3d2ee0]"
+                          >
+                            <Plus className="mr-1.5 h-3.5 w-3.5" />
+                            Новое правило
+                          </Button>
+                        ) : undefined
+                      }
+                    />
                   }
                 />
               )}
@@ -417,9 +485,11 @@ export default function MarketingAutoMessagesPage() {
                   getRowId={(d) => d.id}
                   tableId="marketing_auto_messages_deliveries"
                   emptyState={
-                    <div className="py-12 text-center text-xs text-[#888888]">
-                      Отправок пока нет.
-                    </div>
+                    <TableEmptyState
+                      icon={History}
+                      title="Отправок пока нет"
+                      description="После срабатывания правил здесь появится журнал доставок и статусов."
+                    />
                   }
                 />
               )}
