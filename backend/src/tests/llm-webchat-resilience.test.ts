@@ -519,7 +519,7 @@ describe("LLM Gateway & Webchat Resilience (Prod Incident 2026-12-10)", () => {
             isDefault: false,
           },
         ],
-      });
+      } as never);
 
       vi.spyOn(keyPoolManager, "acquireKeySlot")
         .mockResolvedValueOnce({
