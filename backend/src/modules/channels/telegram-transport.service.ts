@@ -53,6 +53,57 @@ import { chatEventBus } from "../crm/chat/chat-events.js";
 const CONNECTION_TIMEOUT_MS = 20_000;
 const CONNECTION_RETRIES = 10;
 
+export interface ClassifiedTelegramRecipient {
+  isPhoneTarget: boolean;
+  phoneToResolve?: string;
+  numericPeerId?: string;
+}
+
+/**
+ * Различает телефон (write-first через `ImportContacts`) и числовой Telegram `peerId`
+ * (у современных пользователей Telegram ID содержит 10 цифр, например `5987039544`).
+ */
+export function classifyTelegramRecipient(
+  recipient: string,
+  contactPhone?: string | null,
+): ClassifiedTelegramRecipient {
+  const rawTarget = (recipient || "").trim();
+  const isNegativePeerId = /^-\d+$/.test(rawTarget);
+  const targetDigits = rawTarget.replace(/\D/g, "");
+  const cleanContactPhone = (contactPhone ?? "").trim();
+  const contactPhoneDigits = cleanContactPhone.replace(/\D/g, "");
+
+  if (isNegativePeerId) {
+    return {
+      isPhoneTarget: false,
+      phoneToResolve: cleanContactPhone || undefined,
+      numericPeerId: rawTarget,
+    };
+  }
+
+  const hasExplicitPhoneFormat =
+    /^\+\d{10,15}$/.test(rawTarget) ||
+    (/^[\d\s\-()+]+$/.test(rawTarget) &&
+      /[\s\-()+]/.test(rawTarget) &&
+      targetDigits.length >= 10 &&
+      targetDigits.length <= 15);
+
+  const matchesContactPhone =
+    contactPhoneDigits.length >= 10 &&
+    targetDigits.length >= 10 &&
+    (targetDigits === contactPhoneDigits ||
+      targetDigits.slice(-10) === contactPhoneDigits.slice(-10));
+
+  // 11-значный мобильный РФ без «+» (79.../89...): Telegram userId бывает до 10 цифр или отрицательным (-100...)
+  const isBareRuMobilePhone = /^[78]9\d{9}$/.test(rawTarget);
+
+  const isPhoneTarget = hasExplicitPhoneFormat || matchesContactPhone || isBareRuMobilePhone;
+  const phoneToResolve = cleanContactPhone || (isPhoneTarget ? rawTarget : undefined);
+  const numericPeerId = !isPhoneTarget && /^-?\d+$/.test(rawTarget) ? rawTarget : undefined;
+
+  return { isPhoneTarget, phoneToResolve, numericPeerId };
+}
+
 /**
  * Короткая задержка первого подъёма сессий после старта процесса:
  * достаточно для старта HTTP-сервера, при этом минимизирует окно рестарта.
@@ -1384,6 +1435,11 @@ export class TelegramTransportService {
     const sendToTarget = async (
       target: Parameters<TelegramClient["sendMessage"]>[0],
     ): Promise<string | undefined> => {
+      const resolvedTarget: Parameters<TelegramClient["sendMessage"]>[0] =
+        typeof target === "string" && /^-?\d+$/.test(target.trim())
+          ? bigInt(target.trim())
+          : target;
+
       if (message.attachment) {
         const media = await resolveOutboundMedia(
           message.attachment,
@@ -1405,7 +1461,7 @@ export class TelegramTransportService {
           const isVideo = media.category === "video";
           const isDoc = media.category === "document";
 
-          const sent = await connection.client.sendFile(target, {
+          const sent = await connection.client.sendFile(resolvedTarget, {
             file: customFile,
             caption,
             forceDocument: isDoc,
@@ -1417,13 +1473,14 @@ export class TelegramTransportService {
         }
       }
 
-      const sent = await connection.client.sendMessage(target, { message: message.text });
+      const sent = await connection.client.sendMessage(resolvedTarget, { message: message.text });
       return extractSentId(sent);
     };
 
-    const rawTarget = (message.recipient || "").trim();
-    const isPhoneTarget = /^\+?\d{10,15}$/.test(rawTarget);
-    const phoneToResolve = message.phone || (isPhoneTarget ? rawTarget : undefined);
+    const { isPhoneTarget, phoneToResolve } = classifyTelegramRecipient(
+      message.recipient,
+      message.phone,
+    );
 
     // Если получатель — номер телефона, в MTProto прямая отправка невозможна:
     // GramJS требует entity с access_hash, поэтому сначала резолвим через ImportContacts

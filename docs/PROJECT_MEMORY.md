@@ -2795,6 +2795,15 @@
   - `backend/src/modules/channels/webchat.service.ts`: fallback при `llm_failed` проверяет реальный `contacts.phone` и прямо просит номер телефона, если его нет (без «чат временно недоступен»).
   - Тесты: `backend/src/tests/outbound-media-echo-dedup.test.ts`, `backend/src/tests/llm-webchat-resilience.test.ts`.
 
+### 2026-12-25 — Фикс ошибки отправки в Telegram по 10-значному user ID (`remtoua`, сделка `c10e3391`)
+- **Root Cause:**
+  1. У контакта `Антон` (`e785551a`, сделка `c10e3391-44bf-4f63-81f9-ae8f0af7d68e`) заполнен `telegram_chat_id = 5987039544` и пустой `phone`. В `TelegramTransportService.sendOutbound` регулярка `const isPhoneTarget = /^\+?\d{10,15}$/.test(rawTarget)` ошибочно приняла 10-значный Telegram user ID за номер телефона, пропустила прямую отправку и вызвала `resolveUserByPhone("5987039544")` (MTProto `ImportContacts`), что возвращало `«Пользователь с номером 5987039544 не найден в Telegram»`.
+  2. Дополнительно GramJS `utils.getPeer("5987039544")` падает со строкой (`Cannot cast 5987039544 to any kind of peer`) при промахе кэша, тогда как `bigInt("5987039544")` корректно даёт `PeerUser`.
+- **Что изменено:**
+  - `backend/src/modules/channels/telegram-transport.service.ts`: добавлен `classifyTelegramRecipient` (разделяет явный телефон / RU-номер `79|89...` / совпадение с `contacts.phone` и числовые `peerId`, включая 10-значные и отрицательные ID); в `sendToTarget` числовые строковые target нормализуются через `bigInt(...)`.
+  - `backend/src/tests/telegram-outbound-target.test.ts`: регрессионные тесты на `classifyTelegramRecipient` и `sendOutbound` (кейс `c10e3391`, cache miss с `getDialogs`, write-first по `+7...`).
+- **Верификация (локально, без деплоя на прод):** `tsc --noEmit` (exit 0) и `vitest run` по 4 сьютам (все тесты зелёные).
+
 ### 2026-12-24 — Аудит провайдера `tooken.club` (`claude-sonnet-5`) и мульти-провайдерный fallback в `SmartModelRouter`
 - **Факты с прода (`getvoxly-backend-1` + `ai_usage_log`):**
   1. Причина сбоев в чатах: `noirlight.pro` (`qwen-plus`) отдавал Cloudflare `526`, а резервные модели Gemini — `503` и таймауты `15000ms` (`ai_usage_log`: `2026-12-24 09:48:57+00`, `Модель gemini-3.5-flash не ответила вовремя`).
