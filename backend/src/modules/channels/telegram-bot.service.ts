@@ -1136,7 +1136,7 @@ export class TelegramBotService {
       const looksLikeBizRightError =
         connMeta?.can_reply === false ||
         connMeta?.is_enabled === false ||
-        /BOT_ACCESS_FORBIDDEN|BUSINESS_PEER_INVALID|PEER_ID_INVALID|not enough rights|can't reply|BUSINESS_CONNECTION_INVALID/i.test(
+        /BOT_ACCESS_FORBIDDEN|BUSINESS_PEER_INVALID|BUSINESS_PEER_USAGE_MISSING|PEER_ID_INVALID|not enough rights|can't reply|BUSINESS_CONNECTION_INVALID/i.test(
           rawReason,
         );
 
@@ -1162,6 +1162,43 @@ export class TelegramBotService {
           return {
             ok: false,
             reason: `У Telegram Business бота нет права отвечать от имени ${acctLabel} (can_reply = false) — включите «Отвечать на сообщения» в Telegram → Настройки → Telegram для бизнеса → Чат-боты`,
+          };
+        }
+
+        if (/PEER_ID_INVALID|BUSINESS_PEER_INVALID|BUSINESS_PEER_USAGE_MISSING/i.test(rawReason)) {
+          if (message.dealId) {
+            const lastInboundRow = await queryOne<{ last_inbound_at: Date | string | null }>(
+              `SELECT MAX(created_at) AS last_inbound_at
+               FROM deal_messages
+               WHERE tenant_id = $1
+                 AND deal_id = $2
+                 AND channel = 'telegram_bot'
+                 AND direction = 'inbound'`,
+              [message.tenantId, message.dealId],
+            ).catch(() => null);
+            const lastInboundMs = lastInboundRow?.last_inbound_at
+              ? new Date(lastInboundRow.last_inbound_at).getTime()
+              : Number.NaN;
+
+            if (!Number.isFinite(lastInboundMs)) {
+              return {
+                ok: false,
+                reason: `Ограничение Telegram Business (${acctLabel}): бот не может писать клиенту первым — клиент должен сначала написать в этот чат. Ответьте с телефона в Telegram или выберите аккаунт Telegram (MTProto) в «Пишем от:».`,
+              };
+            }
+
+            if (Date.now() - lastInboundMs > 24 * 60 * 60 * 1000) {
+              const hoursAgo = Math.floor((Date.now() - lastInboundMs) / (60 * 60 * 1000));
+              return {
+                ok: false,
+                reason: `Ограничение Telegram Business (${acctLabel}): бот может отвечать только в течение 24 часов после последнего входящего сообщения клиента (прошло ${hoursAgo} ч). Ответьте с телефона в Telegram или выберите обычный аккаунт Telegram в «Пишем от:».`,
+              };
+            }
+          }
+
+          return {
+            ok: false,
+            reason: `Telegram Business (${acctLabel}) отклонил отправку (${rawReason}) — проверьте, что чат не исключён в «Telegram → Настройки → Telegram для бизнеса → Чат-боты» и клиент не ограничил переписку.`,
           };
         }
       }
