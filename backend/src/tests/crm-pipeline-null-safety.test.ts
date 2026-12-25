@@ -345,6 +345,121 @@ describe("CrmPipelineService null-safety regression (WhatsApp webhook last_name:
     expect(insertedContactParams[4]).toBe("+79850996780");
     lookupSpy.mockRestore();
   });
+
+  it("does not overwrite existing full real contact name from signature in message body", async () => {
+    const contactRow = {
+      id: contactId,
+      first_name: "Даниил",
+      last_name: "Доносов",
+      phone: "+79878781789",
+      email: null,
+      telegram_chat_id: null,
+      telegram_username: null,
+      whatsapp: "+79878781789",
+      socials: [{ kind: "max", value: "232200592" }],
+      is_personal: false,
+      custom_fields: { max_chat_id: "232200592", max_user_id: "50198709" },
+      messenger_id: "232200592",
+      messenger_name: "Макс",
+    };
+
+    mockTxQueryOne.mockImplementation(async (sql: string) => {
+      if (sql.includes("FROM contacts")) return contactRow;
+      if (sql.includes("FROM deals")) {
+        return {
+          id: dealId,
+          title: "Заявка от Даниил Доносов (MAX)",
+          stage_id: "stage-1",
+          pipeline_id: "pipe-1",
+          is_won: false,
+          is_lost: false,
+        };
+      }
+      if (sql.includes("FROM stages")) {
+        return { id: "stage-1", name: "Новый лид", pipeline_id: "pipe-1" };
+      }
+      return null;
+    });
+
+    mockTxQueryOneOrThrow.mockResolvedValue({
+      id: "msg-sig-1",
+      created_at: new Date().toISOString(),
+    });
+
+    const service = new CrmPipelineService();
+    await service.processIncoming({
+      tenantId,
+      channel: "max",
+      channelAccountId,
+      chatId: "232200592",
+      peerUserId: "50198709",
+      senderName: "Даниил Доносов",
+      text: "Прошу выставить счёт.\n\nС уважением, Школьников Андрей",
+    });
+
+    const nameUpdateCall = mockTxQuery.mock.calls.find(
+      (call) => typeof call[0] === "string" && call[0].includes("UPDATE contacts SET first_name"),
+    );
+    expect(nameUpdateCall).toBeUndefined();
+  });
+
+  it("ignores forwarded message text when resolving contact name for placeholder contact", async () => {
+    const contactRow = {
+      id: contactId,
+      first_name: "Клиент",
+      last_name: "",
+      phone: "+79878781789",
+      email: null,
+      telegram_chat_id: null,
+      telegram_username: null,
+      whatsapp: null,
+      socials: [{ kind: "max", value: "232200592" }],
+      is_personal: false,
+      custom_fields: { max_chat_id: "232200592", max_user_id: "50198709" },
+      messenger_id: "232200592",
+      messenger_name: "Макс",
+    };
+
+    mockTxQueryOne.mockImplementation(async (sql: string) => {
+      if (sql.includes("FROM contacts")) return contactRow;
+      if (sql.includes("FROM deals")) {
+        return {
+          id: dealId,
+          title: "Заявка от Клиент (MAX)",
+          stage_id: "stage-1",
+          pipeline_id: "pipe-1",
+          is_won: false,
+          is_lost: false,
+        };
+      }
+      if (sql.includes("FROM stages")) {
+        return { id: "stage-1", name: "Новый лид", pipeline_id: "pipe-1" };
+      }
+      return null;
+    });
+
+    mockTxQueryOneOrThrow.mockResolvedValue({
+      id: "msg-fwd-1",
+      created_at: new Date().toISOString(),
+    });
+
+    const service = new CrmPipelineService();
+    await service.processIncoming({
+      tenantId,
+      channel: "max",
+      channelAccountId,
+      chatId: "232200592",
+      peerUserId: "50198709",
+      senderName: "Клиент",
+      text: "Меня зовут Школьников Андрей",
+      sourceMetadata: { is_forwarded: true, forward_from_user_id: "237649964" },
+    });
+
+    const nameUpdateCall = mockTxQuery.mock.calls.find(
+      (call) => typeof call[0] === "string" && call[0].includes("UPDATE contacts SET first_name"),
+    );
+    expect(nameUpdateCall).toBeUndefined();
+  });
 });
 
 describe("mask.utils", () => {

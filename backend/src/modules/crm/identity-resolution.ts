@@ -517,6 +517,28 @@ export function isPlaceholderName(
   return false;
 }
 
+const REQUISITES_MARKERS: RegExp[] = [
+  /\bреквизиты\b/i,
+  /\bинн\b/i,
+  /\bкпп\b/i,
+  /\bогрн(?:ип)?\b/i,
+  /\bбик\b/i,
+  /(?:расч[её]тный\s+сч[её]т|\bр\/с\b)/i,
+  /(?:корреспондентский\s+сч[её]т|\bк\/с\b)/i,
+  /(?:название\s+организации|индивидуальный\s+предприниматель|юридический\s+адрес)/i,
+];
+
+function isRequisitesText(text: string): boolean {
+  let matches = 0;
+  for (const re of REQUISITES_MARKERS) {
+    if (re.test(text)) {
+      matches += 1;
+      if (matches >= 2) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Извлекает имя и фамилию из текста сообщения клиента.
  * «Здравствуйте. Меня зовут Наталья. Номер +7...» -> { firstName: "Наталья" }
@@ -527,6 +549,7 @@ export function extractNameFromText(text: string | null | undefined): {
   lastName?: string;
 } | null {
   if (!text || typeof text !== "string") return null;
+  if (isRequisitesText(text)) return null;
 
   // Игнорируем стоп-слова, которые могут идти после "я", а также местоимения
   const stopWords = STOP_WORDS_SET;

@@ -232,4 +232,49 @@ describe("identity-resolution - resolveContactIdentity Matrix", () => {
     expect(res?.firstName).toBe("Даниил");
     expect(res?.source).toBe("sender_field");
   });
+
+  it("не извлекает имя из подписи «С Уважением, ...» внутри банковских реквизитов (кейс Школьников Андрей)", () => {
+    const text = [
+      "Реквизиты счета",
+      "",
+      "Название организации",
+      "ИНДИВИДУАЛЬНЫЙ ПРЕДПРИНИМАТЕЛЬ СИДОРОВ ВЛАДИМИР ВЛАДИМИРОВИЧ",
+      "",
+      "Юридический адрес организации",
+      "357228, РОССИЯ, СТАВРОПОЛЬСКИЙ КРАЙ, МИНЕРАЛОВОДСКИЙ Р-Н, П ЗАГОРСКИЙ, Д 1, КВ 2",
+      "",
+      "ИНН",
+      "263013725740",
+      "",
+      "ОГРН/ОГРНИП",
+      "326265100175258",
+      "",
+      "Расчетный счет",
+      "40802810300010293348",
+      "",
+      "Банк",
+      "АО «ТБанк»",
+      "",
+      "С Уважением,",
+      "                          Школьников Андрей",
+    ].join("\n");
+
+    expect(extractNameFromText(text)).toBeNull();
+
+    const res = resolveContactIdentity({
+      messageText: text,
+      channelMetadata: {
+        senderName: "Даниил Доносов",
+      },
+      currentContact: {
+        firstName: "Даниил",
+        lastName: "Доносов",
+      },
+    });
+
+    expect(res).not.toBeNull();
+    expect(res?.firstName).toBe("Даниил");
+    expect(res?.lastName).toBe("Доносов");
+    expect(res?.source).toBe("sender_field");
+  });
 });
