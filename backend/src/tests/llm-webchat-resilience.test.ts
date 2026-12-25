@@ -491,5 +491,88 @@ describe("LLM Gateway & Webchat Resilience (Prod Incident 2026-12-10)", () => {
       expect(result.model).toBe("gemini-3.5-flash-lite");
       expect(result.isFallback).toBe(true);
     });
+
+    it("подключает активный агрегатор tooken.club (claude-sonnet-5) при 526 у основного провайдера", async () => {
+      vi.spyOn(modelHealthService, "isModelAvailable").mockReturnValue(true);
+      platformConfigMocks.getEffectiveIntegrations.mockResolvedValue({
+        llmProviders: [
+          {
+            id: "prov-custom-noirlight",
+            name: "Свой провайдер (NoirLight)",
+            providerType: "custom",
+            baseUrl: "https://noirlight.pro/v1",
+            apiKeys: ["rimu-noirlight-key"],
+            chatModel: "qwen-plus",
+            embeddingModel: "text-embedding-3-small",
+            isActive: true,
+            isDefault: true,
+          },
+          {
+            id: "prov-openai-my1gesci",
+            name: "OpenAI",
+            providerType: "openai",
+            baseUrl: "https://tooken.club/v1",
+            apiKeys: ["tc_live_tooken_key_123456"],
+            chatModel: "claude-sonnet-5",
+            embeddingModel: "text-embedding-3-small",
+            isActive: true,
+            isDefault: false,
+          },
+        ],
+      } as never);
+
+      vi.spyOn(keyPoolManager, "acquireKeySlot")
+        .mockResolvedValueOnce({
+          keyId: "slot-nl",
+          apiKey: "rimu-noirlight-key",
+          maskedKey: "rimu••••_key",
+          provider: "custom",
+          model: "qwen-plus",
+          baseUrl: "https://noirlight.pro/v1",
+          tier: "FAST_CHEAP",
+          isFallback: false,
+          originalModel: "qwen-plus",
+          loadScore: 0,
+        })
+        .mockResolvedValueOnce({
+          keyId: "slot-tooken",
+          apiKey: "tc_live_tooken_key_123456",
+          maskedKey: "tc_l••••3456",
+          provider: "anthropic",
+          model: "claude-sonnet-5",
+          baseUrl: "https://tooken.club/v1",
+          tier: "REASONING_HEAVY",
+          isFallback: true,
+          originalModel: "qwen-plus",
+          loadScore: 0,
+        });
+
+      const mockFetch = vi
+        .fn()
+        .mockResolvedValueOnce(new Response("error code: 526", { status: 526 }))
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              choices: [{ message: { content: "Ответ Tooken" } }],
+              usage: { prompt_tokens: 12, completion_tokens: 6 },
+              model: "claude-sonnet-5",
+            }),
+            { status: 200 },
+          ),
+        );
+      globalThis.fetch = mockFetch as unknown as typeof fetch;
+
+      const router = new SmartModelRouter(keyPoolManager, modelTierRouter, redisLuaLimiter);
+      const result = await router.execute({
+        model: "qwen-plus",
+        messages: [{ role: "user", content: "Привет" }],
+      });
+
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      expect(mockFetch.mock.calls[1]?.[0]).toBe("https://tooken.club/v1/chat/completions");
+      expect(result.model).toBe("claude-sonnet-5");
+      expect(result.content).toBe("Ответ Tooken");
+      expect(result.isFallback).toBe(true);
+    });
   });
 });

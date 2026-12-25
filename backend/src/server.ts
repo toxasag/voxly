@@ -11,6 +11,7 @@ import { scheduleTaskReminders } from "./modules/crm/tasks/task-reminders.servic
 import { scheduleDealMaintenance } from "./modules/crm/deals/deal-maintenance.service.js";
 import { scheduleModuleDataPurgeMaintenance } from "./modules/marketplace/module-data-purge-maintenance.service.js";
 import { scheduleInvoiceReminders } from "./modules/finance/invoice-reminders.service.js";
+import { scheduleAutoMessagesRetention } from "./modules/crm/deals/auto-messages-retention.service.js";
 import { initBackgroundWorker, shutdownWorker } from "./worker.js";
 import { TelegramTransportService } from "./modules/channels/telegram-transport.service.js";
 import { registerOutboundSender } from "./modules/channels/outbound-registry.js";
@@ -150,6 +151,7 @@ async function main(): Promise<void> {
   const stopDealMaintenance = scheduleDealMaintenance(app.log);
   const stopModuleDataPurgeMaintenance = scheduleModuleDataPurgeMaintenance(app.log);
   const stopInvoiceReminders = scheduleInvoiceReminders(app.log);
+  const stopAutoMessagesRetention = scheduleAutoMessagesRetention(app.log);
 
   // Транспорт входящих сообщений Telegram (M7.5.16).
   //
@@ -240,6 +242,7 @@ async function main(): Promise<void> {
       stopDealMaintenance();
       stopModuleDataPurgeMaintenance();
       stopInvoiceReminders();
+      stopAutoMessagesRetention();
       await shutdownWorker();
       stopTransport();
       unregisterMaxOutbound();

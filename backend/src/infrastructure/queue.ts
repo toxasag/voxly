@@ -20,6 +20,7 @@ export type QueueName =
   | "ai-usage"
   | "timeline-sync"
   | "broadcasts"
+  | "auto-messages"
   | "task-reminders"
   | "notifications"
   | "invoice_reminders"
@@ -172,11 +173,13 @@ export class QueueManager {
     data: T;
     maxAttempts?: number;
     backoffMs?: number;
+    delayMs?: number;
   }): Promise<QueueJob<T>> {
     requireDurableQueue("queue-manager");
 
     const maxAttempts = params.maxAttempts ?? 5;
     const backoffMs = params.backoffMs ?? 1000;
+    const delayMs = params.delayMs && params.delayMs > 0 ? Math.floor(params.delayMs) : undefined;
     const createdAt = new Date().toISOString();
 
     const bullQueue = this.getOrCreateBullQueue(params.queue);
@@ -195,6 +198,7 @@ export class QueueManager {
         {
           attempts: maxAttempts,
           backoff: { type: "exponential", delay: backoffMs },
+          delay: delayMs,
           removeOnComplete: REMOVE_ON_COMPLETE,
           removeOnFail: REMOVE_ON_FAIL,
         },
@@ -225,7 +229,18 @@ export class QueueManager {
       createdAt,
     };
 
-    this.inMemoryQueue.push(job as QueueJob);
+    if (delayMs !== undefined) {
+      const timer = setTimeout(() => {
+        this.retryTimers.delete(timer);
+        if (!this.isShuttingDown) {
+          this.inMemoryQueue.push(job as QueueJob);
+        }
+      }, delayMs);
+      timer.unref();
+      this.retryTimers.add(timer);
+    } else {
+      this.inMemoryQueue.push(job as QueueJob);
+    }
     return job;
   }
 

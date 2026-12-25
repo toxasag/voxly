@@ -54,6 +54,7 @@ const ENTITY_ICONS: Record<string, string> = {
   "/dashboard": "text-neutral-600",
   "/inbox": "text-violet-600",
   "/marketing/stories": "text-pink-500",
+  "/marketing/auto-messages": "text-[#4a38f5]",
   "/marketing/funnels": "text-[#4a38f5]",
   "/modules/ai-bots": "text-indigo-600",
   "/repairs": "text-cyan-600",

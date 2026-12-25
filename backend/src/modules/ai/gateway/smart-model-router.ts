@@ -174,9 +174,24 @@ export class SmartModelRouter {
       .filter((m) => m.length > 0 && m !== normalizedRequested);
     const defaultChain = this.tierRouter.getFallbackChain(normalizedRequested, options.tierHint);
 
+    // Подключаем настроенные активные провайдеры из БД (например, tooken.club / claude-sonnet-5)
+    // как резервный мульти-провайдерный каскад при сбоях 526/503/timeout у основного провайдера.
+    const activeProviderModels: string[] = [];
+    try {
+      const integrations = await platformConfigService.getEffectiveIntegrations();
+      for (const prov of integrations.llmProviders) {
+        if (!prov.isActive || !prov.apiKeys || prov.apiKeys.length === 0) continue;
+        const m = prov.chatModel ? this.tierRouter.normalizeModelId(prov.chatModel) : "";
+        if (m && m !== normalizedRequested && !activeProviderModels.includes(m)) {
+          activeProviderModels.push(m);
+        }
+      }
+    } catch {}
+
     const candidateModels = Array.from(new Set([
       normalizedRequested,
       ...customFallbacks,
+      ...activeProviderModels,
       ...defaultChain,
     ]));
 
@@ -552,9 +567,24 @@ export class SmartModelRouter {
       .filter((m) => m.length > 0 && m !== normalizedRequested);
     const defaultChain = this.tierRouter.getFallbackChain(normalizedRequested, options.tierHint);
 
+    // Подключаем настроенные активные провайдеры из БД (например, tooken.club / claude-sonnet-5)
+    // как резервный мульти-провайдерный каскад при сбоях 526/503/timeout у основного провайдера.
+    const activeProviderModels: string[] = [];
+    try {
+      const integrations = await platformConfigService.getEffectiveIntegrations();
+      for (const prov of integrations.llmProviders) {
+        if (!prov.isActive || !prov.apiKeys || prov.apiKeys.length === 0) continue;
+        const m = prov.chatModel ? this.tierRouter.normalizeModelId(prov.chatModel) : "";
+        if (m && m !== normalizedRequested && !activeProviderModels.includes(m)) {
+          activeProviderModels.push(m);
+        }
+      }
+    } catch {}
+
     const candidateModels = Array.from(new Set([
       normalizedRequested,
       ...customFallbacks,
+      ...activeProviderModels,
       ...defaultChain,
     ]));
 

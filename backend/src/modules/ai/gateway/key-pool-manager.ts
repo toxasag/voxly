@@ -39,12 +39,35 @@ export class KeyPoolManager {
     // 1. Читаем из платформенной конфигурации в БД
     try {
       const integrations = await platformConfigService.getEffectiveIntegrations();
+      const isAggregatorGateway = (p: { providerType: string; baseUrl?: string }): boolean =>
+        Boolean(
+          p.baseUrl &&
+            ((p.providerType === "openai" && !p.baseUrl.includes("api.openai.com")) ||
+              (p.providerType === "openrouter" && p.baseUrl.includes("openrouter.ai"))),
+        );
+
       const matchedProviders = integrations.llmProviders.filter((p) => {
         if (!p.isActive || !p.apiKeys || p.apiKeys.length === 0) return false;
-        if (provider === "gemini") return p.providerType === "gemini" || p.id.includes("gemini") || (p.baseUrl && p.baseUrl.includes("googleapis.com"));
+        if (provider === "gemini") {
+          return (
+            p.providerType === "gemini" ||
+            p.id.includes("gemini") ||
+            (p.baseUrl && p.baseUrl.includes("googleapis.com")) ||
+            isAggregatorGateway(p)
+          );
+        }
         if (provider === "openai") return p.providerType === "openai" || p.id.includes("openai") || (p.baseUrl && p.baseUrl.includes("openai.com"));
-        if (provider === "deepseek") return p.providerType === "deepseek" || p.id.includes("deepseek") || (p.baseUrl && p.baseUrl.includes("deepseek.com"));
-        if (provider === "anthropic") return p.providerType === "custom" && p.baseUrl.includes("anthropic");
+        if (provider === "deepseek") {
+          return (
+            p.providerType === "deepseek" ||
+            p.id.includes("deepseek") ||
+            (p.baseUrl && p.baseUrl.includes("deepseek.com")) ||
+            isAggregatorGateway(p)
+          );
+        }
+        if (provider === "anthropic") {
+          return (p.providerType === "custom" && p.baseUrl.includes("anthropic")) || isAggregatorGateway(p);
+        }
         if (provider === "openrouter") return p.providerType === "openrouter" || p.id.includes("openrouter") || (p.baseUrl && p.baseUrl.includes("openrouter.ai"));
         if (provider === "custom") return p.providerType === "custom" || p.id.includes("custom") || (p.baseUrl && p.baseUrl.includes("noirlight"));
         return p.providerType === provider || p.id === provider;
