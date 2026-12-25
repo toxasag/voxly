@@ -959,6 +959,7 @@ export class TelegramBotService {
       date: number;
       can_reply: boolean;
       is_enabled: boolean;
+      rights?: { can_reply?: boolean };
     };
     reason?: string;
   }> {
@@ -978,6 +979,7 @@ export class TelegramBotService {
         date: number;
         can_reply: boolean;
         is_enabled: boolean;
+        rights?: { can_reply?: boolean };
       }> | null;
       if (data?.ok && data.result) {
         return { ok: true, result: data.result };
@@ -1028,7 +1030,18 @@ export class TelegramBotService {
       credentials: {
         token?: string;
         business_connection_id?: string;
-        business_connections?: Record<string, { id: string; user_id: string; can_reply?: boolean }>;
+        business_connections?: Record<
+          string,
+          {
+            id: string;
+            user_id: string;
+            username?: string;
+            first_name?: string;
+            can_reply?: boolean;
+            is_enabled?: boolean;
+            rights?: { can_reply?: boolean };
+          }
+        >;
       } | null;
     }>(
       `SELECT credentials FROM channel_accounts
@@ -1053,8 +1066,26 @@ export class TelegramBotService {
          WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL`,
         [message.tenantId, message.dealId],
       ).catch(() => null);
-      if (dealRow?.conn_id) {
-        businessConnectionId = dealRow.conn_id;
+      if (dealRow?.conn_id && dealRow.conn_id.trim().length > 0) {
+        businessConnectionId = dealRow.conn_id.trim();
+      }
+    }
+
+    if (!businessConnectionId && message.dealId) {
+      const msgRow = await queryOne<{ conn_id: string | null }>(
+        `SELECT metadata->>'business_connection_id' AS conn_id
+         FROM deal_messages
+         WHERE tenant_id = $1
+           AND deal_id = $2
+           AND channel = 'telegram_bot'
+           AND metadata->>'business_connection_id' IS NOT NULL
+           AND metadata->>'business_connection_id' <> ''
+         ORDER BY created_at DESC
+         LIMIT 1`,
+        [message.tenantId, message.dealId],
+      ).catch(() => null);
+      if (msgRow?.conn_id && msgRow.conn_id.trim().length > 0) {
+        businessConnectionId = msgRow.conn_id.trim();
       }
     }
 
@@ -1078,7 +1109,12 @@ export class TelegramBotService {
           }),
         });
         const data = (await res.json().catch(() => null)) as TelegramApiResponse<{ message_id: number }> | null;
-        if (data?.ok) return { ok: true };
+        if (data?.ok) {
+          return {
+            ok: true,
+            ...(data.result?.message_id ? { externalMessageId: String(data.result.message_id) } : {}),
+          };
+        }
       } catch {
         // fallback to text
       }
@@ -1088,9 +1124,50 @@ export class TelegramBotService {
       business_connection_id: businessConnectionId,
     });
     if (result.ok) {
-      return { ok: true };
+      return {
+        ok: true,
+        ...(result.messageId ? { externalMessageId: String(result.messageId) } : {}),
+      };
     }
-    return { ok: false, reason: result.reason || "Ошибка отправки в Telegram" };
+
+    const rawReason = result.reason || "Ошибка отправки в Telegram";
+    if (businessConnectionId) {
+      const connMeta = account.credentials?.business_connections?.[businessConnectionId];
+      const looksLikeBizRightError =
+        connMeta?.can_reply === false ||
+        connMeta?.is_enabled === false ||
+        /BOT_ACCESS_FORBIDDEN|BUSINESS_PEER_INVALID|PEER_ID_INVALID|not enough rights|can't reply|BUSINESS_CONNECTION_INVALID/i.test(
+          rawReason,
+        );
+
+      if (looksLikeBizRightError) {
+        const live = await this.getBusinessConnection(token, businessConnectionId).catch(() => null);
+        const liveRes = live?.ok ? live.result : undefined;
+        const username = liveRes?.user?.username || connMeta?.username;
+        const firstName = liveRes?.user?.first_name || connMeta?.first_name;
+        const acctLabel = username ? `@${username}` : firstName || businessConnectionId;
+
+        if (liveRes?.is_enabled === false || (!liveRes && connMeta?.is_enabled === false)) {
+          return {
+            ok: false,
+            reason: `Telegram Business подключение ${acctLabel} отключено — включите бота в Telegram → Настройки → Telegram для бизнеса → Чат-боты`,
+          };
+        }
+
+        const liveCanReply =
+          liveRes !== undefined
+            ? liveRes.can_reply === true || liveRes.rights?.can_reply === true
+            : connMeta?.can_reply === true || connMeta?.rights?.can_reply === true;
+        if (!liveCanReply && (liveRes !== undefined || connMeta?.can_reply === false)) {
+          return {
+            ok: false,
+            reason: `У Telegram Business бота нет права отвечать от имени ${acctLabel} (can_reply = false) — включите «Отвечать на сообщения» в Telegram → Настройки → Telegram для бизнеса → Чат-боты`,
+          };
+        }
+      }
+    }
+
+    return { ok: false, reason: rawReason };
   }
 
   /**

@@ -482,6 +482,7 @@ export class DealMessagingService {
       channelAccountId: route.channelAccountId,
       recipient: route.recipient,
       text: payload.content,
+      dealId,
     };
     if (route.username !== undefined) outboundPayload.username = route.username;
     if (route.phone !== undefined) outboundPayload.phone = route.phone;
