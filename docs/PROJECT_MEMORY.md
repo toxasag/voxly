@@ -11,6 +11,20 @@
 - Внешний домен: https://getvoxly.com / https://vibecode.team-big.ru/.
 - Интеграции: Telegram bot / user api, CRM deals & contacts pipeline.
 
+## 2026-12-25: Резервная веерная доставка автосообщений (fallback fan-out) и показ ошибок в журнале
+- **Root Cause (подтверждено по прод-БД `remtoua`):**
+  1. Правило «21 день. напоминание» (`70930bbe-93ba-47df-b337-437e592af3cd`, `retention_inactive`) использует `channel_mode = 'last_active'` и `target_channels = {max, telegram, whatsapp}`. Для 4 сделок без истории `deal_messages` `ContactChannelResolver.resolveChannelsForDeal` выбрал только `max`.
+  2. 3 доставки (`Алексей`, `Сергей`, `Игорь`) упали с `Контакт не найден в MAX по номеру телефона`, 1 (`Николай`) — с `Начать диалог не получится. Возможности профиля ограничены`. `StageRulesService.processDeliveryJob` завершал задачу со статусом `failed` без веерной отправки в оставшиеся мессенджеры (WA/TG), а в `sender(...)` не передавались `username` и `phone`.
+  3. В `frontend/src/app/(dashboard)/marketing/auto-messages/page.tsx` колонка `Текст / причина` выводила `generatedText` раньше `errorMessage`, полностью скрывая причину ошибки при `status === 'failed'`.
+- **Что изменено:**
+  - `backend/src/db/migrations/0154_auto_messages_fallback_tracking.sql`, `backend/src/db/schema.sql`: `is_fallback`, `fallback_from_delivery_id`, частичный индекс `idx_auto_msg_deliveries_fallback`.
+  - `backend/src/modules/crm/deals/contact-channel-resolver.ts`: `FALLBACK_CHANNEL_PRIORITY`, общий `loadDealChannelContext` / `resolveTargetForChannel`, новый метод `resolveAllAvailableChannelsForDeal()` с проверкой реальной `webchat`-сессии и строгим учётом `auto_messages_opt_out`.
+  - `backend/src/modules/crm/deals/stage-rules.service.ts`: `triggerFallbackFanOut()` на всех 3 точках отказа канала (строго для `!is_fallback`, вне DB-транзакции, переиспользование `generated_text`, `ON CONFLICT (tenant_id, idempotency_key) DO NOTHING`), проброс `username`/`phone` в `sender(...)`, агрегаты `fallbackSentChannels`/`fallbackCount` в `listDeliveries`.
+  - `frontend/src/lib/api/use-stage-rules.ts`, `frontend/src/app/(dashboard)/marketing/auto-messages/page.tsx`: бейджи `Резерв` и `→ <каналы>` / `Резерв: N`, приоритетный показ `errorMessage` для `failed`-строк в `RecordCellShell`.
+  - Тесты: расширены `backend/src/tests/auto-messages-engine.test.ts` и `frontend/src/app/marketing-auto-messages.test.tsx`.
+- **Где ещё используется:** `ContactChannelResolver` (`stage-rules.service.ts`, тесты), `StageRulesService` (`app.ts`, `worker.ts`, `stage-rules.routes.ts`, `auto-messages-retention.service.ts`, тесты).
+- **Статус выкладки:** не деплоилось и не коммитилось (по условию задачи).
+
 ## 2026-12-14: Устранение дубля приветствия при автооткрытии виджета и мужского рода в тексте
 - **Root Cause:**
   1. В `frontend/public/widget.js` (`proactiveTimer`) при срабатывании автооткрытия проверялось только `lastMsg.text !== proMsg`. Поскольку в `initSession` уже рендерилось `data.greeting`, через 10 секунд в чат добавлялось второе приветствие `data.proactiveMessage`.

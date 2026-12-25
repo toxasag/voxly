@@ -108,6 +108,10 @@ export interface AutoMessageDeliveryDTO {
   status: AutoMessageDeliveryStatus;
   skipReason: string | null;
   errorMessage: string | null;
+  isFallback: boolean;
+  fallbackFromDeliveryId: string | null;
+  fallbackSentChannels: string[];
+  fallbackCount: number;
   scheduledFor: string;
   sentAt: string | null;
   createdAt: string;
@@ -190,6 +194,10 @@ interface DeliveryRow {
   status: AutoMessageDeliveryStatus;
   skip_reason: string | null;
   error_message: string | null;
+  is_fallback?: boolean | null;
+  fallback_from_delivery_id?: string | null;
+  fallback_sent_channels?: string[] | null;
+  fallback_count?: number | string | null;
   scheduled_for: Date | string;
   sent_at: Date | string | null;
   created_at: Date | string;
@@ -332,6 +340,12 @@ function toDeliveryDTO(row: DeliveryRow): AutoMessageDeliveryDTO {
     status: row.status,
     skipReason: row.skip_reason,
     errorMessage: row.error_message,
+    isFallback: Boolean(row.is_fallback),
+    fallbackFromDeliveryId: row.fallback_from_delivery_id ?? null,
+    fallbackSentChannels: Array.isArray(row.fallback_sent_channels)
+      ? row.fallback_sent_channels
+      : [],
+    fallbackCount: Number(row.fallback_count ?? 0),
     scheduledFor: toIso(row.scheduled_for) ?? new Date().toISOString(),
     sentAt: toIso(row.sent_at),
     createdAt: toIso(row.created_at) ?? new Date().toISOString(),
@@ -660,7 +674,19 @@ export class StageRulesService {
               c.phone AS contact_phone,
               c.telegram_username AS contact_telegram_username,
               c.email AS contact_email,
-              c.auto_messages_opt_out AS contact_auto_messages_opt_out
+              c.auto_messages_opt_out AS contact_auto_messages_opt_out,
+              COALESCE(
+                (SELECT array_agg(DISTINCT fb.channel ORDER BY fb.channel)
+                 FROM auto_message_deliveries fb
+                 WHERE fb.tenant_id = ad.tenant_id
+                   AND fb.fallback_from_delivery_id = ad.id
+                   AND fb.status = 'sent'),
+                ARRAY[]::text[]
+              ) AS fallback_sent_channels,
+              (SELECT count(*)::int
+               FROM auto_message_deliveries fb
+               WHERE fb.tenant_id = ad.tenant_id
+                 AND fb.fallback_from_delivery_id = ad.id) AS fallback_count
        FROM auto_message_deliveries ad
        LEFT JOIN mailing_stage_rules r ON r.id = ad.rule_id AND r.tenant_id = ad.tenant_id
        LEFT JOIN deals d ON d.id = ad.deal_id AND d.tenant_id = ad.tenant_id
@@ -1100,6 +1126,163 @@ export class StageRulesService {
   }
 
   /**
+   * Резервная веерная отправка при сбое первичного канала.
+   * Запускается строго один раз (только для первичной доставки с is_fallback = false),
+   * исключает уже использованные/успешные каналы того же запуска и уважает opt-out контакта.
+   */
+  private async triggerFallbackFanOut(input: {
+    tenantId: string;
+    failedDelivery: DeliveryRow;
+    rule: StageRuleDTO;
+    contactId: string | null;
+    generatedText: string;
+    generationSource: "template" | "ai" | "ai_fallback_template";
+    aiModel: string | null;
+  }): Promise<number> {
+    const {
+      tenantId,
+      failedDelivery,
+      rule,
+      contactId,
+      generatedText,
+      generationSource,
+      aiModel,
+    } = input;
+
+    if (Boolean(failedDelivery.is_fallback)) {
+      return 0;
+    }
+
+    const retentionCycleMatch = /^retention:[^:]+:[^:]+:[^:]+:(\d+)$/.exec(
+      failedDelivery.idempotency_key,
+    );
+    const retentionCycle = retentionCycleMatch ? retentionCycleMatch[1] : null;
+
+    const existingChannelsRows =
+      failedDelivery.trigger_type === "retention_inactive" && retentionCycle
+        ? await query<{ channel: string }>(
+            `SELECT DISTINCT channel
+             FROM auto_message_deliveries
+             WHERE tenant_id = $1
+               AND rule_id = $2
+               AND deal_id = $3
+               AND status IN ('sent', 'scheduled', 'processing', 'failed')
+               AND (
+                 fallback_from_delivery_id = $4
+                 OR idempotency_key LIKE $5
+               )`,
+            [
+              tenantId,
+              failedDelivery.rule_id,
+              failedDelivery.deal_id,
+              failedDelivery.id,
+              `retention:${rule.id}:${failedDelivery.deal_id}:%:${retentionCycle}`,
+            ],
+          )
+        : failedDelivery.trigger_type === "stage_change"
+          ? await query<{ channel: string }>(
+              `SELECT DISTINCT channel
+               FROM auto_message_deliveries
+               WHERE tenant_id = $1
+                 AND rule_id = $2
+                 AND deal_id = $3
+                 AND status IN ('sent', 'scheduled', 'processing', 'failed')
+                 AND (
+                   fallback_from_delivery_id = $4
+                   OR idempotency_key LIKE $5
+                 )`,
+              [
+                tenantId,
+                failedDelivery.rule_id,
+                failedDelivery.deal_id,
+                failedDelivery.id,
+                `stage:${rule.id}:${failedDelivery.deal_id}:%`,
+              ],
+            )
+          : await query<{ channel: string }>(
+              `SELECT DISTINCT channel
+               FROM auto_message_deliveries
+               WHERE tenant_id = $1
+                 AND rule_id = $2
+                 AND deal_id = $3
+                 AND status IN ('sent', 'scheduled', 'processing', 'failed')
+                 AND fallback_from_delivery_id = $4`,
+              [tenantId, failedDelivery.rule_id, failedDelivery.deal_id, failedDelivery.id],
+            );
+
+    const excludeChannels = new Set<string>([
+      failedDelivery.channel.trim().toLowerCase(),
+      ...existingChannelsRows.map((row) => row.channel.trim().toLowerCase()),
+    ]);
+
+    const resolved = await this.channelResolver.resolveAllAvailableChannelsForDeal({
+      tenantId,
+      dealId: failedDelivery.deal_id,
+      excludeChannels: Array.from(excludeChannels),
+      channelAccountOverrides: rule.channelAccountOverrides,
+      legacyChannelAccountId: rule.channelAccountId,
+    });
+
+    if (resolved.contactBlocked) {
+      return 0;
+    }
+
+    const availableTargets = resolved.targets.filter((t) => t.available);
+    if (availableTargets.length === 0) {
+      return 0;
+    }
+
+    let queued = 0;
+    for (let idx = 0; idx < availableTargets.length; idx++) {
+      const target = availableTargets[idx]!;
+      const idempotencyKey =
+        failedDelivery.trigger_type === "stage_change"
+          ? `stage:${rule.id}:${failedDelivery.deal_id}:${target.channel}`
+          : failedDelivery.trigger_type === "retention_inactive" && retentionCycle
+            ? `retention:${rule.id}:${failedDelivery.deal_id}:${target.channel}:${retentionCycle}`
+            : `fallback:${failedDelivery.id}:${target.channel}`;
+
+      const inserted = await queryOne<{ id: string }>(
+        `INSERT INTO auto_message_deliveries
+           (tenant_id, rule_id, deal_id, contact_id, trigger_type, idempotency_key,
+            channel, channel_account_id, recipient, generated_text, generation_source,
+            ai_model, is_fallback, fallback_from_delivery_id, status, scheduled_for)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, true, $13, 'scheduled', now())
+         ON CONFLICT (tenant_id, idempotency_key) DO NOTHING
+         RETURNING id`,
+        [
+          tenantId,
+          rule.id,
+          failedDelivery.deal_id,
+          contactId,
+          failedDelivery.trigger_type,
+          idempotencyKey,
+          target.channel,
+          target.channelAccountId,
+          target.recipient,
+          generatedText,
+          generationSource,
+          aiModel,
+          failedDelivery.id,
+        ],
+      );
+
+      if (!inserted) continue;
+      queued += 1;
+
+      await queueManager.enqueue<{ tenantId: string; deliveryId: string }>({
+        queue: "auto-messages",
+        tenantId,
+        name: "deliver-auto-message",
+        data: { tenantId, deliveryId: inserted.id },
+        delayMs: idx > 0 ? idx * 2000 : undefined,
+      });
+    }
+
+    return queued;
+  }
+
+  /**
    * Исполнение одной запланированной доставки из очереди auto-messages.
    * Гарантирует идемпотентность, проверку актуальности сделки/правила,
    * rate-limit аккаунта и не ставит AI-автопилот сделки на паузу.
@@ -1107,7 +1290,7 @@ export class StageRulesService {
   async processDeliveryJob(input: {
     tenantId: string;
     deliveryId: string;
-  }): Promise<{ status: AutoMessageDeliveryStatus; reason?: string }> {
+  }): Promise<{ status: AutoMessageDeliveryStatus; reason?: string; fallbackQueued?: number }> {
     const delivery = await queryOne<DeliveryRow>(
       `UPDATE auto_message_deliveries
        SET status = 'processing', updated_at = now()
@@ -1163,9 +1346,12 @@ export class StageRulesService {
       is_personal: boolean | null;
       suppress_deal_creation: boolean | null;
       auto_messages_opt_out?: boolean | null;
+      telegram_username?: string | null;
+      contact_phone?: string | null;
     }>(
       `SELECT d.id, d.stage_id, d.contact_id, d.closed_at,
-              c.is_personal, c.suppress_deal_creation, c.auto_messages_opt_out
+              c.is_personal, c.suppress_deal_creation, c.auto_messages_opt_out,
+              c.telegram_username, c.phone AS contact_phone
        FROM deals d
        LEFT JOIN contacts c
          ON c.id = d.contact_id AND c.tenant_id = d.tenant_id AND c.deleted_at IS NULL
@@ -1249,89 +1435,116 @@ export class StageRulesService {
     // 6. Проверяем транспорт канала
     const sender = resolveOutboundSender(delivery.channel);
     if (!sender) {
-      return markTerminal(
-        "failed",
-        `Канал ${delivery.channel} не отправляет сообщения: подключение не активно`,
-      );
+      const reason = `Канал ${delivery.channel} не отправляет сообщения: подключение не активно`;
+      await markTerminal("failed", reason);
+      let fallbackQueued = 0;
+      try {
+        fallbackQueued = await this.triggerFallbackFanOut({
+          tenantId: input.tenantId,
+          failedDelivery: delivery,
+          rule,
+          contactId: dealCheck.contact_id,
+          generatedText: delivery.generated_text || "",
+          generationSource: delivery.generation_source ?? "template",
+          aiModel: delivery.ai_model ?? null,
+        });
+      } catch {
+        // Ошибка постановки fallback не должна скрывать статус первичной доставки
+      }
+      return { status: "failed", reason, fallbackQueued };
     }
 
     if (!delivery.channel_account_id || !delivery.recipient) {
       return markTerminal("skipped", "missing_channel_account_or_recipient");
     }
 
-    // 7. Генерация текста (переиспользуем уже сгенерированный текст для других каналов той же пары rule+deal)
+    // 7. Генерация текста (сначала переиспользуем предзаполненный текст fallback-доставки,
+    //    затем соседнюю доставку той же пары rule+deal, иначе вызываем генератор)
     let generatedText = "";
     let generationSource: "template" | "ai" | "ai_fallback_template" = "template";
     let aiModel: string | null = null;
 
-    const sibling = await queryOne<{
-      generated_text: string;
-      generation_source: "template" | "ai" | "ai_fallback_template";
-      ai_model: string | null;
-    }>(
-      `SELECT generated_text, generation_source, ai_model
-       FROM auto_message_deliveries
-       WHERE tenant_id = $1
-         AND rule_id = $2
-         AND deal_id = $3
-         AND id <> $4
-         AND generated_text <> ''
-         AND created_at > now() - INTERVAL '1 hour'
-       ORDER BY created_at DESC
-       LIMIT 1`,
-      [input.tenantId, delivery.rule_id, delivery.deal_id, delivery.id],
-    );
-
-    if (sibling && sibling.generated_text.trim().length > 0) {
+    if (delivery.generated_text && delivery.generated_text.trim().length > 0) {
       const normalizedChannel = normalizeChannelType(delivery.channel);
       const refined = await this.refiner.refineMessage({
-        originalMessage: sibling.generated_text,
+        originalMessage: delivery.generated_text,
         channelLimit: getChannelLimit(normalizedChannel),
         channelType: normalizedChannel,
         tenantId: input.tenantId,
       });
       generatedText = refined.refinedMessage;
-      generationSource = sibling.generation_source;
-      aiModel = sibling.ai_model;
+      generationSource = delivery.generation_source ?? "template";
+      aiModel = delivery.ai_model ?? null;
     } else {
-      const context = await this.contextService.buildContext(
-        input.tenantId,
-        delivery.deal_id,
-        rule.contextDepth,
+      const sibling = await queryOne<{
+        generated_text: string;
+        generation_source: "template" | "ai" | "ai_fallback_template";
+        ai_model: string | null;
+      }>(
+        `SELECT generated_text, generation_source, ai_model
+         FROM auto_message_deliveries
+         WHERE tenant_id = $1
+           AND rule_id = $2
+           AND deal_id = $3
+           AND id <> $4
+           AND generated_text <> ''
+           AND created_at > now() - INTERVAL '1 hour'
+         ORDER BY created_at DESC
+         LIMIT 1`,
+        [input.tenantId, delivery.rule_id, delivery.deal_id, delivery.id],
       );
-      if (!context) {
-        return markTerminal("cancelled", "deal_deleted");
-      }
 
-      try {
-        const result = await this.generator.generate({
+      if (sibling && sibling.generated_text.trim().length > 0) {
+        const normalizedChannel = normalizeChannelType(delivery.channel);
+        const refined = await this.refiner.refineMessage({
+          originalMessage: sibling.generated_text,
+          channelLimit: getChannelLimit(normalizedChannel),
+          channelType: normalizedChannel,
           tenantId: input.tenantId,
-          rule: {
-            id: rule.id,
-            name: rule.name,
-            triggerType: rule.triggerType,
-            generationMode: rule.generationMode,
-            templateText: rule.templateText,
-            aiPromptFormat: rule.aiPromptFormat,
-            externalLinkUrl: rule.externalLinkUrl,
-            externalLinkLabel: rule.externalLinkLabel,
-            languageMode: rule.languageMode,
-          },
-          context,
-          channelType: delivery.channel,
-          dryRun: false,
         });
-        generatedText = result.text;
-        generationSource = result.source;
-        aiModel = result.model;
-      } catch (err) {
-        const message =
-          err instanceof AutoMessageGenerationError
-            ? `${err.code}: ${err.message}`
-            : err instanceof Error
-              ? err.message
-              : "Ошибка генерации текста";
-        return markTerminal("failed", message, message);
+        generatedText = refined.refinedMessage;
+        generationSource = sibling.generation_source;
+        aiModel = sibling.ai_model;
+      } else {
+        const context = await this.contextService.buildContext(
+          input.tenantId,
+          delivery.deal_id,
+          rule.contextDepth,
+        );
+        if (!context) {
+          return markTerminal("cancelled", "deal_deleted");
+        }
+
+        try {
+          const result = await this.generator.generate({
+            tenantId: input.tenantId,
+            rule: {
+              id: rule.id,
+              name: rule.name,
+              triggerType: rule.triggerType,
+              generationMode: rule.generationMode,
+              templateText: rule.templateText,
+              aiPromptFormat: rule.aiPromptFormat,
+              externalLinkUrl: rule.externalLinkUrl,
+              externalLinkLabel: rule.externalLinkLabel,
+              languageMode: rule.languageMode,
+            },
+            context,
+            channelType: delivery.channel,
+            dryRun: false,
+          });
+          generatedText = result.text;
+          generationSource = result.source;
+          aiModel = result.model;
+        } catch (err) {
+          const message =
+            err instanceof AutoMessageGenerationError
+              ? `${err.code}: ${err.message}`
+              : err instanceof Error
+                ? err.message
+                : "Ошибка генерации текста";
+          return markTerminal("failed", message, message);
+        }
       }
     }
 
@@ -1373,6 +1586,8 @@ export class StageRulesService {
         channelAccountId: delivery.channel_account_id,
         recipient: delivery.recipient,
         text: generatedText,
+        username: dealCheck.telegram_username ?? undefined,
+        phone: dealCheck.contact_phone ?? undefined,
         attachment: rule.mediaUrl ?? undefined,
         attachmentType: rule.mediaType ?? undefined,
         dealId: delivery.deal_id,
@@ -1448,7 +1663,22 @@ export class StageRulesService {
         ],
       );
 
-      return { status: "failed", reason: sendResult.reason };
+      let fallbackQueued = 0;
+      try {
+        fallbackQueued = await this.triggerFallbackFanOut({
+          tenantId: input.tenantId,
+          failedDelivery: delivery,
+          rule,
+          contactId: dealCheck.contact_id,
+          generatedText,
+          generationSource,
+          aiModel,
+        });
+      } catch {
+        // Ошибка постановки fallback не должна скрывать статус первичной доставки
+      }
+
+      return { status: "failed", reason: sendResult.reason, fallbackQueued };
     } catch (err) {
       const reason = err instanceof Error ? err.message : "Неизвестная ошибка транспорта канала";
       if (dealMessageId) {
@@ -1481,7 +1711,22 @@ export class StageRulesService {
         ],
       );
 
-      return { status: "failed", reason };
+      let fallbackQueued = 0;
+      try {
+        fallbackQueued = await this.triggerFallbackFanOut({
+          tenantId: input.tenantId,
+          failedDelivery: delivery,
+          rule,
+          contactId: dealCheck.contact_id,
+          generatedText,
+          generationSource,
+          aiModel,
+        });
+      } catch {
+        // Ошибка постановки fallback не должна скрывать статус первичной доставки
+      }
+
+      return { status: "failed", reason, fallbackQueued };
     }
   }
 }

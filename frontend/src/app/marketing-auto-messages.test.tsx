@@ -72,9 +72,43 @@ const MOCK_DELIVERY: AutoMessageDeliveryDTO = {
   status: "sent",
   skipReason: null,
   errorMessage: null,
+  isFallback: false,
+  fallbackFromDeliveryId: null,
+  fallbackSentChannels: [],
+  fallbackCount: 0,
   scheduledFor: "2026-12-24T12:00:00.000Z",
   sentAt: "2026-12-24T12:01:00.000Z",
   createdAt: "2026-12-24T12:00:00.000Z",
+};
+
+const MOCK_FAILED_DELIVERY: AutoMessageDeliveryDTO = {
+  ...MOCK_DELIVERY,
+  id: "del-failed",
+  contactId: "contact-2",
+  contactName: "Алексей",
+  contactIdentifier: "+79048018499",
+  dealId: "deal-2",
+  dealTitle: "Ремонт Toua DCCN40",
+  channel: "max",
+  generatedText: "Алексей, здравствуйте! Подскажите, как работает инструмент?",
+  status: "failed",
+  errorMessage: "Контакт не найден в MAX по номеру телефона",
+  fallbackSentChannels: ["whatsapp"],
+  fallbackCount: 2,
+};
+
+const MOCK_FALLBACK_DELIVERY: AutoMessageDeliveryDTO = {
+  ...MOCK_DELIVERY,
+  id: "del-fallback",
+  contactId: "contact-2",
+  contactName: "Алексей",
+  contactIdentifier: "+79048018499",
+  dealId: "deal-2",
+  dealTitle: "Ремонт Toua DCCN40",
+  channel: "whatsapp",
+  status: "sent",
+  isFallback: true,
+  fallbackFromDeliveryId: "del-failed",
 };
 
 vi.mock("@/lib/auth/use-auth", () => ({
@@ -110,7 +144,7 @@ vi.mock("@/lib/api/use-stage-rules", () => ({
     isPending: false,
   }),
   useAutoMessageDeliveries: () => ({
-    data: { items: [MOCK_DELIVERY], total: 1 },
+    data: { items: [MOCK_DELIVERY, MOCK_FAILED_DELIVERY, MOCK_FALLBACK_DELIVERY], total: 3 },
     isLoading: false,
   }),
 }));
@@ -157,11 +191,17 @@ describe("MarketingAutoMessagesPage table cell spacing", () => {
     expect(screen.getByText("15 дн.")).toBeDefined();
 
     const cellWrappers = container.querySelectorAll(".group\\/cell");
-    expect(cellWrappers.length).toBe(9);
+    expect(cellWrappers.length).toBe(27);
     for (const wrapper of cellWrappers) {
       expect(wrapper.className).toContain("px-1");
       expect(wrapper.firstElementChild?.className).toContain("px-1.5");
     }
+
+    expect(
+      screen.getByText("Контакт не найден в MAX по номеру телефона"),
+    ).toBeDefined();
+    expect(screen.getByText("→ whatsapp")).toBeDefined();
+    expect(screen.getByText("Резерв")).toBeDefined();
 
     const optOutSwitch = screen.getByRole("switch", { name: /Не писать контакту Максим/i });
     fireEvent.click(optOutSwitch);

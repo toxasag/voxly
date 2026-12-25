@@ -117,6 +117,10 @@ export interface AutoMessageDeliveryDTO {
   status: AutoMessageDeliveryStatus;
   skipReason: string | null;
   errorMessage: string | null;
+  isFallback?: boolean;
+  fallbackFromDeliveryId?: string | null;
+  fallbackSentChannels?: string[];
+  fallbackCount?: number;
   scheduledFor: string;
   sentAt: string | null;
   createdAt: string;

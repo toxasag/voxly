@@ -408,25 +408,63 @@ export default function MarketingAutoMessagesPage() {
       {
         id: "channel",
         header: "Канал",
-        width: 96,
+        width: 145,
         render: (d) => (
           <RecordCellShell>
-            <span className="text-xs uppercase text-[#333333]">{d.channel}</span>
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span className="truncate text-xs uppercase text-[#333333]">{d.channel}</span>
+              {d.isFallback && (
+                <span
+                  className="inline-flex shrink-0"
+                  title="Отправлено как резервный канал после ошибки первичной доставки"
+                >
+                  <TagPill color="amber" className="shrink-0">
+                    Резерв
+                  </TagPill>
+                </span>
+              )}
+            </div>
           </RecordCellShell>
         ),
       },
       {
         id: "status",
         header: "Статус",
-        width: 126,
+        width: 175,
         render: (d) => {
           const meta = STATUS_META[d.status] ?? {
             label: d.status,
             color: "slate" as TagColor,
           };
+          const fallbackSent = d.fallbackSentChannels ?? [];
+          const fallbackTotal = d.fallbackCount ?? 0;
           return (
             <RecordCellShell>
-              <TagPill color={meta.color}>{meta.label}</TagPill>
+              <div className="flex min-w-0 items-center gap-1.5">
+                <TagPill color={meta.color} className="shrink-0">
+                  {meta.label}
+                </TagPill>
+                {d.status === "failed" && fallbackSent.length > 0 && (
+                  <span
+                    className="inline-flex shrink-0"
+                    title="Доставлено через резервные каналы"
+                  >
+                    <TagPill color="emerald" className="shrink-0 uppercase">
+                      {`→ ${fallbackSent.join(", ")}`}
+                    </TagPill>
+                  </span>
+                )}
+                {d.status === "failed" && fallbackSent.length === 0 && fallbackTotal > 0 && (
+                  <span
+                    className="inline-flex shrink-0"
+                    title="Запущены резервные каналы доставки"
+                  >
+                    <TagPill color="sky" className="shrink-0">
+                      {`Резерв: ${fallbackTotal}`}
+                    </TagPill>
+                  </span>
+                )}
+              </div>
             </RecordCellShell>
           );
         },
@@ -434,10 +472,29 @@ export default function MarketingAutoMessagesPage() {
       {
         id: "text",
         header: "Текст / причина",
-        width: 280,
+        width: 300,
         render: (d) => {
+          const skipLabel = formatSkipReason(d.skipReason);
+          if (d.status === "failed" && d.errorMessage) {
+            const titleText = d.generatedText
+              ? `Ошибка: ${d.errorMessage}\n\nТекст: ${d.generatedText}`
+              : `Ошибка: ${d.errorMessage}`;
+            return (
+              <RecordCellShell>
+                <span
+                  className="truncate text-xs font-medium text-rose-600"
+                  title={titleText}
+                >
+                  {d.errorMessage}
+                </span>
+              </RecordCellShell>
+            );
+          }
+
           const textValue =
-            d.generatedText || formatSkipReason(d.skipReason) || d.errorMessage || "—";
+            (d.status === "skipped" || d.status === "cancelled") && skipLabel
+              ? skipLabel
+              : d.generatedText || skipLabel || d.errorMessage || "—";
           return (
             <RecordCellShell>
               <span

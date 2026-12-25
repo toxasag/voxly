@@ -1514,6 +1514,8 @@ CREATE TABLE IF NOT EXISTS auto_message_deliveries (
     CHECK (status IN ('scheduled', 'processing', 'sent', 'skipped', 'failed', 'cancelled')),
   skip_reason TEXT,
   error_message TEXT,
+  is_fallback BOOLEAN NOT NULL DEFAULT false,
+  fallback_from_delivery_id UUID REFERENCES auto_message_deliveries(id) ON DELETE SET NULL,
   scheduled_for TIMESTAMPTZ NOT NULL DEFAULT now(),
   sent_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -1527,6 +1529,9 @@ CREATE INDEX IF NOT EXISTS idx_auto_msg_deliveries_rule_created
 CREATE INDEX IF NOT EXISTS idx_auto_msg_deliveries_contact_rule
   ON auto_message_deliveries (tenant_id, contact_id, rule_id, sent_at DESC)
   WHERE status = 'sent';
+CREATE INDEX IF NOT EXISTS idx_auto_msg_deliveries_fallback
+  ON auto_message_deliveries (tenant_id, fallback_from_delivery_id)
+  WHERE fallback_from_delivery_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS ai_sales_examples (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

@@ -18,6 +18,7 @@ import {
   clearOutboundSenders,
   registerOutboundSender,
 } from "../modules/channels/outbound-registry.js";
+import { queueManager } from "../infrastructure/queue.js";
 
 function makeBaseContext(overrides?: Partial<AutoMessageContextDTO>): AutoMessageContextDTO {
   return {
@@ -608,6 +609,396 @@ describe("StageRulesService cancellation & reuse", () => {
       contactOptOut: true,
       dealClosedAt: closedTenDaysAgo,
       daysSinceClosed: 10,
+      isFallback: false,
+      fallbackFromDeliveryId: null,
+      fallbackSentChannels: [],
+      fallbackCount: 0,
     });
+  });
+});
+
+describe("ContactChannelResolver & StageRulesService fallback fan-out", () => {
+  const tenantId = "11111111-1111-1111-1111-111111111111";
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    clearOutboundSenders();
+  });
+
+  it("resolveAllAvailableChannelsForDeal возвращает оставшиеся каналы без фиктивного webchat", async () => {
+    const resolver = new ContactChannelResolver();
+    vi.spyOn(dbClient, "query").mockImplementation(async (sql: string) => {
+      if (sql.includes("FROM deals d")) {
+        return [
+          {
+            contact_id: "c-1",
+            telegram_chat_id: null,
+            telegram_username: "alex_tg",
+            whatsapp: "+79048018499",
+            phone: "+79048018499",
+            additional_phones: [],
+            socials: [],
+            custom_fields: {},
+            is_personal: false,
+            suppress_deal_creation: false,
+            auto_messages_opt_out: false,
+          },
+        ] as unknown as never;
+      }
+      if (sql.includes("FROM channel_accounts")) {
+        return [
+          { id: "acc-wa", channel: "whatsapp", label: "WA", status: "connected", credentials: {} },
+          { id: "acc-tg", channel: "telegram", label: "TG", status: "connected", credentials: {} },
+          {
+            id: "acc-max",
+            channel: "max",
+            label: "MAX",
+            status: "connected",
+            credentials: { provider: "native-ts" },
+          },
+          {
+            id: "acc-wc",
+            channel: "webchat",
+            label: "Web",
+            status: "connected",
+            credentials: {},
+          },
+        ] as unknown as never;
+      }
+      if (sql.includes("FROM deal_messages")) {
+        return [] as unknown as never;
+      }
+      return [] as unknown as never;
+    });
+
+    const res = await resolver.resolveAllAvailableChannelsForDeal({
+      tenantId,
+      dealId: "deal-1",
+      excludeChannels: ["max"],
+    });
+
+    expect(res.contactBlocked).toBe(false);
+    expect(res.targets.map((t) => t.channel)).toEqual(["whatsapp", "telegram"]);
+    expect(res.targets.every((t) => t.available)).toBe(true);
+    expect(res.targets.some((t) => t.channel === "webchat")).toBe(false);
+  });
+
+  it("resolveAllAvailableChannelsForDeal блокирует контакт с auto_messages_opt_out", async () => {
+    const resolver = new ContactChannelResolver();
+    vi.spyOn(dbClient, "query").mockResolvedValueOnce([
+      {
+        contact_id: "c-optout",
+        telegram_chat_id: "123456",
+        telegram_username: "user_optout",
+        whatsapp: "+79991112233",
+        phone: "+79991112233",
+        additional_phones: [],
+        socials: [],
+        custom_fields: {},
+        is_personal: false,
+        suppress_deal_creation: false,
+        auto_messages_opt_out: true,
+      },
+    ] as unknown as never);
+
+    const res = await resolver.resolveAllAvailableChannelsForDeal({
+      tenantId,
+      dealId: "deal-1",
+      excludeChannels: ["max"],
+    });
+
+    expect(res).toEqual({
+      contactBlocked: true,
+      blockReason: "contact_auto_messages_opt_out",
+      targets: [],
+    });
+  });
+
+  it("при ошибке первичного MAX запускает fallback в whatsapp и telegram без дублей", async () => {
+    registerOutboundSender("max", async () => ({
+      ok: false,
+      reason: "Контакт не найден в MAX по номеру телефона",
+    }));
+
+    const service = new StageRulesService();
+    const resolveFallbackSpy = vi
+      .spyOn(ContactChannelResolver.prototype, "resolveAllAvailableChannelsForDeal")
+      .mockResolvedValueOnce({
+        contactBlocked: false,
+        targets: [
+          {
+            channel: "whatsapp",
+            channelAccountId: "acc-wa",
+            recipient: "+79048018499",
+            phone: "+79048018499",
+            accountLabel: "WA",
+            available: true,
+          },
+          {
+            channel: "telegram",
+            channelAccountId: "acc-tg",
+            recipient: "alex_tg",
+            username: "alex_tg",
+            phone: "+79048018499",
+            accountLabel: "TG",
+            available: true,
+          },
+        ],
+      });
+
+    const enqueueSpy = vi.spyOn(queueManager, "enqueue").mockResolvedValue("job-1" as unknown as never);
+    const insertedPayloads: Array<{ sql: string; params: readonly unknown[] }> = [];
+
+    vi.spyOn(dbClient, "query").mockResolvedValue([] as unknown as never);
+    vi.spyOn(dbClient, "queryOne").mockImplementation(
+      async (sql: string, params?: readonly unknown[]) => {
+        if (sql.includes("status = 'processing'")) {
+          return {
+            id: "del-max",
+            tenant_id: tenantId,
+            rule_id: "rule-1",
+            deal_id: "deal-1",
+            contact_id: "c-1",
+            trigger_type: "retention_inactive",
+            idempotency_key: "retention:rule-1:deal-1:max:1",
+            channel: "max",
+            channel_account_id: "acc-max",
+            recipient: "+79048018499",
+            generated_text: "Алексей, как работает пистолет Toua?",
+            generation_source: "ai",
+            ai_model: "qwen-plus",
+            is_fallback: false,
+            status: "processing",
+          } as unknown as never;
+        }
+        if (sql.includes("FROM mailing_stage_rules")) {
+          return {
+            id: "rule-1",
+            tenant_id: tenantId,
+            stage_id: null,
+            delay_seconds: 0,
+            is_active: true,
+            channel: "max",
+            name: "21 день. напоминание",
+            trigger_type: "retention_inactive",
+            generation_mode: "ai",
+            template_text: "",
+            created_at: new Date(),
+            updated_at: new Date(),
+          } as unknown as never;
+        }
+        if (sql.includes("FROM deals d") && !sql.includes("d2")) {
+          return {
+            id: "deal-1",
+            stage_id: "stage-won",
+            contact_id: "c-1",
+            closed_at: "2026-11-01T10:00:00.000Z",
+            is_personal: false,
+            suppress_deal_creation: false,
+            auto_messages_opt_out: false,
+            telegram_username: "alex_tg",
+            contact_phone: "+79048018499",
+          } as unknown as never;
+        }
+        if (sql.includes("FROM deals d2")) {
+          return null as unknown as never;
+        }
+        if (sql.includes("INSERT INTO deal_messages")) {
+          return { id: "msg-max" } as unknown as never;
+        }
+        if (sql.includes("INSERT INTO auto_message_deliveries")) {
+          insertedPayloads.push({ sql, params: params ?? [] });
+          return { id: `fb-${insertedPayloads.length}` } as unknown as never;
+        }
+        return null as unknown as never;
+      },
+    );
+
+    const res = await service.processDeliveryJob({ tenantId, deliveryId: "del-max" });
+    expect(res).toEqual({
+      status: "failed",
+      reason: "Контакт не найден в MAX по номеру телефона",
+      fallbackQueued: 2,
+    });
+    expect(resolveFallbackSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tenantId,
+        dealId: "deal-1",
+        excludeChannels: ["max"],
+      }),
+    );
+    expect(insertedPayloads).toHaveLength(2);
+    expect(insertedPayloads[0]?.params[5]).toBe("retention:rule-1:deal-1:whatsapp:1");
+    expect(insertedPayloads[0]?.params[9]).toBe("Алексей, как работает пистолет Toua?");
+    expect(insertedPayloads[0]?.params[12]).toBe("del-max");
+    expect(insertedPayloads[1]?.params[5]).toBe("retention:rule-1:deal-1:telegram:1");
+    expect(enqueueSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("не запускает повторный fallback для уже резервной доставки (защита от рекурсии)", async () => {
+    registerOutboundSender("whatsapp", async () => ({
+      ok: false,
+      reason: "WhatsApp временно недоступен",
+    }));
+
+    const service = new StageRulesService();
+    const resolveFallbackSpy = vi.spyOn(
+      ContactChannelResolver.prototype,
+      "resolveAllAvailableChannelsForDeal",
+    );
+    const enqueueSpy = vi.spyOn(queueManager, "enqueue");
+
+    vi.spyOn(dbClient, "query").mockResolvedValue([] as unknown as never);
+    vi.spyOn(dbClient, "queryOne").mockImplementation(async (sql: string) => {
+      if (sql.includes("status = 'processing'")) {
+        return {
+          id: "del-fb-wa",
+          tenant_id: tenantId,
+          rule_id: "rule-1",
+          deal_id: "deal-1",
+          contact_id: "c-1",
+          trigger_type: "retention_inactive",
+          idempotency_key: "retention:rule-1:deal-1:whatsapp:1",
+          channel: "whatsapp",
+          channel_account_id: "acc-wa",
+          recipient: "+79048018499",
+          generated_text: "Привет!",
+          generation_source: "ai",
+          ai_model: "qwen-plus",
+          is_fallback: true,
+          fallback_from_delivery_id: "del-max",
+          status: "processing",
+        } as unknown as never;
+      }
+      if (sql.includes("FROM mailing_stage_rules")) {
+        return {
+          id: "rule-1",
+          tenant_id: tenantId,
+          stage_id: null,
+          delay_seconds: 0,
+          is_active: true,
+          channel: "max",
+          name: "21 день",
+          trigger_type: "retention_inactive",
+          generation_mode: "ai",
+          template_text: "",
+          created_at: new Date(),
+          updated_at: new Date(),
+        } as unknown as never;
+      }
+      if (sql.includes("FROM deals d") && !sql.includes("d2")) {
+        return {
+          id: "deal-1",
+          stage_id: "stage-won",
+          contact_id: "c-1",
+          closed_at: "2026-11-01T10:00:00.000Z",
+          is_personal: false,
+          suppress_deal_creation: false,
+          auto_messages_opt_out: false,
+        } as unknown as never;
+      }
+      if (sql.includes("INSERT INTO deal_messages")) {
+        return { id: "msg-wa" } as unknown as never;
+      }
+      return null as unknown as never;
+    });
+
+    const res = await service.processDeliveryJob({ tenantId, deliveryId: "del-fb-wa" });
+    expect(res).toEqual({
+      status: "failed",
+      reason: "WhatsApp временно недоступен",
+      fallbackQueued: 0,
+    });
+    expect(resolveFallbackSpy).not.toHaveBeenCalled();
+    expect(enqueueSpy).not.toHaveBeenCalled();
+  });
+
+  it("исключает уже отправленные каналы того же запуска и уважает opt-out на этапе fallback", async () => {
+    registerOutboundSender("max", async () => ({
+      ok: false,
+      reason: "Контакт не найден в MAX",
+    }));
+
+    const service = new StageRulesService();
+    const resolveFallbackSpy = vi
+      .spyOn(ContactChannelResolver.prototype, "resolveAllAvailableChannelsForDeal")
+      .mockResolvedValueOnce({
+        contactBlocked: true,
+        blockReason: "contact_auto_messages_opt_out",
+        targets: [],
+      });
+    const enqueueSpy = vi.spyOn(queueManager, "enqueue");
+
+    vi.spyOn(dbClient, "query").mockImplementation(async (sql: string) => {
+      if (sql.includes("SELECT DISTINCT channel")) {
+        return [{ channel: "whatsapp" }] as unknown as never;
+      }
+      return [] as unknown as never;
+    });
+    vi.spyOn(dbClient, "queryOne").mockImplementation(async (sql: string) => {
+      if (sql.includes("status = 'processing'")) {
+        return {
+          id: "del-max-2",
+          tenant_id: tenantId,
+          rule_id: "rule-1",
+          deal_id: "deal-1",
+          contact_id: "c-1",
+          trigger_type: "retention_inactive",
+          idempotency_key: "retention:rule-1:deal-1:max:1",
+          channel: "max",
+          channel_account_id: "acc-max",
+          recipient: "+79048018499",
+          generated_text: "Привет!",
+          generation_source: "ai",
+          ai_model: "qwen-plus",
+          is_fallback: false,
+          status: "processing",
+        } as unknown as never;
+      }
+      if (sql.includes("FROM mailing_stage_rules")) {
+        return {
+          id: "rule-1",
+          tenant_id: tenantId,
+          stage_id: null,
+          delay_seconds: 0,
+          is_active: true,
+          channel: "max",
+          name: "21 день",
+          trigger_type: "retention_inactive",
+          generation_mode: "ai",
+          template_text: "",
+          created_at: new Date(),
+          updated_at: new Date(),
+        } as unknown as never;
+      }
+      if (sql.includes("FROM deals d") && !sql.includes("d2")) {
+        return {
+          id: "deal-1",
+          stage_id: "stage-won",
+          contact_id: "c-1",
+          closed_at: "2026-11-01T10:00:00.000Z",
+          is_personal: false,
+          suppress_deal_creation: false,
+          auto_messages_opt_out: false,
+        } as unknown as never;
+      }
+      if (sql.includes("INSERT INTO deal_messages")) {
+        return { id: "msg-max-2" } as unknown as never;
+      }
+      return null as unknown as never;
+    });
+
+    const res = await service.processDeliveryJob({ tenantId, deliveryId: "del-max-2" });
+    expect(res).toEqual({
+      status: "failed",
+      reason: "Контакт не найден в MAX",
+      fallbackQueued: 0,
+    });
+    expect(resolveFallbackSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        excludeChannels: expect.arrayContaining(["max", "whatsapp"]),
+      }),
+    );
+    expect(enqueueSpy).not.toHaveBeenCalled();
   });
 });
