@@ -260,6 +260,11 @@ describe("identity-resolution - resolveContactIdentity Matrix", () => {
     ].join("\n");
 
     expect(extractNameFromText(text)).toBeNull();
+    expect(
+      extractNameFromText(
+        "Реквизиты счета\nИНН 263013725740\nОГРНИП 326265100175258\nС Уважением, Школьников Андрей",
+      ),
+    ).toBeNull();
 
     const res = resolveContactIdentity({
       messageText: text,
