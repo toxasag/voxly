@@ -713,7 +713,7 @@ upsert по `(tenant_id, user_id, table_id)`.
 | Метод | Путь | Назначение |
 |---|---|---|
 | `GET` | `/` | Список активных/выключенных правил (`?stageId=`, `?triggerType=stage_change\|retention_inactive`). Возвращает `sentCount` / `failedCount`. |
-| `GET` | `/deliveries` | Журнал доставок `auto_message_deliveries` (`?ruleId=`, `?status=`, `?limit=`, `?offset=`). Включает `contactId`, `contactName`, `contactPhone`, `contactIdentifier`, `contactOptOut`, `dealClosedAt`, `daysSinceClosed`. |
+| `GET` | `/deliveries` | Журнал доставок `auto_message_deliveries` (`?ruleId=`, `?status=`, `?limit=`, `?offset=`). Включает `contactId`, `contactName`, `contactPhone`, `contactIdentifier`, `contactOptOut`, `dealClosedAt`, `daysSinceClosed`, `isFallback`, `fallbackFromDeliveryId`, `fallbackSentChannels`, `fallbackCount`. При ошибке первичного канала движок автоматически ставит в очередь резервные доставки (`isFallback: true`) во все оставшиеся доступные мессенджеры контакта с учётом `auto_messages_opt_out` и без рекурсии. |
 | `PATCH` | `/contacts/:contactId/opt-out` | Переключение запрета автосообщений для контакта (`{ optOut: boolean }`). При `optOut: true` отменяет запланированные (`scheduled`) доставки. |
 | `POST` | `/preview` | Dry-run предпросмотр на реальной сделке (`{ ruleId?, draftRule?, dealId }`): возвращает найденные каналы/адресатов, сводку контекста, сгенерированный текст и источник (`template \| ai \| ai_fallback_template`). |
 | `GET` | `/:id` | Одно правило по ID. |

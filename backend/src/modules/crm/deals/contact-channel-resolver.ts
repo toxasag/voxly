@@ -21,6 +21,18 @@ export const MESSENGER_CHANNELS = [
   "max",
 ] as const;
 
+/**
+ * Приоритетный порядок резервной веерной отправки при сбое первичного канала.
+ * `webchat` включается только при наличии реальной сессии вебчата у контакта.
+ */
+export const FALLBACK_CHANNEL_PRIORITY = [
+  "whatsapp",
+  "telegram",
+  "telegram_bot",
+  "max",
+  "webchat",
+] as const;
+
 export interface ResolvedAutoMessageTarget {
   channel: string;
   channelAccountId: string;
@@ -63,11 +75,36 @@ export interface ResolveChannelsForDealInput {
   legacyChannelAccountId?: string | null;
 }
 
+export interface ResolveAllAvailableChannelsInput {
+  tenantId: string;
+  dealId: string;
+  excludeChannels?: string[];
+  channelAccountOverrides?: Record<string, string> | null;
+  legacyChannelAccountId?: string | null;
+}
+
 export interface ResolveChannelsResult {
   contactBlocked: boolean;
   blockReason?: string;
   targets: ResolvedAutoMessageTarget[];
 }
+
+interface LoadedDealChannelContext {
+  blocked: false;
+  contact: DealContactRow;
+  accounts: ChannelAccountRow[];
+  lastMessages: Array<{ channel: string; channel_account_id: string | null }>;
+  lastAccountByChannel: Map<string, string>;
+  liveMaxBotIds: Set<string> | null;
+  liveNativeIds: Set<string>;
+  restrictedNativeIds: Set<string>;
+  existingMaxAccountIds: Set<string>;
+  primaryPhone: string | undefined;
+}
+
+type DealChannelContextResult =
+  | { blocked: true; blockReason: string }
+  | LoadedDealChannelContext;
 
 export class ContactChannelResolver {
   constructor(private readonly maxBridge: MaxBridgeService = new MaxBridgeService()) {}
@@ -326,12 +363,23 @@ export class ContactChannelResolver {
     };
   }
 
-  /**
-   * Определяет список каналов и аккаунтов для отправки автосообщения по сделке.
-   */
-  async resolveChannelsForDeal(
-    input: ResolveChannelsForDealInput,
-  ): Promise<ResolveChannelsResult> {
+  private hasRealWebchatSession(
+    contact: DealContactRow,
+    lastMessages: Array<{ channel: string; channel_account_id: string | null }>,
+  ): boolean {
+    if (lastMessages.some((m) => m.channel === "webchat")) {
+      return true;
+    }
+    const visitorSocial = contact.socials?.find(
+      (s) => s.kind === "other" && typeof s.value === "string" && s.value.trim().length > 0,
+    );
+    return Boolean(visitorSocial);
+  }
+
+  private async loadDealChannelContext(
+    tenantId: string,
+    dealId: string,
+  ): Promise<DealChannelContextResult> {
     const contactRows = await query<DealContactRow>(
       `SELECT d.contact_id,
               c.telegram_chat_id::text AS telegram_chat_id,
@@ -350,32 +398,24 @@ export class ContactChannelResolver {
         AND c.tenant_id = d.tenant_id
         AND c.deleted_at IS NULL
        WHERE d.tenant_id = $1 AND d.id = $2 AND d.deleted_at IS NULL`,
-      [input.tenantId, input.dealId],
+      [tenantId, dealId],
     );
 
     const contact = contactRows[0];
     if (!contact) {
-      return { contactBlocked: true, blockReason: "deal_not_found", targets: [] };
+      return { blocked: true, blockReason: "deal_not_found" };
     }
 
     if (!contact.contact_id) {
-      return { contactBlocked: true, blockReason: "no_contact", targets: [] };
+      return { blocked: true, blockReason: "no_contact" };
     }
 
     if (contact.auto_messages_opt_out) {
-      return {
-        contactBlocked: true,
-        blockReason: "contact_auto_messages_opt_out",
-        targets: [],
-      };
+      return { blocked: true, blockReason: "contact_auto_messages_opt_out" };
     }
 
     if (contact.is_personal || contact.suppress_deal_creation) {
-      return {
-        contactBlocked: true,
-        blockReason: "contact_personal_or_suppressed",
-        targets: [],
-      };
+      return { blocked: true, blockReason: "contact_personal_or_suppressed" };
     }
 
     const accounts = await query<ChannelAccountRow>(
@@ -385,7 +425,7 @@ export class ContactChannelResolver {
          AND deleted_at IS NULL
          AND status = 'connected'
        ORDER BY created_at ASC`,
-      [input.tenantId],
+      [tenantId],
     );
 
     const lastMessages = await query<{ channel: string; channel_account_id: string | null }>(
@@ -397,7 +437,7 @@ export class ContactChannelResolver {
          AND delivery_status != 'failed'
        ORDER BY created_at DESC
        LIMIT 20`,
-      [input.tenantId, input.dealId],
+      [tenantId, dealId],
     );
 
     const lastAccountByChannel = new Map<string, string>();
@@ -413,23 +453,102 @@ export class ContactChannelResolver {
 
     const hasMaxAccounts = accounts.some((a) => a.channel === "max" || a.channel === "rumax");
     const existingMaxAccountIds = hasMaxAccounts
-      ? await this.getExistingMaxAccountIds(input.tenantId, input.dealId, contact.contact_id)
+      ? await this.getExistingMaxAccountIds(tenantId, dealId, contact.contact_id)
       : new Set<string>();
+
+    const primaryPhone = this.collectPhones(contact.phone, contact.additional_phones)[0];
+
+    return {
+      blocked: false,
+      contact,
+      accounts,
+      lastMessages,
+      lastAccountByChannel,
+      liveMaxBotIds,
+      liveNativeIds,
+      restrictedNativeIds,
+      existingMaxAccountIds,
+      primaryPhone,
+    };
+  }
+
+  private resolveTargetForChannel(
+    channel: string,
+    ctx: LoadedDealChannelContext,
+    overrideAccountId: string | null,
+  ): ResolvedAutoMessageTarget {
+    const recipientInfo = this.recipientFor(channel, ctx.contact);
+    const picked = this.pickBestAccountForChannel(channel, ctx.accounts, {
+      overrideAccountId,
+      lastAccountId: ctx.lastAccountByChannel.get(channel) ?? null,
+      liveMaxBotIds: ctx.liveMaxBotIds,
+      liveNativeIds: ctx.liveNativeIds,
+      restrictedNativeIds: ctx.restrictedNativeIds,
+      existingMaxAccountIds: ctx.existingMaxAccountIds,
+    });
+
+    if (!picked.account) {
+      return {
+        channel,
+        channelAccountId: overrideAccountId ?? "",
+        recipient: recipientInfo.recipient ?? "",
+        username: ctx.contact.telegram_username ?? undefined,
+        phone: ctx.primaryPhone,
+        accountLabel: channel,
+        available: false,
+        skipReason: picked.skipReason,
+      };
+    }
+
+    if (!recipientInfo.recipient) {
+      return {
+        channel,
+        channelAccountId: picked.account.id,
+        recipient: "",
+        username: ctx.contact.telegram_username ?? undefined,
+        phone: ctx.primaryPhone,
+        accountLabel: picked.account.label || channel,
+        available: false,
+        skipReason: recipientInfo.skipReason,
+      };
+    }
+
+    return {
+      channel,
+      channelAccountId: picked.account.id,
+      recipient: recipientInfo.recipient,
+      username: ctx.contact.telegram_username ?? undefined,
+      phone: ctx.primaryPhone,
+      accountLabel: picked.account.label || channel,
+      available: true,
+    };
+  }
+
+  /**
+   * Определяет список каналов и аккаунтов для отправки автосообщения по сделке.
+   */
+  async resolveChannelsForDeal(
+    input: ResolveChannelsForDealInput,
+  ): Promise<ResolveChannelsResult> {
+    const ctx = await this.loadDealChannelContext(input.tenantId, input.dealId);
+    if (ctx.blocked) {
+      return { contactBlocked: true, blockReason: ctx.blockReason, targets: [] };
+    }
 
     const overrides = input.channelAccountOverrides ?? {};
     let candidateChannels: string[] = [];
 
     if (input.channelMode === "all_connected") {
-      const connectedSet = new Set(accounts.map((a) => a.channel));
+      const connectedSet = new Set(ctx.accounts.map((a) => a.channel));
       candidateChannels = MESSENGER_CHANNELS.filter((ch) => connectedSet.has(ch));
     } else if (input.channelMode === "last_active") {
-      const lastMsg = lastMessages.find((m) =>
+      const lastMsg = ctx.lastMessages.find((m) =>
         (MESSENGER_CHANNELS as readonly string[]).includes(m.channel) || m.channel === "webchat",
       );
       if (lastMsg) {
         candidateChannels = [lastMsg.channel];
       } else {
-        const connectedSet = new Set(accounts.map((a) => a.channel));
+        const connectedSet = new Set(ctx.accounts.map((a) => a.channel));
         const fallback = input.targetChannels.filter((ch) => connectedSet.has(ch));
         candidateChannels =
           fallback.length > 0
@@ -442,60 +561,11 @@ export class ContactChannelResolver {
     }
 
     const targets: ResolvedAutoMessageTarget[] = [];
-    const primaryPhone = this.collectPhones(contact.phone, contact.additional_phones)[0];
-
     for (const channel of candidateChannels) {
-      const recipientInfo = this.recipientFor(channel, contact);
       const overrideAccountId =
         overrides[channel] ??
         (channel === input.targetChannels[0] ? input.legacyChannelAccountId ?? null : null);
-
-      const picked = this.pickBestAccountForChannel(channel, accounts, {
-        overrideAccountId,
-        lastAccountId: lastAccountByChannel.get(channel) ?? null,
-        liveMaxBotIds,
-        liveNativeIds,
-        restrictedNativeIds,
-        existingMaxAccountIds,
-      });
-
-      if (!picked.account) {
-        targets.push({
-          channel,
-          channelAccountId: overrideAccountId ?? "",
-          recipient: recipientInfo.recipient ?? "",
-          username: contact.telegram_username ?? undefined,
-          phone: primaryPhone,
-          accountLabel: channel,
-          available: false,
-          skipReason: picked.skipReason,
-        });
-        continue;
-      }
-
-      if (!recipientInfo.recipient) {
-        targets.push({
-          channel,
-          channelAccountId: picked.account.id,
-          recipient: "",
-          username: contact.telegram_username ?? undefined,
-          phone: primaryPhone,
-          accountLabel: picked.account.label || channel,
-          available: false,
-          skipReason: recipientInfo.skipReason,
-        });
-        continue;
-      }
-
-      targets.push({
-        channel,
-        channelAccountId: picked.account.id,
-        recipient: recipientInfo.recipient,
-        username: contact.telegram_username ?? undefined,
-        phone: primaryPhone,
-        accountLabel: picked.account.label || channel,
-        available: true,
-      });
+      targets.push(this.resolveTargetForChannel(channel, ctx, overrideAccountId));
     }
 
     // Если режим last_active и выбранный последний канал оказался недоступен, ищем резервный
@@ -503,33 +573,58 @@ export class ContactChannelResolver {
       input.channelMode === "last_active" &&
       targets.every((t) => !t.available)
     ) {
-      const connectedSet = new Set(accounts.map((a) => a.channel));
+      const connectedSet = new Set(ctx.accounts.map((a) => a.channel));
       for (const fallbackChannel of MESSENGER_CHANNELS) {
         if (!connectedSet.has(fallbackChannel)) continue;
         if (targets.some((t) => t.channel === fallbackChannel)) continue;
-        const recipientInfo = this.recipientFor(fallbackChannel, contact);
-        if (!recipientInfo.recipient) continue;
-        const picked = this.pickBestAccountForChannel(fallbackChannel, accounts, {
-          overrideAccountId: overrides[fallbackChannel] ?? null,
-          lastAccountId: lastAccountByChannel.get(fallbackChannel) ?? null,
-          liveMaxBotIds,
-          liveNativeIds,
-          restrictedNativeIds,
-          existingMaxAccountIds,
-        });
-        if (picked.account) {
-          targets.push({
-            channel: fallbackChannel,
-            channelAccountId: picked.account.id,
-            recipient: recipientInfo.recipient,
-            username: contact.telegram_username ?? undefined,
-            phone: primaryPhone,
-            accountLabel: picked.account.label || fallbackChannel,
-            available: true,
-          });
+        const candidate = this.resolveTargetForChannel(
+          fallbackChannel,
+          ctx,
+          overrides[fallbackChannel] ?? null,
+        );
+        if (candidate.available) {
+          targets.push(candidate);
           break;
         }
       }
+    }
+
+    return { contactBlocked: false, targets };
+  }
+
+  /**
+   * Возвращает все доступные для контакта подключённые мессенджеры в порядке приоритета
+   * (за вычетом excludeChannels). Используется для веерной резервной доставки при сбое
+   * первичного канала. Строго уважает `auto_messages_opt_out`, `is_personal` и `suppress_deal_creation`.
+   */
+  async resolveAllAvailableChannelsForDeal(
+    input: ResolveAllAvailableChannelsInput,
+  ): Promise<ResolveChannelsResult> {
+    const ctx = await this.loadDealChannelContext(input.tenantId, input.dealId);
+    if (ctx.blocked) {
+      return { contactBlocked: true, blockReason: ctx.blockReason, targets: [] };
+    }
+
+    const excluded = new Set(
+      (input.excludeChannels ?? [])
+        .map((ch) => ch.trim().toLowerCase())
+        .filter((ch) => ch.length > 0),
+    );
+    const connectedSet = new Set(ctx.accounts.map((a) => a.channel));
+    const overrides = input.channelAccountOverrides ?? {};
+    const targets: ResolvedAutoMessageTarget[] = [];
+
+    for (const channel of FALLBACK_CHANNEL_PRIORITY) {
+      if (excluded.has(channel)) continue;
+      if (!connectedSet.has(channel)) continue;
+      if (channel === "webchat" && !this.hasRealWebchatSession(ctx.contact, ctx.lastMessages)) {
+        continue;
+      }
+
+      const overrideAccountId =
+        overrides[channel] ??
+        (channel === input.legacyChannelAccountId ? input.legacyChannelAccountId : null);
+      targets.push(this.resolveTargetForChannel(channel, ctx, overrideAccountId));
     }
 
     return { contactBlocked: false, targets };
