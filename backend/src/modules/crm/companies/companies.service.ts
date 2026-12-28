@@ -66,16 +66,25 @@ export class CompaniesService {
     const conditions: string[] = ["c.tenant_id = $1", "c.deleted_at IS NULL"];
     const params: SqlParam[] = [tenantId];
 
-    if (options.search !== undefined && options.search.length > 0) {
-      params.push(`%${options.search}%`);
-      const placeholder = `$${params.length}`;
-      conditions.push(
-        `(c.name ILIKE ${placeholder}
-          OR c.domain_name ILIKE ${placeholder}
-          OR c.inn ILIKE ${placeholder}
-          OR c.phone ILIKE ${placeholder}
-          OR c.manager_name ILIKE ${placeholder})`,
-      );
+    const normalizedSearch = options.search?.trim().replace(/\s+/g, " ") ?? "";
+    if (normalizedSearch.length > 0) {
+      const tokens = normalizedSearch
+        .split(" ")
+        .map((t) => t.trim())
+        .filter((t) => t.length > 0)
+        .slice(0, 6);
+      for (const token of tokens) {
+        params.push(`%${token}%`);
+        const placeholder = `$${params.length}`;
+        conditions.push(
+          `(c.name ILIKE ${placeholder}
+            OR c.domain_name ILIKE ${placeholder}
+            OR c.inn ILIKE ${placeholder}
+            OR c.phone ILIKE ${placeholder}
+            OR c.manager_name ILIKE ${placeholder}
+            OR c.legal_address ILIKE ${placeholder})`,
+        );
+      }
     }
 
     if (options.managerId !== undefined) {

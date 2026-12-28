@@ -849,6 +849,29 @@ export interface ClientLookupCandidateDTO {
   score: number;
 }
 
+export interface ClientLookupCompanyContactDTO {
+  id: string;
+  firstName: string;
+  lastName: string;
+  middleName: string;
+  fullName: string;
+  phone: string;
+  email: string | null;
+}
+
+export interface ClientLookupCompanyCandidateDTO {
+  id: string;
+  name: string;
+  inn: string;
+  ogrn: string;
+  bik: string;
+  accountNumber: string;
+  legalAddress: string;
+  phone: string;
+  email: string;
+  contacts: ClientLookupCompanyContactDTO[];
+}
+
 export interface ClientLookupResultDTO {
   found: boolean;
   client: {
@@ -872,6 +895,7 @@ export interface ClientLookupResultDTO {
   } | null;
   activeDeals: ClientLookupDealDTO[];
   candidates?: ClientLookupCandidateDTO[];
+  companyCandidates?: ClientLookupCompanyCandidateDTO[];
   suggestedName?: string | null;
   suggestedSource?: "telegram" | "whatsapp" | "max" | "crm" | null;
   sources?: ClientMessengerSourceDTO[];

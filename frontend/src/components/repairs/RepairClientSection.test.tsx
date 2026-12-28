@@ -500,4 +500,183 @@ describe("RepairClientSection Component (Unified Reactive Flow)", () => {
       expect(screen.getByTestId("form-company-name").textContent).toBe('ООО "Мега-Строй"');
     });
   });
+
+  it("searches companies by partial name and auto-fills requisites plus single linked contact", async () => {
+    currentLookupResponse = {
+      data: {
+        found: false,
+        client: null,
+        company: null,
+        activeDeals: [],
+        companyCandidates: [
+          {
+            id: "comp-vs",
+            name: 'ООО "ВС-ИНЖИНИРИНГ"',
+            inn: "7714939575",
+            ogrn: "1027700000001",
+            bik: "044525225",
+            accountNumber: "40702810000000000001",
+            legalAddress: "г. Москва, ул. Тестовая, 1",
+            phone: "",
+            email: "",
+            contacts: [
+              {
+                id: "c-vlad",
+                firstName: "Владимир",
+                lastName: "Смогоржевский",
+                middleName: "",
+                fullName: "Смогоржевский Владимир",
+                phone: "79169570329",
+                email: "vs@example.ru",
+              },
+            ],
+          },
+        ],
+      },
+      isLoading: false,
+      isFetching: false,
+    };
+
+    render(<TestWrapper defaultValues={{ is_company: true }} />);
+
+    const companyInput = screen.getByPlaceholderText("ООО «Вектор», ИП Иванов");
+    fireEvent.change(companyInput, { target: { value: "Инжини" } });
+
+    await waitFor(() => {
+      expect(lookupSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ companyQuery: "Инжини", enabled: true }),
+      );
+      expect(screen.getByRole("listbox", { name: "Подходящие компании" })).toBeDefined();
+      expect(screen.getByText('ООО "ВС-ИНЖИНИРИНГ"')).toBeDefined();
+    });
+
+    const option = screen.getByRole("option");
+    fireEvent.mouseDown(option);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("form-company-id").textContent).toBe("comp-vs");
+      expect(screen.getByTestId("form-company-name").textContent).toBe('ООО "ВС-ИНЖИНИРИНГ"');
+      expect(screen.getByTestId("form-company-inn").textContent).toBe("7714939575");
+      expect(screen.getByTestId("form-customer-id").textContent).toBe("c-vlad");
+      expect(screen.getByTestId("form-customer-name").textContent).toBe("Смогоржевский Владимир");
+      expect(screen.getByTestId("form-customer-phone").textContent).toContain("916");
+      expect(screen.getByTestId("form-customer-email").textContent).toBe("vs@example.ru");
+    });
+  });
+
+  it("shows contact chooser when selected company has multiple linked contacts", async () => {
+    currentLookupResponse = {
+      data: {
+        found: false,
+        client: null,
+        company: null,
+        activeDeals: [],
+        companyCandidates: [
+          {
+            id: "comp-multi",
+            name: 'ООО "ИНЖИНИРИНГ ГРУПП"',
+            inn: "7700000002",
+            ogrn: "",
+            bik: "",
+            accountNumber: "",
+            legalAddress: "",
+            phone: "",
+            email: "",
+            contacts: [
+              {
+                id: "c-1",
+                firstName: "Иван",
+                lastName: "Иванов",
+                middleName: "",
+                fullName: "Иванов Иван",
+                phone: "79001112233",
+                email: null,
+              },
+              {
+                id: "c-2",
+                firstName: "Пётр",
+                lastName: "Петров",
+                middleName: "",
+                fullName: "Петров Пётр",
+                phone: "79004445566",
+                email: null,
+              },
+            ],
+          },
+        ],
+      },
+      isLoading: false,
+      isFetching: false,
+    };
+
+    render(<TestWrapper defaultValues={{ is_company: true }} />);
+
+    fireEvent.change(screen.getByPlaceholderText("ООО «Вектор», ИП Иванов"), {
+      target: { value: "Инжини" },
+    });
+
+    const option = await screen.findByRole("option");
+    fireEvent.mouseDown(option);
+
+    await waitFor(() => {
+      expect(screen.getByText("Выберите контактное лицо организации:")).toBeDefined();
+      expect(screen.getByText("Петров Пётр")).toBeDefined();
+    });
+
+    fireEvent.click(screen.getByText("Петров Пётр"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("form-customer-id").textContent).toBe("c-2");
+      expect(screen.getByTestId("form-customer-name").textContent).toBe("Петров Пётр");
+    });
+  });
+
+  it("shows dropdown of matching clients when searching partial company name in customer name input", async () => {
+    currentLookupResponse = {
+      data: {
+        found: false,
+        client: null,
+        company: null,
+        activeDeals: [],
+        candidates: [
+          {
+            id: "c-vlad",
+            firstName: "Владимир",
+            lastName: "Смогоржевский",
+            middleName: "",
+            fullName: "Смогоржевский Владимир",
+            phone: "79169570329",
+            additionalPhones: [],
+            matchedPhone: "79169570329",
+            email: null,
+            companyId: "comp-vs",
+            companyName: 'ООО "ВС-ИНЖИНИРИНГ"',
+            matchKind: "substring",
+            score: 85,
+          },
+        ],
+      },
+      isLoading: false,
+      isFetching: false,
+    };
+
+    render(<TestWrapper />);
+
+    fireEvent.change(screen.getByPlaceholderText("Иванов Иван Иванович"), {
+      target: { value: "Инжини" },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole("listbox", { name: "Подходящие клиенты" })).toBeDefined();
+      expect(screen.getByText('ООО "ВС-ИНЖИНИРИНГ"')).toBeDefined();
+    });
+
+    fireEvent.mouseDown(screen.getByRole("option"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("form-customer-id").textContent).toBe("c-vlad");
+      expect(screen.getByTestId("form-company-id").textContent).toBe("comp-vs");
+      expect(screen.getByTestId("form-company-name").textContent).toBe('ООО "ВС-ИНЖИНИРИНГ"');
+    });
+  });
 });

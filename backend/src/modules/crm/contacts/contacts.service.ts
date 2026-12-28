@@ -207,7 +207,7 @@ export class ContactsService {
     const params: SqlParam[] = [tenantId];
 
     if (options.search !== undefined && options.search.trim().length > 0) {
-      const trimmedSearch = options.search.trim();
+      const trimmedSearch = options.search.trim().replace(/\s+/g, " ");
       params.push(`%${trimmedSearch}%`);
       const placeholder = `$${params.length}`;
       const phoneNeedle = extractCanonicalPhoneNeedle(trimmedSearch);
@@ -237,6 +237,7 @@ export class ContactsService {
           OR c.job_title ILIKE ${placeholder}
           OR c.company_name ILIKE ${placeholder}
           OR comp.name ILIKE ${placeholder}
+          OR comp.inn ILIKE ${placeholder}
           OR EXISTS (
             SELECT 1 FROM jsonb_array_elements(COALESCE(c.additional_phones, '[]'::jsonb)) AS extra
             WHERE extra ->> 'number' ILIKE ${placeholder}

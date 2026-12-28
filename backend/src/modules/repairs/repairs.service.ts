@@ -21,6 +21,8 @@ import {
 import type {
   ChangeStatusPayload,
   ClientLookupCandidateDTO,
+  ClientLookupCompanyCandidateDTO,
+  ClientLookupCompanyContactDTO,
   ClientLookupDealDTO,
   ClientLookupResultDTO,
   ClientMessengerSourceDTO,
@@ -267,6 +269,16 @@ const DEAL_PAID_AMOUNT_EXPR = `
     )
   END AS deal_paid_amount`;
 
+function splitSearchTokens(raw: string): string[] {
+  return raw
+    .trim()
+    .replace(/\s+/g, " ")
+    .split(" ")
+    .map((t) => t.trim())
+    .filter((t) => t.length > 0)
+    .slice(0, 6);
+}
+
 export class RepairsService {
   private buildRepairsWhereClause(
     tenantId: string,
@@ -317,7 +329,8 @@ export class RepairsService {
     }
 
     if (options.search !== undefined && options.search.trim().length > 0) {
-      params.push(`%${options.search.trim()}%`);
+      const normalizedSearch = options.search.trim().replace(/\s+/g, " ");
+      params.push(`%${normalizedSearch}%`);
       const placeholder = `$${params.length}`;
       conditions.push(
         `(ro.ticket_number ILIKE ${placeholder}
@@ -327,6 +340,14 @@ export class RepairsService {
           OR ct.middle_name ILIKE ${placeholder}
           OR ${liveContactFullNameSql("ct")} ILIKE ${placeholder}
           OR ro.customer_phone ILIKE ${placeholder}
+          OR ct.company_name ILIKE ${placeholder}
+          OR EXISTS (
+            SELECT 1 FROM companies comp_s
+            WHERE comp_s.tenant_id = ro.tenant_id
+              AND comp_s.id = ct.company_id
+              AND comp_s.deleted_at IS NULL
+              AND (comp_s.name ILIKE ${placeholder} OR comp_s.inn ILIKE ${placeholder})
+          )
           OR ro.equipment_brand ILIKE ${placeholder}
           OR ro.equipment_model ILIKE ${placeholder}
           OR ro.equipment_serial ILIKE ${placeholder})`,
@@ -2975,18 +2996,20 @@ export class RepairsService {
    */
   async clientLookup(
     tenantId: string,
-    params: { phone?: string; query?: string },
+    params: { phone?: string; query?: string; companyQuery?: string },
   ): Promise<ClientLookupResultDTO> {
     const rawPhone = params.phone?.trim() ?? "";
-    const rawQuery = params.query?.trim() ?? "";
+    const rawQuery = (params.query ?? "").trim().replace(/\s+/g, " ");
+    const rawCompanyQuery = (params.companyQuery ?? "").trim().replace(/\s+/g, " ");
 
-    if (!rawPhone && !rawQuery) {
+    if (!rawPhone && !rawQuery && !rawCompanyQuery) {
       return {
         found: false,
         client: null,
         company: null,
         activeDeals: [],
         candidates: [],
+        companyCandidates: [],
         suggestedName: null,
         suggestedSource: null,
         sources: [],
@@ -3023,6 +3046,7 @@ export class RepairsService {
       let contact: ContactLookupRow | null = null;
       let matchedBy: "phone" | "name" | null = null;
       const candidates: ClientLookupCandidateDTO[] = [];
+      const companyCandidates: ClientLookupCompanyCandidateDTO[] = [];
       const seenContactIds = new Set<string>();
       const seenGuestPhones = new Set<string>();
 
@@ -3113,40 +3137,261 @@ export class RepairsService {
         }
       }
 
-      // 2. Поиск по имени ТОЛЬКО если не введены цифры телефона (phoneDigits.length < 3).
+      // 2. Поиск контактов по ФИО/названию компании/ИНН, если не введены 3+ цифр телефона.
       if (candidates.length === 0 && phoneDigits.length < 3 && rawQuery.length >= 2) {
-        contact = await tx.queryOne<ContactLookupRow>(
-          `SELECT id, first_name, last_name, middle_name, phone, email, company_id, company_name
-           FROM contacts
-           WHERE tenant_id = $1 AND deleted_at IS NULL
-             AND (
-               first_name ILIKE '%' || $2 || '%'
-               OR last_name ILIKE '%' || $2 || '%'
-               OR (first_name || ' ' || COALESCE(last_name, '')) ILIKE '%' || $2 || '%'
-               OR company_name ILIKE '%' || $2 || '%'
-             )
-           ORDER BY updated_at DESC
-           LIMIT 1`,
-          [tenantId, rawQuery],
-        );
-        if (contact) {
-          matchedBy = "name";
-          seenContactIds.add(contact.id);
-          candidates.push({
-            id: contact.id,
-            firstName: contact.first_name,
-            lastName: contact.last_name ?? "",
-            middleName: contact.middle_name ?? "",
-            fullName: buildFullName(contact),
-            phone: contact.phone ?? "",
-            additionalPhones: [],
-            matchedPhone: contact.phone ?? "",
-            email: contact.email ?? null,
-            companyId: contact.company_id ?? null,
-            companyName: contact.company_name ?? null,
-            matchKind: "substring",
-            score: 85,
-          });
+        const queryTokens = splitSearchTokens(rawQuery);
+        if (queryTokens.length > 0) {
+          const textParams: SqlParam[] = [tenantId];
+          const tokenConds: string[] = [];
+          const haystackExpr = `CONCAT_WS(' ', c.first_name, c.last_name, c.middle_name, c.company_name, comp.name, comp.inn)`;
+          for (const token of queryTokens) {
+            textParams.push(`%${token}%`);
+            tokenConds.push(`${haystackExpr} ILIKE $${textParams.length}`);
+          }
+          textParams.push(`%${rawQuery}%`);
+          const fullSubstrPh = `$${textParams.length}`;
+          textParams.push(`${rawQuery}%`);
+          const prefixPh = `$${textParams.length}`;
+
+          const matchedRows = await tx.query<
+            ContactLookupRow & { joined_company_name: string | null }
+          >(
+            `SELECT c.id, c.first_name, c.last_name, c.middle_name, c.phone, c.additional_phones,
+                    c.email, c.company_id, c.company_name, comp.name AS joined_company_name
+             FROM contacts c
+             LEFT JOIN companies comp
+               ON comp.id = c.company_id
+              AND comp.tenant_id = c.tenant_id
+              AND comp.deleted_at IS NULL
+             WHERE c.tenant_id = $1 AND c.deleted_at IS NULL
+               AND ${tokenConds.join(" AND ")}
+             ORDER BY
+               CASE
+                 WHEN COALESCE(comp.name, c.company_name, '') ILIKE ${prefixPh}
+                   OR CONCAT_WS(' ', c.last_name, c.first_name) ILIKE ${prefixPh}
+                   OR CONCAT_WS(' ', c.first_name, c.last_name) ILIKE ${prefixPh} THEN 0
+                 WHEN COALESCE(comp.name, c.company_name, '') ILIKE ${fullSubstrPh}
+                   OR CONCAT_WS(' ', c.last_name, c.first_name, c.middle_name) ILIKE ${fullSubstrPh} THEN 1
+                 ELSE 2
+               END,
+               c.updated_at DESC
+             LIMIT 15`,
+            textParams,
+          );
+
+          const lowerQuery = rawQuery.toLowerCase();
+          for (const row of matchedRows) {
+            if (seenContactIds.has(row.id)) continue;
+            seenContactIds.add(row.id);
+            const resolvedCompanyName = row.joined_company_name ?? row.company_name ?? null;
+            const fullName = buildFullName(row);
+            const isExactOrPrefix =
+              (resolvedCompanyName ?? "").toLowerCase().startsWith(lowerQuery) ||
+              fullName.toLowerCase().startsWith(lowerQuery);
+            candidates.push({
+              id: row.id,
+              firstName: row.first_name,
+              lastName: row.last_name ?? "",
+              middleName: row.middle_name ?? "",
+              fullName,
+              phone: row.phone ?? "",
+              additionalPhones: extractAdditionalPhoneNumbers(row.additional_phones),
+              matchedPhone: row.phone ?? "",
+              email: row.email ?? null,
+              companyId: row.company_id ?? null,
+              companyName: resolvedCompanyName,
+              matchKind: isExactOrPrefix ? "exact" : "substring",
+              score: isExactOrPrefix ? 95 : 85,
+            });
+          }
+
+          // Обратная совместимость: автоподставляем только при единственном точном совпадении
+          if (matchedRows.length === 1 && rawQuery.length >= 3) {
+            const only = matchedRows[0]!;
+            const resolvedCompanyName = (only.joined_company_name ?? only.company_name ?? "").trim().toLowerCase();
+            const fullNameLower = buildFullName(only).toLowerCase();
+            if (resolvedCompanyName === lowerQuery || fullNameLower === lowerQuery) {
+              matchedBy = "name";
+              contact = {
+                ...only,
+                company_name: only.joined_company_name ?? only.company_name ?? null,
+              };
+            }
+          }
+        }
+      }
+
+      // 2б. Поиск компаний (частичный, без учёта регистра и лишних пробелов) с batch-загрузкой контактов
+      const companyNeedle =
+        rawCompanyQuery.length >= 2
+          ? rawCompanyQuery
+          : phoneDigits.length < 3 && rawQuery.length >= 2
+            ? rawQuery
+            : "";
+
+      if (companyNeedle.length >= 2) {
+        const companyTokens = splitSearchTokens(companyNeedle);
+        if (companyTokens.length > 0) {
+          const compParams: SqlParam[] = [tenantId];
+          const compConds: string[] = [];
+          const compHaystack = `CONCAT_WS(' ', c.name, c.inn, c.legal_address, c.phone)`;
+          for (const token of companyTokens) {
+            compParams.push(`%${token}%`);
+            compConds.push(`${compHaystack} ILIKE $${compParams.length}`);
+          }
+          compParams.push(`${companyNeedle}%`);
+          const compPrefixPh = `$${compParams.length}`;
+          compParams.push(`%${companyNeedle}%`);
+          const compSubstrPh = `$${compParams.length}`;
+
+          const compRows = await tx.query<{
+            id: string;
+            name: string;
+            inn: string | null;
+            ogrn: string | null;
+            bik: string | null;
+            account_number: string | null;
+            legal_address: string | null;
+            phone: string | null;
+            email: string | null;
+          }>(
+            `SELECT c.id, c.name, c.inn, c.ogrn, c.bik, c.account_number, c.legal_address, c.phone, c.email
+             FROM companies c
+             WHERE c.tenant_id = $1 AND c.deleted_at IS NULL
+               AND ${compConds.join(" AND ")}
+             ORDER BY
+               CASE
+                 WHEN c.name ILIKE ${compPrefixPh} THEN 0
+                 WHEN c.name ILIKE ${compSubstrPh} THEN 1
+                 ELSE 2
+               END,
+               c.updated_at DESC
+             LIMIT 15`,
+            compParams,
+          );
+
+          const contactsByCompanyId = new Map<string, ClientLookupCompanyContactDTO[]>();
+          const companyIds = compRows.map((r) => r.id);
+          if (companyIds.length > 0) {
+            const linkedContacts = await tx.query<{
+              id: string;
+              first_name: string;
+              last_name: string | null;
+              middle_name: string | null;
+              phone: string | null;
+              email: string | null;
+              company_id: string;
+            }>(
+              `SELECT id, first_name, last_name, middle_name, phone, email, company_id
+               FROM contacts
+               WHERE tenant_id = $1
+                 AND company_id = ANY($2::uuid[])
+                 AND deleted_at IS NULL
+               ORDER BY updated_at DESC
+               LIMIT 100`,
+              [tenantId, companyIds],
+            );
+
+            for (const lc of linkedContacts) {
+              const list = contactsByCompanyId.get(lc.company_id) ?? [];
+              list.push({
+                id: lc.id,
+                firstName: lc.first_name,
+                lastName: lc.last_name ?? "",
+                middleName: lc.middle_name ?? "",
+                fullName: buildFullName(lc),
+                phone: lc.phone ?? "",
+                email: lc.email ?? null,
+              });
+              contactsByCompanyId.set(lc.company_id, list);
+            }
+          }
+
+          const seenCompanyNames = new Set<string>();
+          for (const cr of compRows) {
+            seenCompanyNames.add(cr.name.trim().toLowerCase());
+            companyCandidates.push({
+              id: cr.id,
+              name: cr.name,
+              inn: cr.inn ?? "",
+              ogrn: cr.ogrn ?? "",
+              bik: cr.bik ?? "",
+              accountNumber: cr.account_number ?? "",
+              legalAddress: cr.legal_address ?? "",
+              phone: cr.phone ?? "",
+              email: cr.email ?? "",
+              contacts: contactsByCompanyId.get(cr.id) ?? [],
+            });
+          }
+
+          // Контакты без company_id, но с заполненным строковым company_name
+          if (companyCandidates.length < 15) {
+            const orphanParams: SqlParam[] = [tenantId];
+            const orphanConds: string[] = [];
+            for (const token of companyTokens) {
+              orphanParams.push(`%${token}%`);
+              orphanConds.push(`company_name ILIKE $${orphanParams.length}`);
+            }
+            const orphanRows = await tx.query<{
+              id: string;
+              first_name: string;
+              last_name: string | null;
+              middle_name: string | null;
+              phone: string | null;
+              email: string | null;
+              company_name: string;
+            }>(
+              `SELECT id, first_name, last_name, middle_name, phone, email, company_name
+               FROM contacts
+               WHERE tenant_id = $1
+                 AND deleted_at IS NULL
+                 AND company_id IS NULL
+                 AND company_name IS NOT NULL
+                 AND btrim(company_name) <> ''
+                 AND ${orphanConds.join(" AND ")}
+               ORDER BY updated_at DESC
+               LIMIT 10`,
+              orphanParams,
+            );
+
+            const groupedOrphans = new Map<string, ClientLookupCompanyCandidateDTO>();
+            for (const row of orphanRows) {
+              const cleanName = row.company_name.trim();
+              const key = cleanName.toLowerCase();
+              if (seenCompanyNames.has(key)) continue;
+              const existing = groupedOrphans.get(key);
+              const contactItem: ClientLookupCompanyContactDTO = {
+                id: row.id,
+                firstName: row.first_name,
+                lastName: row.last_name ?? "",
+                middleName: row.middle_name ?? "",
+                fullName: buildFullName(row),
+                phone: row.phone ?? "",
+                email: row.email ?? null,
+              };
+              if (existing) {
+                existing.contacts.push(contactItem);
+              } else {
+                groupedOrphans.set(key, {
+                  id: "",
+                  name: cleanName,
+                  inn: "",
+                  ogrn: "",
+                  bik: "",
+                  accountNumber: "",
+                  legalAddress: "",
+                  phone: "",
+                  email: "",
+                  contacts: [contactItem],
+                });
+              }
+            }
+
+            for (const orphanComp of groupedOrphans.values()) {
+              if (companyCandidates.length >= 15) break;
+              companyCandidates.push(orphanComp);
+            }
+          }
         }
       }
 
@@ -3407,10 +3652,26 @@ export class RepairsService {
       }
 
       if (!contact && repairsCount === 0) {
-        return { contact: null, company: null, activeDeals: [], candidates: topCandidates, repairsCount: 0, matchedBy: null };
+        return {
+          contact: null,
+          company: null,
+          activeDeals: [],
+          candidates: topCandidates,
+          companyCandidates,
+          repairsCount: 0,
+          matchedBy: null,
+        };
       }
 
-      return { contact, company, activeDeals, candidates: topCandidates, repairsCount, matchedBy };
+      return {
+        contact,
+        company,
+        activeDeals,
+        candidates: topCandidates,
+        companyCandidates,
+        repairsCount,
+        matchedBy,
+      };
     });
 
     const messengerRes = await messengerPromise;
@@ -3419,6 +3680,7 @@ export class RepairsService {
     const company = dbResult.company;
     const activeDeals = dbResult.activeDeals;
     const candidates = dbResult.candidates;
+    const companyCandidates = dbResult.companyCandidates;
     const repairsCount = dbResult.repairsCount;
     let matchedBy = dbResult.matchedBy;
 
@@ -3481,6 +3743,7 @@ export class RepairsService {
       company,
       activeDeals,
       candidates,
+      companyCandidates,
       suggestedName,
       suggestedSource,
       sources,

@@ -27,6 +27,8 @@ import {
   useRepairClientLookup,
   useCompanyInnLookup,
   type ClientLookupCandidateDTO,
+  type ClientLookupCompanyCandidateDTO,
+  type ClientLookupCompanyContactDTO,
   type ClientLookupDealDTO,
   type ClientLookupResultDTO,
   type ClientMessengerSourceDTO,
@@ -159,7 +161,19 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
   const [activeCandidateIndex, setActiveCandidateIndex] = useState<number>(0);
   const phoneDropdownRef = useRef<HTMLDivElement>(null);
 
+  const [isNameDropdownOpen, setIsNameDropdownOpen] = useState<boolean>(false);
+  const [activeNameIndex, setActiveNameIndex] = useState<number>(0);
+  const nameDropdownRef = useRef<HTMLDivElement>(null);
+
+  const [debouncedCompanyName, setDebouncedCompanyName] = useState<string>(companyName);
+  const [isCompanyDropdownOpen, setIsCompanyDropdownOpen] = useState<boolean>(false);
+  const [activeCompanyIndex, setActiveCompanyIndex] = useState<number>(0);
+  const [selectedCompanyContacts, setSelectedCompanyContacts] = useState<ClientLookupCompanyContactDTO[]>([]);
+  const companyDropdownRef = useRef<HTMLDivElement>(null);
+
   useClickOutside(phoneDropdownRef, () => setIsPhoneDropdownOpen(false), isPhoneDropdownOpen);
+  useClickOutside(nameDropdownRef, () => setIsNameDropdownOpen(false), isNameDropdownOpen);
+  useClickOutside(companyDropdownRef, () => setIsCompanyDropdownOpen(false), isCompanyDropdownOpen);
 
   // Debounce телефона (180ms для мгновенной подсказки по фрагментам от 3 цифр)
   useEffect(() => {
@@ -169,13 +183,21 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
     return () => clearTimeout(handler);
   }, [phoneInput]);
 
-  // Debounce имени (300ms)
+  // Debounce имени (250ms)
   useEffect(() => {
     const handler = setTimeout(() => {
       setDebouncedName(customerName);
-    }, 300);
+    }, 250);
     return () => clearTimeout(handler);
   }, [customerName]);
+
+  // Debounce названия компании (200ms) для частичного поиска в CRM
+  useEffect(() => {
+    const handler = setTimeout(() => {
+      setDebouncedCompanyName(companyName);
+    }, 200);
+    return () => clearTimeout(handler);
+  }, [companyName]);
 
   // Debounce ИНН (350ms) для реактивного автопоиска
   const [debouncedInn, setDebouncedInn] = useState(companyInn);
@@ -210,7 +232,7 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
     }
   }, [innLookupQuery.data, form]);
 
-  // Реактивный поиск по номеру телефона (от 3 цифр) или имени (при отсутствии 3+ цифр)
+  // Реактивный поиск по номеру телефона (от 3 цифр) или имени/компании (при отсутствии 3+ цифр)
   const phoneDigitsCount = debouncedPhone.replace(/\D/g, "").length;
   const lookupQuery = useRepairClientLookup({
     phone: debouncedPhone,
@@ -218,8 +240,17 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
     enabled: !isManuallyDetached && (phoneDigitsCount >= 3 || debouncedName.trim().length >= 2),
   });
 
+  // Отдельный поиск компаний при вводе части названия организации
+  const companyLookupQuery = useRepairClientLookup({
+    companyQuery: debouncedCompanyName,
+    enabled: isCompanyChecked && !isManuallyDetached && debouncedCompanyName.trim().length >= 2,
+  });
+
   const lookupData: ClientLookupResultDTO | undefined = lookupQuery.data;
   const isLookupLoading = lookupQuery.isLoading || lookupQuery.isFetching;
+  const companyCandidates: ClientLookupCompanyCandidateDTO[] =
+    companyLookupQuery.data?.companyCandidates ?? [];
+  const isCompanyLookupLoading = companyLookupQuery.isLoading || companyLookupQuery.isFetching;
 
   // Автозаполнение формы при обнаружении клиента
   useEffect(() => {
@@ -349,6 +380,7 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
     setPhoneInput(formatted);
     setDebouncedPhone(formatted);
     setIsPhoneDropdownOpen(false);
+    setIsNameDropdownOpen(false);
     setIsManuallyDetached(false);
 
     if (candidate.id) {
@@ -371,13 +403,66 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
       }
       if (candidate.companyName) {
         form.setValue("company_name", candidate.companyName, { shouldValidate: true, shouldDirty: true });
+        setDebouncedCompanyName(candidate.companyName);
       }
+    }
+  };
+
+  const handleApplyCompanyContact = (c: ClientLookupCompanyContactDTO) => {
+    const formatted = c.phone ? formatPhone(c.phone) : "";
+    lastLocalPhoneRef.current = formatted;
+    setPhoneInput(formatted);
+    setDebouncedPhone(formatted);
+    setIsPhoneDropdownOpen(false);
+    setIsNameDropdownOpen(false);
+    setIsManuallyDetached(false);
+
+    form.setValue("customer_id", c.id, { shouldDirty: true });
+    form.setValue("customer_name", c.fullName, { shouldValidate: true, shouldDirty: true });
+    if (formatted) {
+      form.setValue("customer_phone", formatted, { shouldValidate: true, shouldDirty: true });
+    }
+    if (c.email) {
+      form.setValue("customer_email", c.email, { shouldDirty: true });
+    }
+  };
+
+  const handleSelectCompanyCandidate = (comp: ClientLookupCompanyCandidateDTO) => {
+    setIsCompanyDropdownOpen(false);
+    setIsManuallyDetached(false);
+    setIsCompanyChecked(true);
+    form.setValue("is_company", true, { shouldValidate: true, shouldDirty: true });
+    form.setValue("company_id", comp.id || "", { shouldDirty: true });
+    form.setValue("company_name", comp.name, { shouldValidate: true, shouldDirty: true });
+    setDebouncedCompanyName(comp.name);
+
+    if (comp.inn) form.setValue("company_inn", comp.inn, { shouldDirty: true });
+    if (comp.ogrn) form.setValue("company_ogrn", comp.ogrn, { shouldDirty: true });
+    if (comp.bik) form.setValue("company_bik", comp.bik, { shouldDirty: true });
+    if (comp.accountNumber) {
+      form.setValue("company_account_number", comp.accountNumber, { shouldDirty: true });
+    }
+    if (comp.legalAddress) {
+      form.setValue("company_legal_address", comp.legalAddress, { shouldDirty: true });
+    }
+    if (comp.inn || comp.ogrn || comp.bik || comp.accountNumber || comp.legalAddress) {
+      setIsRequisitesOpen(true);
+    }
+
+    setSelectedCompanyContacts(comp.contacts);
+
+    // Если у компании ровно 1 контакт и клиент ещё не выбран — подставляем его автоматически
+    if (comp.contacts.length === 1 && !customerId) {
+      handleApplyCompanyContact(comp.contacts[0]!);
     }
   };
 
   const handleClearCustomer = () => {
     setIsManuallyDetached(true);
     setIsPhoneDropdownOpen(false);
+    setIsNameDropdownOpen(false);
+    setIsCompanyDropdownOpen(false);
+    setSelectedCompanyContacts([]);
     lastLocalPhoneRef.current = "";
     form.setValue("customer_id", "");
     form.setValue("deal_id", "");
@@ -395,6 +480,7 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
     form.setValue("additional_contacts", []);
     setPhoneInput("");
     setDebouncedPhone("");
+    setDebouncedCompanyName("");
     setIsCompanyChecked(false);
     setIsRequisitesOpen(false);
     form.clearErrors("company_name");
@@ -459,6 +545,9 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
     setIsCompanyChecked(checked);
     form.setValue("is_company", checked, { shouldValidate: true, shouldDirty: true });
     if (!checked) {
+      setIsCompanyDropdownOpen(false);
+      setSelectedCompanyContacts([]);
+      setDebouncedCompanyName("");
       form.setValue("company_id", "");
       form.setValue("company_name", "");
       form.setValue("company_inn", "");
@@ -481,8 +570,20 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
   const hasMessengerProfiles = Boolean(lookupData?.sources && lookupData.sources.length > 0);
   const activeDeals: ClientLookupDealDTO[] = lookupData?.activeDeals ?? [];
   const phoneCandidates: ClientLookupCandidateDTO[] = lookupData?.candidates ?? [];
+  const nameCandidates: ClientLookupCandidateDTO[] =
+    phoneDigitsCount < 3 ? (lookupData?.candidates ?? []) : [];
   const digitsCount = phoneInput.replace(/\D/g, "").length;
   const showPhoneDropdown = isPhoneDropdownOpen && digitsCount >= 3 && (isLookupLoading || phoneCandidates.length > 0);
+  const showNameDropdown =
+    isNameDropdownOpen &&
+    phoneDigitsCount < 3 &&
+    customerName.trim().length >= 2 &&
+    (isLookupLoading || nameCandidates.length > 0);
+  const showCompanyDropdown =
+    isCompanyDropdownOpen &&
+    isCompanyChecked &&
+    companyName.trim().length >= 2 &&
+    (isCompanyLookupLoading || companyCandidates.length > 0 || !companyLookupQuery.isError);
 
   useEffect(() => {
     if (hasClientFound && phoneCandidates.length <= 1) {
@@ -503,6 +604,46 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
       if (target) {
         e.preventDefault();
         handleSelectCandidate(target);
+      }
+    }
+  };
+
+  const handleNameKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (!showNameDropdown || nameCandidates.length === 0) return;
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      setActiveNameIndex((prev) => (prev + 1) % nameCandidates.length);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      setActiveNameIndex((prev) => (prev - 1 + nameCandidates.length) % nameCandidates.length);
+    } else if (e.key === "Enter") {
+      const target = nameCandidates[activeNameIndex];
+      if (target) {
+        e.preventDefault();
+        handleSelectCandidate(target);
+      }
+    } else if (e.key === "Escape") {
+      setIsNameDropdownOpen(false);
+    }
+  };
+
+  const handleCompanyKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "Escape") {
+      setIsCompanyDropdownOpen(false);
+      return;
+    }
+    if (!showCompanyDropdown || companyCandidates.length === 0) return;
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      setActiveCompanyIndex((prev) => (prev + 1) % companyCandidates.length);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      setActiveCompanyIndex((prev) => (prev - 1 + companyCandidates.length) % companyCandidates.length);
+    } else if (e.key === "Enter") {
+      const target = companyCandidates[activeCompanyIndex];
+      if (target) {
+        e.preventDefault();
+        handleSelectCompanyCandidate(target);
       }
     }
   };
@@ -681,7 +822,7 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
         </div>
 
         {/* ФИО Клиента */}
-        <div className="space-y-1">
+        <div className="space-y-1" ref={nameDropdownRef}>
           <label className="text-[11px] font-medium text-[#666666] uppercase tracking-wider">
             ФИО Клиента *
           </label>
@@ -692,15 +833,81 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
             <input
               type="text"
               value={customerName}
-              onChange={(e) =>
-                form.setValue("customer_name", e.target.value, { shouldValidate: true, shouldDirty: true })
-              }
+              onChange={(e) => {
+                const val = e.target.value;
+                form.setValue("customer_name", val, { shouldValidate: true, shouldDirty: true });
+                if (isManuallyDetached) setIsManuallyDetached(false);
+                setIsNameDropdownOpen(val.trim().length >= 2 && phoneDigitsCount < 3);
+                setActiveNameIndex(0);
+              }}
+              onFocus={() => {
+                if (customerName.trim().length >= 2 && phoneDigitsCount < 3 && nameCandidates.length > 0) {
+                  setIsNameDropdownOpen(true);
+                }
+              }}
+              onKeyDown={handleNameKeyDown}
               placeholder="Иванов Иван Иванович"
+              autoComplete="off"
               className={cn(
-                "h-8 w-full rounded-[8px] border bg-white pl-8 pr-3 text-[13px] text-[#111111] placeholder:text-[#888888] transition-colors focus:border-[#4a38f5] focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/20",
+                "h-8 w-full rounded-[8px] border bg-white pl-8 pr-7 text-[13px] text-[#111111] placeholder:text-[#888888] transition-colors focus:border-[#4a38f5] focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/20",
                 form.formState.errors.customer_name ? "border-rose-400" : "border-[#e5e5e5]",
               )}
             />
+            {isLookupLoading && phoneDigitsCount < 3 && debouncedName.trim().length >= 2 && (
+              <div className="absolute inset-y-0 right-0 pr-2.5 flex items-center pointer-events-none">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#4a38f5]" />
+              </div>
+            )}
+
+            {showNameDropdown && (
+              <div
+                role="listbox"
+                aria-label="Подходящие клиенты"
+                className="absolute left-0 top-full z-30 mt-1 w-full min-w-[300px] max-h-60 overflow-y-auto rounded-[8px] border border-[#e5e5e5] bg-white p-1 shadow-lg"
+              >
+                {nameCandidates.length === 0 ? (
+                  <div className="flex items-center gap-2 px-2.5 py-2 text-xs text-[#666666]">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[#4a38f5]" />
+                    <span>Поиск клиентов и компаний...</span>
+                  </div>
+                ) : (
+                  nameCandidates.map((cand, idx) => (
+                    <button
+                      key={`name-${cand.id || "guest"}-${idx}`}
+                      type="button"
+                      role="option"
+                      aria-selected={idx === activeNameIndex}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        handleSelectCandidate(cand);
+                      }}
+                      className={cn(
+                        "w-full flex flex-col gap-0.5 rounded-[6px] px-2.5 py-2 text-left transition-colors cursor-pointer",
+                        idx === activeNameIndex
+                          ? "bg-[#4a38f5]/[0.06] text-[#111111]"
+                          : "hover:bg-[#fafafa] text-[#111111]",
+                      )}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate text-xs font-medium text-[#111111]">
+                          {cand.fullName}
+                        </span>
+                        {cand.companyName && (
+                          <span className="max-w-[160px] truncate rounded-[4px] border border-[#e5e5e5] bg-[#fafafa] px-1.5 py-0.5 text-[10px] font-medium text-[#666666]">
+                            {cand.companyName}
+                          </span>
+                        )}
+                      </div>
+                      {cand.phone && (
+                        <span className="font-mono text-[11px] tabular-nums text-[#666666]">
+                          {formatPhone(cand.phone)}
+                        </span>
+                      )}
+                    </button>
+                  ))
+                )}
+              </div>
+            )}
           </div>
           {form.formState.errors.customer_name && (
             <p className="text-[11px] text-rose-600">{form.formState.errors.customer_name.message}</p>
@@ -1037,28 +1244,159 @@ export function RepairClientSection({ form }: RepairClientSectionProps) {
         {isCompanyChecked && (
           <div className="space-y-3 rounded-[8px] border border-[#e5e5e5] bg-[#fafafa] p-3">
             <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
-              <div className="space-y-1 md:col-span-2">
+              <div className="space-y-1 md:col-span-2" ref={companyDropdownRef}>
                 <label className="text-[11px] font-medium text-[#666666] uppercase tracking-wider">
                   Название компании / контрагента <span className="text-red-500">*</span>
                 </label>
-                <input
-                  type="text"
-                  value={companyName}
-                  onChange={(e) =>
-                    form.setValue("company_name", e.target.value, { shouldValidate: true, shouldDirty: true })
-                  }
-                  placeholder="ООО «Вектор», ИП Иванов"
-                  className={cn(
-                    "h-8 w-full rounded-[8px] border bg-white px-3 text-[13px] text-[#111111] placeholder:text-[#888888] focus:outline-none focus:ring-1 transition-colors",
-                    form.formState.errors.company_name
-                      ? "border-rose-500 focus:border-rose-500 focus:ring-rose-500/20"
-                      : "border-[#e5e5e5] focus:border-[#4a38f5] focus:ring-[#4a38f5]/20",
+                <div className="relative">
+                  <input
+                    type="text"
+                    value={companyName}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      form.setValue("company_name", val, { shouldValidate: true, shouldDirty: true });
+                      if (form.getValues("company_id")) {
+                        form.setValue("company_id", "", { shouldDirty: true });
+                      }
+                      setSelectedCompanyContacts([]);
+                      if (isManuallyDetached) setIsManuallyDetached(false);
+                      setIsCompanyDropdownOpen(val.trim().length >= 2);
+                      setActiveCompanyIndex(0);
+                    }}
+                    onFocus={() => {
+                      if (companyName.trim().length >= 2) {
+                        setIsCompanyDropdownOpen(true);
+                      }
+                    }}
+                    onKeyDown={handleCompanyKeyDown}
+                    placeholder="ООО «Вектор», ИП Иванов"
+                    autoComplete="off"
+                    className={cn(
+                      "h-8 w-full rounded-[8px] border bg-white px-3 pr-7 text-[13px] text-[#111111] placeholder:text-[#888888] focus:outline-none focus:ring-1 transition-colors",
+                      form.formState.errors.company_name
+                        ? "border-rose-500 focus:border-rose-500 focus:ring-rose-500/20"
+                        : "border-[#e5e5e5] focus:border-[#4a38f5] focus:ring-[#4a38f5]/20",
+                    )}
+                  />
+                  {isCompanyLookupLoading && (
+                    <div className="absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[#4a38f5]" />
+                    </div>
                   )}
-                />
+
+                  {showCompanyDropdown && (
+                    <div
+                      role="listbox"
+                      aria-label="Подходящие компании"
+                      className="absolute left-0 top-full z-30 mt-1 w-full min-w-[300px] max-h-64 overflow-y-auto rounded-[8px] border border-[#e5e5e5] bg-white p-1 shadow-lg"
+                    >
+                      {isCompanyLookupLoading && companyCandidates.length === 0 ? (
+                        <div className="flex items-center gap-2 px-2.5 py-2 text-xs text-[#666666]">
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-[#4a38f5]" />
+                          <span>Поиск компаний в CRM...</span>
+                        </div>
+                      ) : companyCandidates.length === 0 ? (
+                        <div className="px-2.5 py-2 text-xs text-[#666666]">
+                          Компания не найдена в CRM — будет создана новая при сохранении
+                        </div>
+                      ) : (
+                        companyCandidates.map((comp, idx) => {
+                          const firstContact = comp.contacts[0];
+                          return (
+                            <button
+                              key={`${comp.id || "orphan"}-${comp.name}-${idx}`}
+                              type="button"
+                              role="option"
+                              aria-selected={idx === activeCompanyIndex}
+                              onMouseDown={(e) => {
+                                e.preventDefault();
+                                handleSelectCompanyCandidate(comp);
+                              }}
+                              className={cn(
+                                "w-full flex flex-col gap-0.5 rounded-[6px] px-2.5 py-2 text-left transition-colors cursor-pointer",
+                                idx === activeCompanyIndex
+                                  ? "bg-[#4a38f5]/[0.06] text-[#111111]"
+                                  : "hover:bg-[#fafafa] text-[#111111]",
+                              )}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="truncate text-xs font-medium text-[#111111]">
+                                  {comp.name}
+                                </span>
+                                {comp.inn && (
+                                  <span className="shrink-0 rounded-[4px] border border-[#e5e5e5] bg-[#fafafa] px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-[#666666]">
+                                    ИНН {comp.inn}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex items-center justify-between gap-2 text-[11px] text-[#666666]">
+                                {firstContact ? (
+                                  <span className="truncate">
+                                    {firstContact.fullName}
+                                    {firstContact.phone ? (
+                                      <>
+                                        {" · "}
+                                        <span className="font-mono tabular-nums text-[#111111]">
+                                          {formatPhone(firstContact.phone)}
+                                        </span>
+                                      </>
+                                    ) : null}
+                                  </span>
+                                ) : (
+                                  <span className="text-[#888888]">Нет привязанных контактов</span>
+                                )}
+                                {comp.contacts.length > 1 && (
+                                  <span className="shrink-0 text-[10px] text-[#4a38f5] font-medium">
+                                    Контактов: {comp.contacts.length}
+                                  </span>
+                                )}
+                              </div>
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  )}
+                </div>
                 {form.formState.errors.company_name && (
                   <p className="text-xs text-rose-500 mt-1">
                     {form.formState.errors.company_name.message || "Укажите название компании"}
                   </p>
+                )}
+
+                {/* Быстрый выбор контактного лица, если у выбранной компании 2+ контактов */}
+                {selectedCompanyContacts.length > 1 && (
+                  <div className="mt-2 rounded-[6px] border border-[#e5e5e5] bg-white p-2 space-y-1.5">
+                    <div className="text-[11px] font-medium text-[#666666]">
+                      Выберите контактное лицо организации:
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {selectedCompanyContacts.map((c) => {
+                        const isPicked = customerId === c.id;
+                        return (
+                          <button
+                            key={c.id}
+                            type="button"
+                            onClick={() => handleApplyCompanyContact(c)}
+                            className={cn(
+                              "inline-flex items-center gap-1.5 rounded-[6px] border px-2 py-1 text-xs transition-colors cursor-pointer",
+                              isPicked
+                                ? "border-[#4a38f5] bg-[#4a38f5]/10 text-[#4a38f5] font-medium"
+                                : "border-[#e5e5e5] bg-[#fafafa] text-[#111111] hover:border-[#4a38f5]/50",
+                            )}
+                          >
+                            <User className="h-3 w-3 shrink-0" />
+                            <span>{c.fullName}</span>
+                            {c.phone && (
+                              <span className="font-mono text-[11px] tabular-nums text-[#666666]">
+                                {formatPhone(c.phone)}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
                 )}
               </div>
 
