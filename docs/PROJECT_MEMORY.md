@@ -22,7 +22,7 @@
   - `frontend/src/lib/api/use-repairs.ts`, `frontend/src/components/repairs/RepairClientSection.tsx`, `frontend/src/components/repairs/detail/ContactPickerModal.tsx`: dropdown поиска компаний (автозаполнение реквизитов и контакта / выбор из 2+ контактов), dropdown поиска в «ФИО клиента *», обновлён placeholder `ContactPickerModal`.
   - Тесты: расширены `backend/src/tests/repair-phone-lookup.test.ts` и `frontend/src/components/repairs/RepairClientSection.test.tsx`.
 - **Где ещё используется:** `RepairIntakeModal` (`/repairs`, `/repairs/history`), `CompaniesService.list` (`CompanyPickerModal`, `CreateSupplierOrderModal`, `EditSupplierOrderModal`, `WarehouseIntakeDialog`, `/crm/companies`), `ContactsService.list` (`ContactPickerModal`, `/crm/contacts`).
-- **Статус выкладки:** не деплоилось и не коммитилось (по условию задачи).
+- **Статус выкладки:** коммит, push в GitHub и деплой на прод (`backend` + `frontend` на `150.241.98.135`).
 
 ## 2026-12-25: Резервная веерная доставка автосообщений (fallback fan-out) и показ ошибок в журнале
 - **Root Cause (подтверждено по прод-БД `remtoua`):**
