@@ -1,16 +1,18 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
   MessageSquare,
   Search,
   ExternalLink,
   ChevronLeft,
+  Link2,
   RefreshCw,
   Sparkles,
   X,
 } from "lucide-react";
+import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { EmptyState } from "@/components/shared/EmptyState";
 import { Skeleton } from "@/components/shared/Skeleton";
@@ -59,6 +61,8 @@ function getChannelBadge(channel: string) {
   switch (norm) {
     case "telegram":
       return { label: "Telegram", className: "bg-sky-50 text-sky-700 border-sky-200" };
+    case "telegram_bot":
+      return { label: "Telegram Бот", className: "bg-sky-50 text-sky-700 border-sky-200" };
     case "whatsapp":
       return { label: "WhatsApp", className: "bg-emerald-50 text-emerald-700 border-emerald-200" };
     case "max":
@@ -74,6 +78,7 @@ function getChannelBadge(channel: string) {
 const CHANNELS = [
   { id: "all", label: "Все каналы" },
   { id: "telegram", label: "Telegram" },
+  { id: "telegram_bot", label: "TG Бот" },
   { id: "whatsapp", label: "WhatsApp" },
   { id: "max", label: "MAX" },
   { id: "webchat", label: "Онлайн-чат" },
@@ -86,6 +91,23 @@ export default function InboxPage() {
   const [searchQuery, setSearchQuery] = useState("");
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
   const [showInboxFeedback, setShowInboxFeedback] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const syncFromUrl = (openMobile: boolean) => {
+      const dealParam = new URLSearchParams(window.location.search).get("deal")?.trim();
+      if (dealParam) {
+        setSelectedDealId(dealParam);
+        if (openMobile) setMobileDetailOpen(true);
+      } else {
+        setSelectedDealId(null);
+      }
+    };
+    syncFromUrl(true);
+    const onPopState = () => syncFromUrl(false);
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
 
   const {
     data: threads = [],
@@ -127,6 +149,26 @@ export default function InboxPage() {
     }
     setSelectedDealId(thread.dealId);
     setMobileDetailOpen(true);
+    if (typeof window !== "undefined") {
+      const url = new URL(window.location.href);
+      url.searchParams.set("deal", thread.dealId);
+      window.history.replaceState(null, "", url.toString());
+    }
+  };
+
+  const handleCopyThreadLink = async (dealId: string) => {
+    if (typeof window === "undefined") return;
+    const link = `${window.location.origin}/inbox?deal=${encodeURIComponent(dealId)}`;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(link);
+        toast.success("Ссылка на чат скопирована");
+      } else {
+        toast.error("Буфер обмена недоступен в этом браузере");
+      }
+    } catch {
+      toast.error("Не удалось скопировать ссылку на чат");
+    }
   };
 
   return (
@@ -418,6 +460,16 @@ export default function InboxPage() {
                 </div>
 
                 <div className="flex items-center gap-1.5 md:gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyThreadLink(activeThread.dealId)}
+                    aria-label="Ссылка на чат"
+                    title="Скопировать прямую ссылку на чат"
+                    className="inline-flex min-h-9 min-w-9 items-center justify-center gap-1.5 rounded-[6px] border border-[#e5e5e5] bg-white px-2.5 py-1 text-xs font-medium text-[#111111] shadow-2xs hover:bg-[#fafafa] transition-colors cursor-pointer"
+                  >
+                    <Link2 className="h-3.5 w-3.5 shrink-0 text-[#666666]" />
+                    <span className="hidden md:inline">Ссылка на чат</span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => setShowInboxFeedback(true)}
