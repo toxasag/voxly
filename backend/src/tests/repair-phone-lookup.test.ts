@@ -228,4 +228,117 @@ describe("RepairsService.clientLookup — partial & unordered phone suggestions"
     expect(res.candidates).toHaveLength(1);
     expect(res.candidates?.[0]?.matchKind).toBe("exact");
   });
+
+  it("finds multiple companies with linked contacts on partial companyQuery with spaces", async () => {
+    dbMocks.txQuery.mockImplementation(async (sql: string, params?: readonly unknown[]) => {
+      if (sql.includes("FROM companies c")) {
+        expect(params?.[0]).toBe(tenantId);
+        expect(params).toContain("%инжини%");
+        return [
+          {
+            id: "comp-vs",
+            name: 'ООО "ВС-ИНЖИНИРИНГ"',
+            inn: "7714939575",
+            ogrn: "1027700000001",
+            bik: "044525225",
+            account_number: "40702810000000000001",
+            legal_address: "г. Москва",
+            phone: "",
+            email: "",
+          },
+          {
+            id: "comp-ast",
+            name: 'ООО "АСТ ИНЖИНИРИНГ"',
+            inn: "5256199962",
+            ogrn: "",
+            bik: "",
+            account_number: "",
+            legal_address: "",
+            phone: "",
+            email: "",
+          },
+        ];
+      }
+      if (sql.includes("company_id = ANY")) {
+        return [
+          {
+            id: "c-vlad",
+            first_name: "Владимир",
+            last_name: "Смогоржевский",
+            middle_name: null,
+            phone: "79169570329",
+            email: null,
+            company_id: "comp-vs",
+          },
+        ];
+      }
+      if (sql.includes("company_id IS NULL")) {
+        return [];
+      }
+      return [];
+    });
+
+    const res = await service.clientLookup(tenantId, { companyQuery: "  инжини  " });
+
+    expect(res.companyCandidates).toHaveLength(2);
+    expect(res.companyCandidates?.[0]).toMatchObject({
+      id: "comp-vs",
+      name: 'ООО "ВС-ИНЖИНИРИНГ"',
+      inn: "7714939575",
+      contacts: [
+        expect.objectContaining({
+          id: "c-vlad",
+          fullName: "Смогоржевский Владимир",
+          phone: "79169570329",
+        }),
+      ],
+    });
+    expect(res.companyCandidates?.[1]).toMatchObject({
+      id: "comp-ast",
+      name: 'ООО "АСТ ИНЖИНИРИНГ"',
+      contacts: [],
+    });
+  });
+
+  it("finds multiple contacts via LEFT JOIN companies when searching by partial company name in query", async () => {
+    dbMocks.txQuery.mockImplementation(async (sql: string) => {
+      if (sql.includes("LEFT JOIN companies comp")) {
+        return [
+          {
+            id: "c-vlad",
+            first_name: "Владимир",
+            last_name: "Смогоржевский",
+            middle_name: null,
+            phone: "79169570329",
+            additional_phones: [],
+            email: null,
+            company_id: "comp-vs",
+            company_name: null,
+            joined_company_name: 'ООО "ВС-ИНЖИНИРИНГ"',
+          },
+          {
+            id: "c-denis",
+            first_name: "Дэниз",
+            last_name: "Кара",
+            middle_name: null,
+            phone: "79654038284",
+            additional_phones: [],
+            email: null,
+            company_id: "comp-ast",
+            company_name: null,
+            joined_company_name: 'ООО "АСТ ИНЖИНИРИНГ"',
+          },
+        ];
+      }
+      return [];
+    });
+
+    const res = await service.clientLookup(tenantId, { query: "  инжини " });
+
+    expect(res.found).toBe(false);
+    expect(res.client).toBeNull();
+    expect(res.candidates).toHaveLength(2);
+    expect(res.candidates?.[0]?.companyName).toBe('ООО "ВС-ИНЖИНИРИНГ"');
+    expect(res.candidates?.[1]?.companyName).toBe('ООО "АСТ ИНЖИНИРИНГ"');
+  });
 });

@@ -46,6 +46,7 @@ const listQuerySchema = z.object({
 const clientLookupQuerySchema = z.object({
   phone: z.string().max(100).optional(),
   query: z.string().max(200).optional(),
+  company_query: z.string().max(200).optional(),
 });
 
 const addDictionaryItemSchema = z.object({
@@ -175,17 +176,25 @@ export default async function repairsRoutes(app: FastifyInstance): Promise<void>
     });
   });
 
-  // GET /repairs/client-lookup — reactive phone/name lookup with active CRM deals
+  // GET /repairs/client-lookup — reactive phone/name/company lookup with active CRM deals
   app.get("/client-lookup", { onRequest: canRead }, async (request, reply) => {
     const params = clientLookupQuerySchema.parse(request.query);
-    const result = await service.clientLookup(request.tenant_id, params);
+    const result = await service.clientLookup(request.tenant_id, {
+      phone: params.phone,
+      query: params.query,
+      companyQuery: params.company_query,
+    });
     return reply.send({ data: result });
   });
 
   // GET /repairs/lookup-client — alias for client-lookup with messenger enrichment
   app.get("/lookup-client", { onRequest: canRead }, async (request, reply) => {
     const params = clientLookupQuerySchema.parse(request.query);
-    const result = await service.clientLookup(request.tenant_id, params);
+    const result = await service.clientLookup(request.tenant_id, {
+      phone: params.phone,
+      query: params.query,
+      companyQuery: params.company_query,
+    });
     return reply.send({ data: result });
   });
 

@@ -11,6 +11,19 @@
 - Внешний домен: https://getvoxly.com / https://vibecode.team-big.ru/.
 - Интеграции: Telegram bot / user api, CRM deals & contacts pipeline.
 
+## 2026-12-28: Поиск клиента по частичному названию компании в форме создания наряда и связанных модулях
+- **Root Cause (подтверждено по коду, скриншоту и прод-БД `remtoua`):**
+  1. В `frontend/src/components/repairs/RepairClientSection.tsx` поле «Название компании / контрагента *» было обычным `<input type="text">` без запроса к API и без выпадающего списка, поэтому ввод частичного названия (`Инжини`) не находил 3 компании в БД (`ООО "ВС-ИНЖИНИРИНГ"`, `ООО "АСТ ИНЖИНИРИНГ"`, `ООО "ЦЕНТРИНЖИНИРИНГ"`).
+  2. В `RepairsService.clientLookup` текстовый поиск по `query` делал `queryOne` с `LIMIT 1`, не делал `LEFT JOIN companies`, не поддерживал `company_query` и не возвращал список компаний с привязанными контактами.
+  3. В `RepairsService.buildRepairsWhereClause` поиск по таблице `/repairs` не искал по `ct.company_name` / `companies.name` / `companies.inn`; в `CompaniesService.list` не было нормализации пробелов и токенизации; в `ContactsService.list` не было `comp.inn`.
+- **Что изменено:**
+  - `backend/src/modules/repairs/repairs.types.ts`, `repairs.routes.ts`, `repairs.service.ts`: `ClientLookupCompanyCandidateDTO`, `company_query`, множественный поиск контактов через `LEFT JOIN companies`, batch-поиск `companyCandidates` с контактами и орфанными `company_name`, поиск по компании/ИНН в `buildRepairsWhereClause`.
+  - `backend/src/modules/crm/companies/companies.service.ts`, `backend/src/modules/crm/contacts/contacts.service.ts`: нормализация пробелов, многотокенный `ILIKE` + `legal_address` для компаний и `comp.inn` для контактов.
+  - `frontend/src/lib/api/use-repairs.ts`, `frontend/src/components/repairs/RepairClientSection.tsx`, `frontend/src/components/repairs/detail/ContactPickerModal.tsx`: dropdown поиска компаний (автозаполнение реквизитов и контакта / выбор из 2+ контактов), dropdown поиска в «ФИО клиента *», обновлён placeholder `ContactPickerModal`.
+  - Тесты: расширены `backend/src/tests/repair-phone-lookup.test.ts` и `frontend/src/components/repairs/RepairClientSection.test.tsx`.
+- **Где ещё используется:** `RepairIntakeModal` (`/repairs`, `/repairs/history`), `CompaniesService.list` (`CompanyPickerModal`, `CreateSupplierOrderModal`, `EditSupplierOrderModal`, `WarehouseIntakeDialog`, `/crm/companies`), `ContactsService.list` (`ContactPickerModal`, `/crm/contacts`).
+- **Статус выкладки:** не деплоилось и не коммитилось (по условию задачи).
+
 ## 2026-12-25: Резервная веерная доставка автосообщений (fallback fan-out) и показ ошибок в журнале
 - **Root Cause (подтверждено по прод-БД `remtoua`):**
   1. Правило «21 день. напоминание» (`70930bbe-93ba-47df-b337-437e592af3cd`, `retention_inactive`) использует `channel_mode = 'last_active'` и `target_channels = {max, telegram, whatsapp}`. Для 4 сделок без истории `deal_messages` `ContactChannelResolver.resolveChannelsForDeal` выбрал только `max`.

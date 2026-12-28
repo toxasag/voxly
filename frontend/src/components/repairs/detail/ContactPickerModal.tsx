@@ -70,7 +70,7 @@ export function ContactPickerModal({
               autoFocus
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Поиск по имени, фамилии или номеру телефона..."
+              placeholder="Поиск по имени, фамилии, телефону или компании..."
               className="w-full h-8 pl-8 pr-3 rounded-[6px] border border-[#e5e5e5] bg-white text-xs text-[#111111] placeholder:text-[#888888] focus:border-[#4a38f5] focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/20"
             />
           </div>

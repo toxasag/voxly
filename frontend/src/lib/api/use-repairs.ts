@@ -153,6 +153,29 @@ export interface ClientLookupCandidateDTO {
   score: number;
 }
 
+export interface ClientLookupCompanyContactDTO {
+  id: string;
+  firstName: string;
+  lastName: string;
+  middleName: string;
+  fullName: string;
+  phone: string;
+  email: string | null;
+}
+
+export interface ClientLookupCompanyCandidateDTO {
+  id: string;
+  name: string;
+  inn: string;
+  ogrn: string;
+  bik: string;
+  accountNumber: string;
+  legalAddress: string;
+  phone: string;
+  email: string;
+  contacts: ClientLookupCompanyContactDTO[];
+}
+
 export interface ClientLookupResultDTO {
   found: boolean;
   client: {
@@ -176,6 +199,7 @@ export interface ClientLookupResultDTO {
   } | null;
   activeDeals: ClientLookupDealDTO[];
   candidates?: ClientLookupCandidateDTO[];
+  companyCandidates?: ClientLookupCompanyCandidateDTO[];
   suggestedName?: string | null;
   suggestedSource?: "telegram" | "whatsapp" | "max" | "crm" | null;
   sources?: ClientMessengerSourceDTO[];
@@ -740,7 +764,8 @@ export const repairKeys = {
   parts: (id: string) => ["repairs", "parts", id] as const,
   notes: (id: string) => ["repairs", "notes", id] as const,
   photos: (id: string) => ["repairs", "photos", id] as const,
-  clientLookup: (params: { phone?: string; query?: string }) => ["repairs", "client-lookup", params] as const,
+  clientLookup: (params: { phone?: string; query?: string; companyQuery?: string }) =>
+    ["repairs", "client-lookup", params] as const,
   dictionaries: ["repairs", "dictionaries"] as const,
   servicesCatalog: ["repairs", "services-catalog"] as const,
   equipmentHistoryAll: ["repairs", "equipment", "history"] as const,
@@ -872,18 +897,23 @@ export function useRepairPhotos(id: string | null): UseQueryResult<RepairPhotoDT
 export function useRepairClientLookup(params: {
   phone?: string;
   query?: string;
+  companyQuery?: string;
   enabled?: boolean;
 }): UseQueryResult<ClientLookupResultDTO, ApiClientError> {
   const phone = params.phone?.trim() ?? "";
-  const query = params.query?.trim() ?? "";
-  const isEnabled = (params.enabled ?? true) && (phone.replace(/\D/g, "").length >= 3 || query.length >= 2);
+  const query = (params.query ?? "").trim().replace(/\s+/g, " ");
+  const companyQuery = (params.companyQuery ?? "").trim().replace(/\s+/g, " ");
+  const isEnabled =
+    (params.enabled ?? true) &&
+    (phone.replace(/\D/g, "").length >= 3 || query.length >= 2 || companyQuery.length >= 2);
 
   return useQuery<ClientLookupResultDTO, ApiClientError>({
-    queryKey: repairKeys.clientLookup({ phone, query }),
+    queryKey: repairKeys.clientLookup({ phone, query, companyQuery }),
     queryFn: async () => {
       const searchParams = new URLSearchParams();
       if (phone) searchParams.set("phone", phone);
       if (query) searchParams.set("query", query);
+      if (companyQuery) searchParams.set("company_query", companyQuery);
       const res = await apiClient.get<ClientLookupResultDTO>(`${BASE_PATH}/client-lookup?${searchParams.toString()}`);
       return res.data;
     },
