@@ -819,9 +819,14 @@ export class CrmPipelineService {
         const safeFirstName = contact.first_name ?? "";
         const safeLastName = contact.last_name ?? "";
         const isCurrentPlaceholder = isPlaceholderName(safeFirstName, safeLastName);
+        const isForwardedMessage = input.sourceMetadata?.is_forwarded === true;
+        const hasFullRealName =
+          !isCurrentPlaceholder &&
+          safeFirstName.trim().length >= 2 &&
+          safeLastName.trim().length >= 2;
 
         const identity = resolveContactIdentity({
-          messageText: input.text,
+          messageText: isForwardedMessage ? undefined : input.text,
           channelMetadata: {
             senderName: input.senderName,
             email: input.senderEmail,
@@ -836,12 +841,15 @@ export class CrmPipelineService {
           },
         });
 
-        const shouldUpdateContact = identity && !isBannedName(identity.firstName) && !isBannedName(identity.lastName) && (
-          isCurrentPlaceholder ||
-          identity.source === "message_body" ||
-          identity.source === "email_signature" ||
-          (!safeLastName && Boolean(identity.lastName))
-        );
+        const shouldUpdateContact =
+          identity &&
+          !isBannedName(identity.firstName) &&
+          !isBannedName(identity.lastName) &&
+          !hasFullRealName &&
+          (isCurrentPlaceholder ||
+            identity.source === "message_body" ||
+            identity.source === "email_signature" ||
+            (!safeLastName && Boolean(identity.lastName)));
 
         if (shouldUpdateContact && identity && (identity.firstName !== safeFirstName || (identity.lastName || "") !== safeLastName)) {
           await tx.query(
@@ -913,8 +921,9 @@ export class CrmPipelineService {
         if (input.geo) customFields.geo = input.geo;
 
         const initialName = contactNameFrom(enrichedInput);
+        const isForwardedMessage = input.sourceMetadata?.is_forwarded === true;
         const resolvedIdentity = resolveContactIdentity({
-          messageText: input.text,
+          messageText: isForwardedMessage ? undefined : input.text,
           channelMetadata: {
             senderName: enrichedInput.senderName,
             email: enrichedInput.senderEmail,

@@ -9,9 +9,21 @@ import { localDateInputToIso, toLocalDateKey } from "@/lib/utils";
 import { formatRub } from "@/lib/utils/format";
 import { useOverlay } from "@/lib/utils/use-scroll-lock";
 
+export type SalePaymentTarget = Pick<
+  WarehouseSaleDTO,
+  | "dealId"
+  | "dealTitle"
+  | "orderNumber"
+  | "totalAmount"
+  | "paidAmount"
+  | "remainingAmount"
+  | "invoiceId"
+  | "invoiceNumber"
+>;
+
 interface SalePaymentModalProps {
   open: boolean;
-  sale: WarehouseSaleDTO | null;
+  sale: SalePaymentTarget | null;
   onClose: () => void;
   onSuccess?: () => void;
 }

@@ -13,6 +13,8 @@ const syncElbaMutateAsync = vi.fn();
 const openPrintMock = vi.fn();
 const downloadBlobMock = vi.fn();
 const refetchMock = vi.fn();
+const refetchPaymentsMock = vi.fn();
+const useTransactionsMock = vi.fn();
 
 let mockDocuments: InvoiceDTO[] = [];
 
@@ -78,7 +80,19 @@ vi.mock("@/lib/api/use-invoices", () => ({
     mutateAsync: syncElbaMutateAsync,
     isPending: false,
   })),
+  useAccounts: vi.fn(() => ({
+    data: [{ id: "acc-1", name: "Основная касса", balance: 15000, isDefault: true }],
+    isLoading: false,
+  })),
+  useTransactions: (...args: unknown[]) => useTransactionsMock(...args),
   openInvoiceRfPrintWindow: (...args: unknown[]) => openPrintMock(...args),
+}));
+
+vi.mock("@/lib/api/use-warehouse", () => ({
+  usePayWarehouseSale: vi.fn(() => ({
+    mutateAsync: vi.fn().mockResolvedValue({ transactionId: "tx-1", invoiceMarkedPaid: false }),
+    isPending: false,
+  })),
 }));
 
 vi.mock("sonner", () => ({
@@ -181,6 +195,10 @@ describe("DealDocumentsSection", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockDocuments = [];
+    useTransactionsMock.mockReturnValue({
+      data: { items: [] },
+      refetch: refetchPaymentsMock,
+    });
     createInvoiceMutateAsync.mockResolvedValue(makeDoc("proposal"));
     sendInvoiceMutateAsync.mockResolvedValue({ success: true, channels: ["Telegram"], message: "ok" });
     openPrintMock.mockResolvedValue(undefined);
@@ -247,5 +265,70 @@ describe("DealDocumentsSection", () => {
       window.URL.createObjectURL = origCreateObjectURL;
       window.URL.revokeObjectURL = origRevokeObjectURL;
     }
+  });
+
+  it("shows Принять оплату, Сформировать КП and Сформировать счёт for unpaid deal with products and no invoice (0f36d8cc)", () => {
+    const deal: DealDTO = {
+      ...makeDeal(),
+      id: "0f36d8cc-d569-4e7e-9fcc-663366e6e9e3",
+      title: "Баллоны",
+      budget: 700,
+      contactName: "Сергей Истра",
+    };
+    const items: DealItemDTO[] = [
+      {
+        ...makeItems()[0]!,
+        dealId: deal.id,
+        name: "Газовый баллон Yifeng Premium 165A- с красным клапаном",
+        price: 350,
+        costPrice: 200,
+        quantity: 2,
+        totalAmount: 700,
+      },
+    ];
+
+    render(<DealDocumentsSection deal={deal} items={items} />);
+
+    const payBtn = screen.getByRole("button", { name: /^Принять оплату$/i }) as HTMLButtonElement;
+    const kpBtn = screen.getByRole("button", { name: /^Сформировать КП$/i }) as HTMLButtonElement;
+    const invBtn = screen.getByRole("button", { name: /^Сформировать счёт$/i }) as HTMLButtonElement;
+
+    expect(payBtn.disabled).toBe(false);
+    expect(kpBtn.disabled).toBe(false);
+    expect(invBtn.disabled).toBe(false);
+
+    fireEvent.click(payBtn);
+
+    expect(screen.getByText("Принять оплату по продаже")).toBeDefined();
+    expect(screen.getByDisplayValue("700")).toBeDefined();
+    expect(screen.getByText(/Сделка · Баллоны/i)).toBeDefined();
+  });
+
+  it("shows Оплачено badge and disables payment button when income transactions cover deal total", () => {
+    const deal: DealDTO = {
+      ...makeDeal(),
+      id: "0f36d8cc-d569-4e7e-9fcc-663366e6e9e3",
+      title: "Баллоны",
+      budget: 700,
+    };
+    const items: DealItemDTO[] = [
+      {
+        ...makeItems()[0]!,
+        dealId: deal.id,
+        price: 350,
+        quantity: 2,
+        totalAmount: 700,
+      },
+    ];
+    useTransactionsMock.mockReturnValue({
+      data: { items: [{ id: "tx-1", amount: 700 }] },
+      refetch: refetchPaymentsMock,
+    });
+
+    render(<DealDocumentsSection deal={deal} items={items} />);
+
+    const paidBtn = screen.getByRole("button", { name: /^Оплачено$/i }) as HTMLButtonElement;
+    expect(paidBtn.disabled).toBe(true);
+    expect(screen.getByText(/Оплачено 700/i)).toBeDefined();
   });
 });
