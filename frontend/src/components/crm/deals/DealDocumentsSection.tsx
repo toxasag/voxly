@@ -17,12 +17,17 @@ import {
   Receipt,
   Send,
   Trash2,
+  Wallet,
 } from "lucide-react";
 import { Guard } from "@/components/shared/Guard";
 import {
   InvoiceEditModal,
   type EditableInvoiceData,
 } from "@/components/finance/InvoiceEditModal";
+import {
+  SalePaymentModal,
+  type SalePaymentTarget,
+} from "@/components/warehouse/SalePaymentModal";
 import { GenerateDealDocumentModal } from "@/components/crm/deals/GenerateDealDocumentModal";
 import { apiClient } from "@/lib/api/apiClient";
 import type { DealDTO, DealItemDTO } from "@/lib/api/use-deals";
@@ -35,6 +40,7 @@ import {
   useMarkInvoicePaid,
   useSendInvoice,
   useSyncInvoiceToElba,
+  useTransactions,
   type InvoiceDocumentType,
   type InvoiceDTO,
   type SendInvoicePayload,
@@ -113,6 +119,15 @@ export const DealDocumentsSection = memo(function DealDocumentsSection({
   });
   const documents = docsRes?.items ?? [];
 
+  const {
+    data: incomeTxRes,
+    refetch: refetchPayments,
+  } = useTransactions({
+    dealId: deal.id,
+    type: "income",
+    limit: 100,
+  });
+
   const { data: organizations = [] } = useFinanceOrganizations();
   const hasElbaConfigured = organizations.some(
     (o) => o.elbaEnabled && o.elbaHasApiKey && o.elbaOrganizationId,
@@ -126,6 +141,7 @@ export const DealDocumentsSection = memo(function DealDocumentsSection({
 
   const [generatorType, setGeneratorType] = useState<InvoiceDocumentType | null>(null);
   const [editingDoc, setEditingDoc] = useState<InvoiceDTO | null>(null);
+  const [paymentModalOpen, setPaymentModalOpen] = useState(false);
   const [printingId, setPrintingId] = useState<string | null>(null);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [sendingId, setSendingId] = useState<string | null>(null);
@@ -164,6 +180,34 @@ export const DealDocumentsSection = memo(function DealDocumentsSection({
   }, [sendMenuState]);
 
   const hasBillableItems = items.some((it) => it.totalAmount > 0 || it.price > 0);
+  const dealTotalAmount =
+    Math.round(
+      (items.reduce((sum, it) => sum + Number(it.totalAmount || 0), 0) ||
+        Number(deal.budget ?? 0)) * 100,
+    ) / 100;
+  const paidAmount =
+    Math.round(
+      (incomeTxRes?.items ?? []).reduce((sum, tx) => sum + Number(tx.amount || 0), 0) * 100,
+    ) / 100;
+  const remainingAmount = Math.max(0, Math.round((dealTotalAmount - paidAmount) * 100) / 100);
+  const isFullyPaid = dealTotalAmount > 0 && remainingAmount <= 0.01;
+  const unpaidInvoice =
+    documents.find(
+      (doc) =>
+        doc.documentType !== "proposal" &&
+        doc.status !== "paid" &&
+        doc.status !== "cancelled",
+    ) ?? null;
+  const salePaymentTarget: SalePaymentTarget = {
+    dealId: deal.id,
+    dealTitle: deal.title,
+    orderNumber: unpaidInvoice ? `Счёт № ${unpaidInvoice.invoiceNumber}` : "Сделка",
+    totalAmount: dealTotalAmount,
+    paidAmount,
+    remainingAmount,
+    invoiceId: unpaidInvoice?.id ?? null,
+    invoiceNumber: unpaidInvoice?.invoiceNumber ?? null,
+  };
 
   const handlePrint = useCallback(async (doc: InvoiceDTO) => {
     try {
@@ -275,13 +319,14 @@ export const DealDocumentsSection = memo(function DealDocumentsSection({
         await markInvoicePaid.mutateAsync({ id: doc.id, payload: {} });
         toast.success(`Счёт № ${doc.invoiceNumber} отмечен как оплаченный`);
         void refetchDocs();
+        void refetchPayments();
       } catch (err: unknown) {
         toast.error(err instanceof Error ? err.message : "Не удалось отметить оплату");
       } finally {
         setMarkingPaidId(null);
       }
     },
-    [markInvoicePaid, refetchDocs],
+    [markInvoicePaid, refetchDocs, refetchPayments],
   );
 
   const handleSyncToElba = useCallback(
@@ -358,7 +403,7 @@ export const DealDocumentsSection = memo(function DealDocumentsSection({
       <div className="rounded-[8px] border border-[#e5e5e5] bg-white shadow-2xs overflow-hidden">
         {/* Header + action buttons */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#e5e5e5] px-4 py-3">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <FileText className="h-4 w-4 text-[#4a38f5]" />
             <h4 className="text-xs font-semibold text-[#111111]">
               Документы по сделке (КП и счета)
@@ -368,10 +413,47 @@ export const DealDocumentsSection = memo(function DealDocumentsSection({
                 </span>
               )}
             </h4>
+            {paidAmount > 0 && (
+              <span
+                className={cn(
+                  "inline-flex items-center rounded-[4px] border px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums",
+                  isFullyPaid
+                    ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                    : "border-amber-200 bg-amber-50 text-amber-800",
+                )}
+              >
+                Оплачено {formatRub(paidAmount)} / {formatRub(dealTotalAmount)}
+              </span>
+            )}
           </div>
 
           <Guard requiredPermission="finance:write">
             <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setPaymentModalOpen(true)}
+                disabled={!hasBillableItems || isFullyPaid}
+                title={
+                  isFullyPaid
+                    ? "Вся сумма по сделке уже оплачена"
+                    : hasBillableItems
+                      ? "Принять оплату по сделке и зачислить в кассу/на счёт"
+                      : "Сначала добавьте товары или услуги с ценой"
+                }
+                className={cn(
+                  "inline-flex h-7 items-center gap-1.5 rounded-[6px] px-2.5 text-xs font-medium transition-colors",
+                  isFullyPaid || !hasBillableItems
+                    ? "border border-[#e5e5e5] bg-[#f5f5f5] text-[#888888] cursor-not-allowed opacity-70"
+                    : "bg-emerald-600 text-white shadow-2xs hover:bg-emerald-700 cursor-pointer",
+                )}
+              >
+                {isFullyPaid ? (
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                ) : (
+                  <Wallet className="h-3.5 w-3.5" />
+                )}
+                <span>{isFullyPaid ? "Оплачено" : "Принять оплату"}</span>
+              </button>
               <button
                 type="button"
                 onClick={() => setGeneratorType("proposal")}
@@ -691,6 +773,17 @@ export const DealDocumentsSection = memo(function DealDocumentsSection({
         invoice={editableDoc}
         onClose={() => setEditingDoc(null)}
         onSaved={() => void refetchDocs()}
+      />
+
+      {/* Приём оплаты по сделке (переиспользуемая модалка склада/финансов) */}
+      <SalePaymentModal
+        open={paymentModalOpen}
+        sale={paymentModalOpen ? salePaymentTarget : null}
+        onClose={() => setPaymentModalOpen(false)}
+        onSuccess={() => {
+          void refetchDocs();
+          void refetchPayments();
+        }}
       />
 
       {/* Портал меню отправки клиенту */}
