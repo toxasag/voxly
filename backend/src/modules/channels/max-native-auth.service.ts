@@ -4,15 +4,19 @@ import { withTenant } from "../../db/client.js";
 import { encryptSecret } from "../../services/credentials-cipher.js";
 import { AppError } from "../../plugins/errorHandler.js";
 import {
+  buildMaxAndroidUserAgent,
+  buildMaxDesktopUserAgent,
   buildMaxUserAgent,
   MAX_SEQ_LIMIT,
-  MAX_WS_ENDPOINT,
   MaxCommand,
   MaxOpcode,
   normalizeUuidDeviceId,
-  openMaxWebSocket,
+  openMaxTransport,
   packMaxFrame,
   unpackMaxFrame,
+  type MaxClientMode,
+  type MaxRpcTransport,
+  type MaxUserAgentPayload,
 } from "../messaging/adapters/max/max-protocol.js";
 import { MaxTsAdapter } from "../messaging/adapters/max/MaxTsAdapter.js";
 import { messagingRegistry } from "../messaging/messaging-registry.js";
@@ -31,7 +35,9 @@ const MAX_QR_REFRESHES = 10;
 const AUTH_IDLE_TTL_MS = 15 * 60_000;
 
 interface AuthRpcSocket {
-  ws: WebSocket;
+  transport: MaxRpcTransport;
+  mode: MaxClientMode;
+  userAgent: MaxUserAgentPayload;
   rpc: (opcode: number, payload: unknown, timeoutMs?: number) => Promise<Record<string, unknown>>;
   close: () => void;
 }
@@ -154,8 +160,17 @@ export class MaxNativeAuthService {
     return null;
   }
 
-  private async openInitializedSocket(deviceId: string): Promise<AuthRpcSocket> {
-    const ws = openMaxWebSocket(MAX_WS_ENDPOINT);
+  private async openInitializedSocket(
+    deviceId: string,
+    mode: MaxClientMode = "desktop",
+  ): Promise<AuthRpcSocket> {
+    const transport = openMaxTransport(mode);
+    const userAgent =
+      mode === "android"
+        ? buildMaxAndroidUserAgent(null)
+        : mode === "desktop"
+          ? buildMaxDesktopUserAgent(null)
+          : buildMaxUserAgent(null);
     let seq = 0;
     const pending = new Map<
       number,
@@ -163,35 +178,44 @@ export class MaxNativeAuthService {
     >();
 
     const rpc = (opcode: number, payload: unknown, timeoutMs = 15_000): Promise<Record<string, unknown>> => {
-      if (ws.readyState !== WebSocket.OPEN) {
-        return Promise.reject(new Error("MAX WebSocket не подключён"));
+      if (!transport.isOpen) {
+        return Promise.reject(new Error("MAX соединение не активно"));
       }
       if (seq >= MAX_SEQ_LIMIT) {
         seq = 0;
       }
       const id = ++seq;
-      const frame = packMaxFrame({ cmd: MaxCommand.REQUEST, seq: id, opcode, payload });
+      const frame = packMaxFrame({
+        ver: transport.protocolVersion,
+        cmd: MaxCommand.REQUEST,
+        seq: id,
+        opcode,
+        payload,
+      });
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
           pending.delete(id);
           reject(new Error(`MAX auth RPC timeout opcode=${opcode}`));
         }, timeoutMs);
         pending.set(id, { resolve, reject, timer });
-        ws.send(frame);
+        transport.send(frame);
       });
     };
 
-    ws.addEventListener("message", (event) => {
+    transport.onFrame((raw) => {
       try {
-        const raw =
-          event.data instanceof ArrayBuffer
-            ? Buffer.from(new Uint8Array(event.data))
-            : Buffer.from(event.data as Uint8Array);
         const frame = unpackMaxFrame<Record<string, unknown>>(raw);
 
         if (frame.cmd === MaxCommand.REQUEST) {
           if (frame.opcode === MaxOpcode.PING) {
-            ws.send(packMaxFrame({ cmd: MaxCommand.ACK, seq: frame.seq, opcode: MaxOpcode.PING }));
+            transport.send(
+              packMaxFrame({
+                ver: transport.protocolVersion,
+                cmd: MaxCommand.ACK,
+                seq: frame.seq,
+                opcode: MaxOpcode.PING,
+              }),
+            );
           }
           return;
         }
@@ -216,20 +240,24 @@ export class MaxNativeAuthService {
 
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
-        try {
-          ws.close();
-        } catch {}
-        reject(new Error("Таймаут подключения к web.max.ru"));
+        transport.close();
+        reject(new Error("Таймаут подключения к серверу MAX"));
       }, 15_000);
-      ws.addEventListener("open", () => {
+      transport.onOpen(() => {
         clearTimeout(timer);
         resolve();
       });
-      ws.addEventListener("error", () => {
+      transport.onError((err) => {
         clearTimeout(timer);
-        reject(new Error("Ошибка соединения с wss://api.oneme.ru/websocket"));
+        reject(
+          new Error(
+            mode === "web"
+              ? "Ошибка соединения с wss://api.oneme.ru/websocket"
+              : `Ошибка TLS-соединения с api.oneme.ru:443 (${err.message})`,
+          ),
+        );
       });
-      ws.addEventListener("close", () => {
+      transport.onClose(() => {
         for (const [id, wait] of pending.entries()) {
           clearTimeout(wait.timer);
           pending.delete(id);
@@ -239,18 +267,18 @@ export class MaxNativeAuthService {
     });
 
     await rpc(MaxOpcode.SESSION_INIT, {
-      userAgent: buildMaxUserAgent(null),
+      userAgent,
       deviceId,
       clientSessionId: BigInt(Date.now()),
     });
 
     return {
-      ws,
+      transport,
+      mode,
+      userAgent,
       rpc,
       close: () => {
-        try {
-          ws.close();
-        } catch {}
+        transport.close();
       },
     };
   }
@@ -308,7 +336,7 @@ export class MaxNativeAuthService {
       draftsSync: typeof loginResp.draftsSync === "number" ? loginResp.draftsSync : -1,
       presenceSync: typeof loginResp.presenceSync === "number" ? loginResp.presenceSync : -1,
       configHash: typeof loginResp.configHash === "string" ? loginResp.configHash : "",
-      userAgent: buildMaxUserAgent(null),
+      userAgent: opts.socket.userAgent,
     };
 
     const encryptedSession = encryptSecret(JSON.stringify(sessionBackup));
@@ -343,6 +371,7 @@ export class MaxNativeAuthService {
         provider: "native-ts",
         deviceId: opts.deviceId,
         phone,
+        user_agent: opts.socket.userAgent,
         encrypted_session: encryptedSession,
         encrypted_token: encryptedToken,
         session_backed_up_at: new Date().toISOString(),
@@ -458,7 +487,15 @@ export class MaxNativeAuthService {
 
   private async runQrLoop(state: NativeQrSessionState): Promise<void> {
     try {
-      const socket = await this.openInitializedSocket(state.deviceId);
+      let socket: AuthRpcSocket;
+      let firstQrInfo: Record<string, unknown> | null = null;
+      try {
+        socket = await this.openInitializedSocket(state.deviceId, "desktop");
+        firstQrInfo = await socket.rpc(MaxOpcode.GET_QR, {});
+      } catch {
+        // Fallback на WebSocket web.max.ru, если TLS DESKTOP недоступен
+        socket = await this.openInitializedSocket(state.deviceId, "web");
+      }
       if (state.cancelled) {
         socket.close();
         return;
@@ -467,7 +504,9 @@ export class MaxNativeAuthService {
 
       let confirmedTrackId: string | null = null;
       for (let attempt = 0; attempt < MAX_QR_REFRESHES && !state.cancelled; attempt++) {
-        const qrInfo = await socket.rpc(MaxOpcode.GET_QR, {});
+        const qrInfo =
+          attempt === 0 && firstQrInfo ? firstQrInfo : await socket.rpc(MaxOpcode.GET_QR, {});
+        firstQrInfo = null;
         const trackId = String(qrInfo.trackId ?? "");
         const qrLink = String(qrInfo.qrLink ?? "");
         const expiresAt = Number(qrInfo.expiresAt ?? Date.now() + 60_000);
@@ -654,7 +693,7 @@ export class MaxNativeAuthService {
     }
 
     const deviceId = await this.resolveDeviceId(input.tenantId, input.botId);
-    const socket = await this.openInitializedSocket(deviceId);
+    const socket = await this.openInitializedSocket(deviceId, "android");
 
     try {
       let res: Record<string, unknown>;

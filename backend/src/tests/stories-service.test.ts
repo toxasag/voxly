@@ -15,6 +15,13 @@ import {
   signVkOAuthState,
   verifyVkOAuthState,
 } from "../modules/stories/vk-stories.service.js";
+import {
+  buildMaxAndroidUserAgent,
+  buildMaxDesktopUserAgent,
+  buildMaxStorySettingsBitmask,
+  MaxStorySettingBit,
+  resolveMaxClientMode,
+} from "../modules/messaging/adapters/max/max-protocol.js";
 
 function makeStoryRow(overrides: Record<string, unknown> = {}) {
   const now = new Date().toISOString();
@@ -431,5 +438,98 @@ describe("OAuth HMAC state (Instagram & VK)", () => {
     nowSpy.mockReturnValueOnce(2_000 + 16 * 60 * 1000);
     expect(() => verifyVkOAuthState(oldState)).toThrow();
     nowSpy.mockRestore();
+  });
+});
+
+describe("MAX protocol v11 app profiles & stories helpers", () => {
+  const service = new StoriesService();
+  const tenantId = "11111111-1111-1111-1111-111111111111";
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    clearOutboundSenders();
+    vi.spyOn(queueManager, "enqueue").mockResolvedValue("job-1" as unknown as never);
+  });
+
+  it("resolveMaxClientMode корректно определяет android / desktop / web", () => {
+    expect(resolveMaxClientMode({ deviceType: "ANDROID" })).toBe("android");
+    expect(resolveMaxClientMode({ deviceType: "DESKTOP" })).toBe("desktop");
+    expect(resolveMaxClientMode({ deviceType: "WEB" })).toBe("web");
+    expect(resolveMaxClientMode(null)).toBe("web");
+  });
+
+  it("buildMaxAndroidUserAgent и buildMaxDesktopUserAgent формируют профили приложения v26.46.0", () => {
+    const androidUa = buildMaxAndroidUserAgent(null);
+    expect(androidUa.deviceType).toBe("ANDROID");
+    expect(androidUa.appVersion).toBe("26.46.0");
+    expect(androidUa.buildNumber).toBe(6964);
+    expect(androidUa.pushDeviceType).toBe("GCM");
+
+    const desktopUa = buildMaxDesktopUserAgent(null);
+    expect(desktopUa.deviceType).toBe("DESKTOP");
+    expect(desktopUa.appVersion).toBe("26.46.0");
+    expect(desktopUa.deviceName).toBe("Desktop");
+  });
+
+  it("buildMaxStorySettingsBitmask кодирует приватность и запрет сохранения по StorySettingsModel", () => {
+    const allWithSave = buildMaxStorySettingsBitmask("all", false);
+    expect(allWithSave & MaxStorySettingBit.ALL).toBe(MaxStorySettingBit.ALL);
+    expect(allWithSave & MaxStorySettingBit.CONTACTS_ONLY).toBe(0);
+    expect(allWithSave & MaxStorySettingBit.CAN_SAVE).toBe(MaxStorySettingBit.CAN_SAVE);
+
+    const contactsNoSave = buildMaxStorySettingsBitmask("contacts", true);
+    expect(contactsNoSave & MaxStorySettingBit.CONTACTS_ONLY).toBe(MaxStorySettingBit.CONTACTS_ONLY);
+    expect(contactsNoSave & MaxStorySettingBit.ALL).toBe(0);
+    expect(contactsNoSave & MaxStorySettingBit.CAN_SAVE).toBe(0);
+  });
+
+  it("StoriesService.create публикует сторис в MAX через зарегистрированный publisher", async () => {
+    const insertedRow = makeStoryRow({
+      id: "story-max-pub-1",
+      channelAccountId: "acc-max-1",
+      channel_account_id: "acc-max-1",
+      channel: "max",
+      status: "scheduled",
+    });
+    const publishedRow = makeStoryRow({
+      id: "story-max-pub-1",
+      channel_account_id: "acc-max-1",
+      channel: "max",
+      status: "published",
+      external_story_id: "987654321",
+    });
+
+    const maxPayloads: unknown[] = [];
+    registerStoryPublisher("max", async (payload) => {
+      maxPayloads.push(payload);
+      return { ok: true, externalId: "987654321", externalMeta: { clientMode: "desktop" } };
+    });
+
+    vi.spyOn(dbClient, "queryOne").mockImplementation(async (sql: string) => {
+      if (sql.includes("INSERT INTO story_posts")) return insertedRow as unknown as never;
+      if (sql.includes("SELECT sp.*") && sql.includes("FROM story_posts sp")) {
+        return insertedRow as unknown as never;
+      }
+      if (sql.includes("UPDATE story_posts") && sql.includes("status = 'published'")) {
+        return publishedRow as unknown as never;
+      }
+      return null as unknown as never;
+    });
+
+    const created = await service.create(tenantId, {
+      channelAccountId: "acc-max-1",
+      channel: "max",
+      mediaUrl: "https://storage.getvoxly.ru/stories/max.jpg",
+      linkUrl: "https://remtoua.getvoxly.ru",
+      text: "Сторис в MAX",
+    });
+
+    expect(created.status).toBe("published");
+    expect(created.externalStoryId).toBe("987654321");
+    expect(maxPayloads).toHaveLength(1);
+    expect(maxPayloads[0]).toMatchObject({
+      channelAccountId: "acc-max-1",
+      linkUrl: "https://remtoua.getvoxly.ru",
+    });
   });
 });

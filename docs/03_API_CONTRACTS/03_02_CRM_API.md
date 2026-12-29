@@ -730,7 +730,7 @@ upsert по `(tenant_id, user_id, table_id)`.
 
 | Метод | Путь | Назначение |
 |---|---|---|
-| `GET` | `/capabilities` | Список подключённых аккаунтов с матрицей возможностей (`telegram`, `telegram_bot`, `whatsapp`, `instagram`, `vk`, `max`), суточным использованием и флагами `oauthConfigured`. |
+| `GET` | `/capabilities` | Список подключённых аккаунтов с матрицей возможностей (`telegram`, `telegram_bot`, `whatsapp`, `instagram`, `vk`, `max`), суточным использованием и флагами `oauthConfigured`. MAX использует нативные опкоды приложения (`80`/`82` → `215` / `218`, битовая маска `StorySettingsModel`, `clickableLink`, TLS `api.oneme.ru:443` `ver=11`). |
 | `GET` | `/calendar` | Выборка сторис за диапазон (`?from=`, `?to=`, `?channel=`, `?channelAccountId=`, `?status=`, до 500 записей). |
 | `GET` | `/` | Журнал сторис с пагинацией и фильтрами. |
 | `GET` | `/:id` | Одна сторис. |

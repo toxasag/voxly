@@ -7,13 +7,21 @@
 // ---------------------------------------------------------------------------
 
 import { randomUUID } from "node:crypto";
+import tls from "node:tls";
 import * as zlib from "node:zlib";
 
 export const MAX_WS_ENDPOINT = "wss://api.oneme.ru/websocket";
+export const MAX_TLS_HOST = "api.oneme.ru";
+export const MAX_TLS_PORT = 443;
+export const MAX_APP_PROTOCOL_VERSION = 11;
 export const MAX_ORIGIN = "https://web.max.ru";
 export const MAX_APP_VERSION = "26.12.2";
+export const MAX_ANDROID_APP_VERSION = "26.46.0";
+export const MAX_ANDROID_BUILD_NUMBER = 6964;
 export const MAX_DEFAULT_HEADER_UA =
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36";
+
+export type MaxClientMode = "android" | "desktop" | "web";
 
 export const FATAL_MAX_AUTH_ERRORS: ReadonlySet<string> = new Set([
   "login.token",
@@ -25,20 +33,76 @@ export const FATAL_MAX_AUTH_ERRORS: ReadonlySet<string> = new Set([
 ]);
 
 export interface MaxUserAgentPayload {
-  deviceType: "WEB";
-  pushDeviceType: "WEBPUSH";
+  deviceType: "WEB" | "ANDROID" | "DESKTOP";
+  pushDeviceType?: string;
   appVersion: string;
+  buildNumber?: number;
+  arch?: string;
   osVersion: string;
   deviceName: string;
-  headerUserAgent: string;
-  isPwa: boolean;
+  headerUserAgent?: string;
+  isPwa?: boolean;
   screen: string;
   locale: string;
   deviceLocale: string;
   timezone: string;
 }
 
+export function resolveMaxClientMode(saved?: Record<string, unknown> | null): MaxClientMode {
+  const raw = typeof saved?.deviceType === "string" ? saved.deviceType.trim().toUpperCase() : "";
+  if (raw === "ANDROID") return "android";
+  if (raw === "DESKTOP") return "desktop";
+  return "web";
+}
+
+export function buildMaxAndroidUserAgent(saved?: Record<string, unknown> | null): MaxUserAgentPayload {
+  return {
+    deviceType: "ANDROID",
+    pushDeviceType:
+      typeof saved?.pushDeviceType === "string" && saved.pushDeviceType
+        ? saved.pushDeviceType
+        : "GCM",
+    appVersion: MAX_ANDROID_APP_VERSION,
+    buildNumber: MAX_ANDROID_BUILD_NUMBER,
+    arch: typeof saved?.arch === "string" && saved.arch ? saved.arch : "arm64-v8a",
+    osVersion:
+      typeof saved?.osVersion === "string" && saved.osVersion ? saved.osVersion : "Android 14",
+    deviceName:
+      typeof saved?.deviceName === "string" && saved.deviceName ? saved.deviceName : "Pixel 8",
+    screen:
+      typeof saved?.screen === "string" && saved.screen
+        ? saved.screen
+        : "xxhdpi 440dpi 1080x2400",
+    locale: typeof saved?.locale === "string" && saved.locale ? saved.locale : "ru",
+    deviceLocale:
+      typeof saved?.deviceLocale === "string" && saved.deviceLocale ? saved.deviceLocale : "ru",
+    timezone:
+      typeof saved?.timezone === "string" && saved.timezone ? saved.timezone : "Europe/Moscow",
+  };
+}
+
+export function buildMaxDesktopUserAgent(saved?: Record<string, unknown> | null): MaxUserAgentPayload {
+  return {
+    deviceType: "DESKTOP",
+    appVersion: MAX_ANDROID_APP_VERSION,
+    osVersion:
+      typeof saved?.osVersion === "string" && saved.osVersion ? saved.osVersion : "Windows 11",
+    deviceName:
+      typeof saved?.deviceName === "string" && saved.deviceName ? saved.deviceName : "Desktop",
+    screen:
+      typeof saved?.screen === "string" && saved.screen ? saved.screen : "1920x1080 1.0x",
+    locale: typeof saved?.locale === "string" && saved.locale ? saved.locale : "ru",
+    deviceLocale:
+      typeof saved?.deviceLocale === "string" && saved.deviceLocale ? saved.deviceLocale : "ru",
+    timezone:
+      typeof saved?.timezone === "string" && saved.timezone ? saved.timezone : "Europe/Moscow",
+  };
+}
+
 export function buildMaxUserAgent(saved?: Record<string, unknown> | null): MaxUserAgentPayload {
+  const mode = resolveMaxClientMode(saved);
+  if (mode === "android") return buildMaxAndroidUserAgent(saved);
+  if (mode === "desktop") return buildMaxDesktopUserAgent(saved);
   return {
     deviceType: "WEB",
     pushDeviceType: "WEBPUSH",
@@ -206,6 +270,135 @@ export function openMaxWebSocket(endpoint = MAX_WS_ENDPOINT): WebSocket {
   return ws;
 }
 
+export interface MaxRpcTransport {
+  readonly mode: MaxClientMode;
+  readonly isOpen: boolean;
+  readonly protocolVersion: number;
+  send(data: Uint8Array): void;
+  close(): void;
+  onOpen(handler: () => void): void;
+  onFrame(handler: (frameBuf: Buffer) => void): void;
+  onClose(handler: () => void): void;
+  onError(handler: (err: Error) => void): void;
+}
+
+export function openMaxTransport(mode: MaxClientMode): MaxRpcTransport {
+  if (mode === "web") {
+    const ws = openMaxWebSocket(MAX_WS_ENDPOINT);
+    return {
+      mode: "web",
+      get isOpen() {
+        return ws.readyState === WebSocket.OPEN;
+      },
+      protocolVersion: MAX_PROTOCOL_VERSION,
+      send(data: Uint8Array) {
+        ws.send(data);
+      },
+      close() {
+        try {
+          ws.close();
+        } catch {}
+      },
+      onOpen(handler) {
+        ws.addEventListener("open", () => handler());
+      },
+      onFrame(handler) {
+        ws.addEventListener("message", (event) => {
+          const buf =
+            event.data instanceof ArrayBuffer
+              ? Buffer.from(new Uint8Array(event.data))
+              : Buffer.from(event.data as Uint8Array);
+          handler(buf);
+        });
+      },
+      onClose(handler) {
+        ws.addEventListener("close", () => handler());
+      },
+      onError(handler) {
+        ws.addEventListener("error", () => handler(new Error("MAX WebSocket error")));
+      },
+    };
+  }
+
+  // Raw TLS transport (ver=11) for ANDROID / DESKTOP app clients on api.oneme.ru:443
+  const socket = tls.connect({
+    host: MAX_TLS_HOST,
+    port: MAX_TLS_PORT,
+    servername: MAX_TLS_HOST,
+  });
+  let openState = false;
+  let rxBuf: Buffer = Buffer.alloc(0);
+  const frameHandlers: Array<(frameBuf: Buffer) => void> = [];
+  const errorHandlers: Array<(err: Error) => void> = [];
+
+  socket.on("secureConnect", () => {
+    openState = true;
+  });
+
+  socket.on("data", (chunk: Buffer | string) => {
+    const data = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+    rxBuf = rxBuf.length === 0 ? data : Buffer.concat([rxBuf, data]);
+    while (rxBuf.length >= MAX_HEADER_SIZE) {
+      const packedLen = rxBuf.readUInt32BE(6);
+      const payloadLen = packedLen & 0x00ffffff;
+      const frameLen = MAX_HEADER_SIZE + payloadLen;
+      if (frameLen > MAX_HEADER_SIZE + MAX_DECOMPRESSED_BYTES) {
+        const err = new Error(`MAX TLS frame exceeds limit: ${frameLen}`);
+        for (const h of errorHandlers) h(err);
+        socket.destroy();
+        return;
+      }
+      if (rxBuf.length < frameLen) break;
+      const frameBuf = rxBuf.subarray(0, frameLen);
+      rxBuf = rxBuf.subarray(frameLen);
+      for (const h of frameHandlers) h(frameBuf);
+    }
+  });
+
+  socket.on("close", () => {
+    openState = false;
+  });
+
+  socket.on("error", (err) => {
+    openState = false;
+    for (const h of errorHandlers) h(err);
+  });
+
+  return {
+    mode,
+    get isOpen() {
+      return openState && !socket.destroyed && socket.writable;
+    },
+    protocolVersion: MAX_APP_PROTOCOL_VERSION,
+    send(data: Uint8Array) {
+      if (!socket.destroyed && socket.writable) {
+        socket.write(data);
+      }
+    },
+    close() {
+      openState = false;
+      try {
+        socket.destroy();
+      } catch {}
+    },
+    onOpen(handler) {
+      socket.on("secureConnect", () => {
+        openState = true;
+        handler();
+      });
+    },
+    onFrame(handler) {
+      frameHandlers.push(handler);
+    },
+    onClose(handler) {
+      socket.on("close", () => handler());
+    },
+    onError(handler) {
+      errorHandlers.push(handler);
+    },
+  };
+}
+
 export const MAX_PROTOCOL_VERSION = 10;
 export const MAX_HEADER_SIZE = 10;
 export const MAX_SEQ_LIMIT = 32767;
@@ -274,6 +467,19 @@ export enum MaxOpcode {
   MSG_GET_DETAILED_REACTIONS = 181,
   TRANSCRIBE_MEDIA = 202,
   PHOTO_URL_REFRESH = 203,
+  STORIES_LIST = 208,
+  STORIES_LIST_BY_OWNER_ID = 209,
+  STORIES_GET_BY_OWNER_ID = 210,
+  STORIES_GET_STATS = 211,
+  STORIES_GET_DETAILED_STATS = 212,
+  STORIES_REACT = 213,
+  STORIES_MARK = 214,
+  STORIES_SEND = 215,
+  NOTIF_STORIES_UPDATE = 216,
+  STORIES_EDIT = 217,
+  STORIES_DELETE = 218,
+  STORIES_HISTORY_GET_BY_OWNER_ID = 219,
+  STORIES_GET_BY_STORY_ID = 220,
   GET_QR = 288,
   GET_QR_STATUS = 289,
   AUTH_QR_APPROVE = 290,
@@ -281,6 +487,38 @@ export enum MaxOpcode {
   NOTIF_TRANSCRIPTION = 293,
   AUTH_PHONE_CALL_STATUS = 294,
   AUDIO_PLAY = 301,
+}
+
+/** Битовая маска StorySettingsModel (из APK MAX v26.46.0, класс Ll0l). */
+export const MaxStorySettingBit = {
+  ALL: 1,
+  CONTACTS_ONLY: 2,
+  CAN_REACT: 4,
+  CAN_REPLY: 8,
+  CAN_OPEN_PROFILE: 16,
+  CAN_HIDE_AUTHOR: 32,
+  CAN_SAVE: 64,
+  CAN_COMPLAIN: 128,
+} as const;
+
+export function buildMaxStorySettingsBitmask(
+  privacy?: string,
+  noforwards?: boolean,
+): number {
+  let mask =
+    privacy === "contacts" || privacy === "close_friends"
+      ? MaxStorySettingBit.CONTACTS_ONLY
+      : MaxStorySettingBit.ALL;
+  mask |=
+    MaxStorySettingBit.CAN_REACT |
+    MaxStorySettingBit.CAN_REPLY |
+    MaxStorySettingBit.CAN_OPEN_PROFILE |
+    MaxStorySettingBit.CAN_HIDE_AUTHOR |
+    MaxStorySettingBit.CAN_COMPLAIN;
+  if (!noforwards) {
+    mask |= MaxStorySettingBit.CAN_SAVE;
+  }
+  return mask;
 }
 
 export interface MaxFrame<T = Record<string, unknown>> {
