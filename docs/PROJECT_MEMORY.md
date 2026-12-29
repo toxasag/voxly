@@ -21,7 +21,7 @@
   - `MaxTsAdapter.ts`, `stories.types.ts`, `server.ts`: `uploadStoryMediaWithRpc`, `publishStory` (с разовым fallback на изолированную TLS `DESKTOP` сессию для старых `web`-сессий), `deleteStory`, включён `max` в `STORY_CHANNEL_CAPABILITIES`, зарегистрированы publisher/deleter в `server.ts`.
   - `StoryEditorSheet.tsx`: Canvas 9:16 burn-in, `mediaAreas` `url` (`clickableLink`), приватность (`Все`/`Только контакты`) и `noforwards` для `max`.
   - Тесты и доки: обновлены `stories-service.test.ts`, `marketing-stories.test.tsx`, `03_02_CRM_API.md`, `CHANGELOG.md`.
-- **Статус выкладки:** локальная реализация и верификация (без деплоя и коммита).
+- **Статус выкладки:** задеплоено на прод (`150.241.98.135`, релиз `20261229T154007Z-1294801`, `backend` и `frontend` `BUILD_EXIT 0`, все 5 контейнеров `healthy`). Обе рабочие MAX-сессии `remtoua` переподключились (`connected`, `2026-12-29 15:43:21 UTC`), проверены HTTP-гейты (`api.getvoxly.ru/health` 200, `getvoxly.ru/login` 200, `remtoua.getvoxly.ru/login` 200, `/marketing/stories` 307, `/api/v1/stories/capabilities` 401, `/oauth/{instagram,vk}/callback` 400). Запушено в `origin/main` и `origin/vtm/1-rol-ty-senior-14`.
 
 ## 2026-12-29: Stories Engine v2 (`/marketing/stories` — календарь, пакетный планировщик 1–10/день, автоудаление, OAuth IG/VK)
 - **Что изменено:**
