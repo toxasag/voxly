@@ -23,6 +23,9 @@
   - имена колонок `INSERT INTO marketplace_modules` в `0155_stories_scheduler_and_oauth_channels.sql` (`billing_kind`, `base_price`, `unit_price`, `is_multi`, `is_available`);
   - изоляция `authenticatePlugin` в отдельном Fastify scope в `backend/src/modules/stories/stories.routes.ts`, чтобы публичные `/oauth/instagram/callback` и `/oauth/vk/callback` возвращали `400 OAUTH_ERROR` вместо `401`.
   - Проверены HTTP-гейты: `api.getvoxly.ru/health` (200), `getvoxly.ru/login` (200), `remtoua.getvoxly.ru/login` (200), `remtoua.getvoxly.ru/marketing/stories` (307), `/api/v1/stories/capabilities` (401 без токена), `/api/v1/stories/oauth/{instagram,vk}/callback` (400 `OAUTH_ERROR`).
+- **Инцидент пустой страницы `/marketing/stories` (2026-12-29):**
+  - **Root cause:** у ранних владельцев в прод-БД (`remtoua@yandex.ru`, `anton@genadich.com`) отсутствовали права `billing:view`, `stories:*`, `chat:*` (19 прав вместо 25). `Guard.tsx` проверял `requiredPermission` без учёта надмножества `tenant:admin` (в отличие от бэкенда `authorize.ts` и `useHasPermission`), а на `/marketing/stories` у `<Guard>` не был задан `fallback`, из-за чего рендерился `null` (пустой экран).
+  - **Фикс:** обновлены `frontend/src/components/shared/Guard.tsx` (добавлено `&& !user.permissions.has("tenant:admin")`), `frontend/src/app/(dashboard)/marketing/stories/page.tsx` (явный `fallback` и optional chaining на `capsData?.oauthConfigured`), `frontend/src/app/marketing-stories.test.tsx`, добавлена миграция `0156_backfill_owner_stories_chat_permissions.sql` (дозаполнение прав без затирания существующих).
 
 ## 2026-12-28: Поиск клиента по частичному названию компании в форме создания наряда и связанных модулях
 - **Root Cause (подтверждено по коду, скриншоту и прод-БД `remtoua`):**

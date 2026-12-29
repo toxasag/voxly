@@ -58,8 +58,12 @@ export function Guard({
     if (!hasRole) return <>{fallback}</>;
   }
 
-  // Permission check
-  if (requiredPermission && !user.permissions.has(requiredPermission)) {
+  // Permission check (`tenant:admin` acts as a superset, matching backend `assertPermission` and `useHasPermission`)
+  if (
+    requiredPermission &&
+    !user.permissions.has(requiredPermission) &&
+    !user.permissions.has("tenant:admin")
+  ) {
     return <>{fallback}</>;
   }
 

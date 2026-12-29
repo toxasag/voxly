@@ -242,7 +242,16 @@ export default function MarketingStoriesPage() {
   );
 
   return (
-    <Guard requiredPermission="stories:read">
+    <Guard
+      requiredPermission="stories:read"
+      fallback={
+        <TableEmptyState
+          icon={Sparkles}
+          title="Нет доступа к разделу «Истории»"
+          description="Запросите право stories:read у администратора."
+        />
+      }
+    >
       <div className="flex min-w-0 flex-1 flex-col gap-4 bg-white text-[#111111]">
         {/* Шапка */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#e5e5e5] pb-3">
@@ -270,8 +279,8 @@ export default function MarketingStoriesPage() {
 
         {/* Подключение Instagram / VK OAuth */}
         <SocialOAuthConnectCard
-          instagramOAuthConfigured={Boolean(capsData?.oauthConfigured.instagram)}
-          vkOAuthConfigured={Boolean(capsData?.oauthConfigured.vk)}
+          instagramOAuthConfigured={Boolean(capsData?.oauthConfigured?.instagram)}
+          vkOAuthConfigured={Boolean(capsData?.oauthConfigured?.vk)}
         />
 
         {/* Основные вкладки */}

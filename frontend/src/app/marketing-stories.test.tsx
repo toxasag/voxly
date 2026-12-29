@@ -135,6 +135,13 @@ const noopMutation = () => ({
   isPending: false,
 });
 
+let mockUserPermissions = new Set([
+  "stories:read",
+  "stories:write",
+  "stories:publish",
+  "tenant:admin",
+]);
+
 vi.mock("@/lib/auth/use-auth", () => ({
   useAuth: () => ({
     user: {
@@ -142,7 +149,7 @@ vi.mock("@/lib/auth/use-auth", () => ({
       email: "admin@getvoxly.ru",
       name: "Admin",
       role: "owner",
-      permissions: new Set(["stories:read", "stories:write", "stories:publish", "tenant:admin"]),
+      permissions: mockUserPermissions,
     },
     tenant: {
       id: "t-1",
@@ -183,6 +190,20 @@ function renderStories(ui: React.ReactElement) {
 describe("Marketing Stories Page v2", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockUserPermissions = new Set([
+      "stories:read",
+      "stories:write",
+      "stories:publish",
+      "tenant:admin",
+    ]);
+  });
+
+  it("рендерит страницу для пользователя с правом tenant:admin без явного stories:read", () => {
+    mockUserPermissions = new Set(["tenant:admin"]);
+    renderStories(<MarketingStoriesPage />);
+
+    expect(screen.getByText("Истории (Stories)")).toBeDefined();
+    expect(screen.getByRole("tab", { name: /Календарь/i })).toBeDefined();
   });
 
   it("рендерит шапку, вкладки Календарь / Пакетный планировщик / Журнал", () => {
