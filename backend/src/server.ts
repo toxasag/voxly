@@ -321,6 +321,13 @@ async function main(): Promise<void> {
   const unregisterVkStoryDeleter = registerStoryDeleter("vk", async (payload) =>
     vkStoriesService.deleteStory(payload),
   );
+  const maxTsAdapter = messagingRegistry.getMaxTsAdapter();
+  const unregisterMaxStory = registerStoryPublisher("max", async (payload) =>
+    maxTsAdapter.publishStory(payload),
+  );
+  const unregisterMaxStoryDeleter = registerStoryDeleter("max", async (payload) =>
+    maxTsAdapter.deleteStory(payload),
+  );
 
   // Drain in-flight requests, then release DB and Redis connections.
   let isShuttingDown = false;
@@ -358,6 +365,8 @@ async function main(): Promise<void> {
       unregisterInstagramStoryDeleter();
       unregisterVkStory();
       unregisterVkStoryDeleter();
+      unregisterMaxStory();
+      unregisterMaxStoryDeleter();
       messagingRegistry.destroy();
       closeAllSseStreams();
       await app.close();

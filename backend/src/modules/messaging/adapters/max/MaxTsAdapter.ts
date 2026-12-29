@@ -4,22 +4,33 @@ import { decryptSecret, encryptSecret } from "../../../../services/credentials-c
 import { extractMaxIdentity, normalizeMaxPhone, type MaxRawName } from "../../../channels/max-identity.js";
 import type { MaxBridgeDialog, MaxBridgeDialogMessage, MaxPrivateDialogsResponse } from "../../../channels/max-bridge.service.js";
 import {
+  buildMaxDesktopUserAgent,
+  buildMaxStorySettingsBitmask,
   buildMaxUserAgent,
   formatMaxRestrictionStatusMessage,
   isFatalMaxAuthError,
   isMaxProfileRestrictedError,
   MAX_DEFAULT_HEADER_UA,
   MAX_SEQ_LIMIT,
-  MAX_WS_ENDPOINT,
   MaxCommand,
   MaxOpcode,
   normalizeUuidDeviceId,
-  openMaxWebSocket,
+  openMaxTransport,
   packMaxFrame,
   parseMaxProfileRestrictions,
+  resolveMaxClientMode,
   toMaxIdValue,
   unpackMaxFrame,
+  type MaxClientMode,
+  type MaxRpcTransport,
 } from "./max-protocol.js";
+import { resolveOutboundMedia } from "../../../channels/media-resolver.js";
+import type {
+  StoryDeletePayload,
+  StoryDeleteResult,
+  StoryPublishPayload,
+  StoryPublishResult,
+} from "../../../channels/outbound-registry.js";
 import type {
   AdapterHealthStatus,
   IMessagingAdapter,
@@ -213,7 +224,8 @@ interface QueuedRetryItem {
 }
 
 interface ActiveSession {
-  ws: WebSocket;
+  transport: MaxRpcTransport;
+  clientMode: MaxClientMode;
   channelAccountId: string;
   tenantId: string;
   token: string;
@@ -521,9 +533,11 @@ export class MaxTsAdapter implements IMessagingAdapter {
     const stored = this.loadStoredCredentials(channelAccountId, account.credentials);
     const key = this.sessionKey(tenantId, channelAccountId);
 
-    const ws = openMaxWebSocket(MAX_WS_ENDPOINT);
+    const clientMode = resolveMaxClientMode(stored.userAgent);
+    const transport = openMaxTransport(clientMode);
     const session: ActiveSession = reuseSession ?? {
-      ws,
+      transport,
+      clientMode,
       channelAccountId,
       tenantId,
       token: stored.token,
@@ -555,7 +569,8 @@ export class MaxTsAdapter implements IMessagingAdapter {
       restrictionCodes: [],
     };
 
-    session.ws = ws;
+    session.transport = transport;
+    session.clientMode = clientMode;
     session.seq = 0;
     session.lastInSeq = 0;
     session.lastRecvAt = Date.now();
@@ -564,84 +579,82 @@ export class MaxTsAdapter implements IMessagingAdapter {
 
     await new Promise<void>((resolve, reject) => {
       const timeout = setTimeout(() => {
-        try {
-          ws.close();
-        } catch {}
-        reject(new Error("Timeout connecting to MAX WebSocket"));
+        transport.close();
+        reject(new Error("Timeout connecting to MAX server"));
       }, 15_000);
 
-      ws.addEventListener("open", async () => {
+      transport.onOpen(() => {
         session.connected = true;
         session.lastRecvAt = Date.now();
-        try {
-          // 1. SessionInit (opcode 6)
-          await this.sendRpc(session, MaxOpcode.SESSION_INIT, {
-            userAgent: buildMaxUserAgent(session.userAgent),
-            deviceId: session.deviceId,
-            clientSessionId: BigInt(Date.now()),
-          });
-
-          // 2. LOGIN (opcode 19)
-          const loginResp = await this.sendRpc(session, MaxOpcode.LOGIN, {
-            token: session.token,
-            chatsCount: 40,
-            interactive: true,
-            chatsSync: session.chatsSync,
-            contactsSync: session.contactsSync,
-            presenceSync: session.presenceSync,
-            draftsSync: session.draftsSync,
-          });
-
-          this.applyLoginState(session, loginResp);
-          session.authorized = true;
-          session.reconnectAttempts = 0;
-          clearTimeout(timeout);
-
-          this.startHeartbeat(session);
-          this.sessions.set(key, session);
-          const restrictionStatusMessage = formatMaxRestrictionStatusMessage({
-            restricted: Boolean(session.writeFirstRestricted),
-            writeFirstRestricted: Boolean(session.writeFirstRestricted),
-            expirationMs: session.restrictionExpirationMs ?? null,
-            codes: session.restrictionCodes ?? [],
-          });
-          await this.persistSessionUpdate(session, {
-            token: typeof loginResp.token === "string" && loginResp.token ? loginResp.token : undefined,
-            status: "connected",
-            statusMessage: restrictionStatusMessage,
-            maxUserId: session.selfUserId,
-          });
-
-          // Переотправка очереди ожидающих запросов с cmd = 2 (RETRY) после логина
-          void this.flushRetryQueue(session);
-          resolve();
-        } catch (err) {
-          clearTimeout(timeout);
-          const errCode = err instanceof MaxProtocolError ? err.code : "";
-          if (isFatalMaxAuthError(errCode || (err instanceof Error ? err.message : ""))) {
-            session.fatalError = true;
-            await this.persistSessionUpdate(session, {
-              status: "error",
-              statusMessage: `Сессия MAX истекла (${errCode || "auth"}) — требуется повторная авторизация`,
-              clearSession: true,
-            });
-          }
+        void (async () => {
           try {
-            ws.close();
-          } catch {}
-          reject(err instanceof Error ? err : new Error(String(err)));
-        }
+            // 1. SessionInit (opcode 6)
+            await this.sendRpc(session, MaxOpcode.SESSION_INIT, {
+              userAgent: buildMaxUserAgent(session.userAgent),
+              deviceId: session.deviceId,
+              clientSessionId: BigInt(Date.now()),
+            });
+
+            // 2. LOGIN (opcode 19)
+            const loginResp = await this.sendRpc(session, MaxOpcode.LOGIN, {
+              token: session.token,
+              chatsCount: 40,
+              interactive: true,
+              chatsSync: session.chatsSync,
+              contactsSync: session.contactsSync,
+              presenceSync: session.presenceSync,
+              draftsSync: session.draftsSync,
+            });
+
+            this.applyLoginState(session, loginResp);
+            session.authorized = true;
+            session.reconnectAttempts = 0;
+            clearTimeout(timeout);
+
+            this.startHeartbeat(session);
+            this.sessions.set(key, session);
+            const restrictionStatusMessage = formatMaxRestrictionStatusMessage({
+              restricted: Boolean(session.writeFirstRestricted),
+              writeFirstRestricted: Boolean(session.writeFirstRestricted),
+              expirationMs: session.restrictionExpirationMs ?? null,
+              codes: session.restrictionCodes ?? [],
+            });
+            await this.persistSessionUpdate(session, {
+              token: typeof loginResp.token === "string" && loginResp.token ? loginResp.token : undefined,
+              status: "connected",
+              statusMessage: restrictionStatusMessage,
+              maxUserId: session.selfUserId,
+            });
+
+            // Переотправка очереди ожидающих запросов с cmd = 2 (RETRY) после логина
+            void this.flushRetryQueue(session);
+            resolve();
+          } catch (err) {
+            clearTimeout(timeout);
+            const errCode = err instanceof MaxProtocolError ? err.code : "";
+            if (isFatalMaxAuthError(errCode || (err instanceof Error ? err.message : ""))) {
+              session.fatalError = true;
+              await this.persistSessionUpdate(session, {
+                status: "error",
+                statusMessage: `Сессия MAX истекла (${errCode || "auth"}) — требуется повторная авторизация`,
+                clearSession: true,
+              });
+            }
+            transport.close();
+            reject(err instanceof Error ? err : new Error(String(err)));
+          }
+        })();
       });
 
-      ws.addEventListener("message", (event) => {
-        this.handleRawFrame(session, event.data);
+      transport.onFrame((buf) => {
+        this.handleRawFrame(session, buf);
       });
 
-      ws.addEventListener("error", () => {
+      transport.onError(() => {
         session.connected = false;
       });
 
-      ws.addEventListener("close", () => {
+      transport.onClose(() => {
         clearTimeout(timeout);
         session.connected = false;
         session.authorized = false;
@@ -703,12 +716,12 @@ export class MaxTsAdapter implements IMessagingAdapter {
   private startHeartbeat(session: ActiveSession): void {
     if (session.heartbeatTimer) clearInterval(session.heartbeatTimer);
     session.heartbeatTimer = setInterval(() => {
-      if (!session.connected || session.ws.readyState !== WebSocket.OPEN) return;
+      if (!session.connected || !session.transport.isOpen) return;
 
       const idleMs = Date.now() - session.lastRecvAt;
       if (idleMs > READ_TIMEOUT_MS) {
         try {
-          session.ws.close();
+          session.transport.close();
         } catch {}
         return;
       }
@@ -772,14 +785,15 @@ export class MaxTsAdapter implements IMessagingAdapter {
   }
 
   private sendAck(session: ActiveSession, seq: number, opcode: number, payload?: Record<string, unknown>): void {
-    if (!session.connected || session.ws.readyState !== WebSocket.OPEN) return;
+    if (!session.connected || !session.transport.isOpen) return;
     const frame = packMaxFrame({
+      ver: session.transport.protocolVersion,
       cmd: MaxCommand.ACK,
       seq,
       opcode,
       payload,
     });
-    session.ws.send(frame);
+    session.transport.send(frame);
   }
 
   private sendRpc(
@@ -788,13 +802,13 @@ export class MaxTsAdapter implements IMessagingAdapter {
     payload: unknown,
     opts?: { cmd?: number; retryable?: boolean; timeoutMs?: number },
   ): Promise<Record<string, unknown>> {
-    if (!session.connected || session.ws.readyState !== WebSocket.OPEN) {
+    if (!session.connected || !session.transport.isOpen) {
       if (opts?.retryable && !session.manuallyClosed && !session.fatalError) {
         return new Promise<Record<string, unknown>>((resolve, reject) => {
           session.retryQueue.push({ opcode, payload, resolve, reject });
         });
       }
-      return Promise.reject(new Error("MAX WebSocket is not connected"));
+      return Promise.reject(new Error("MAX connection is not open"));
     }
 
     if (session.seq >= MAX_SEQ_LIMIT) {
@@ -802,6 +816,7 @@ export class MaxTsAdapter implements IMessagingAdapter {
     }
     const seq = ++session.seq;
     const frame = packMaxFrame({
+      ver: session.transport.protocolVersion,
       cmd: opts?.cmd ?? MaxCommand.REQUEST,
       seq,
       opcode,
@@ -822,7 +837,7 @@ export class MaxTsAdapter implements IMessagingAdapter {
         reject,
         timer,
       });
-      session.ws.send(frame);
+      session.transport.send(frame);
     });
   }
 
@@ -869,7 +884,7 @@ export class MaxTsAdapter implements IMessagingAdapter {
                 clearSession: true,
               });
               try {
-                session.ws.close();
+                session.transport.close();
               } catch {}
             } else if (
               frame.opcode === MaxOpcode.MSG_SEND &&
@@ -930,6 +945,8 @@ export class MaxTsAdapter implements IMessagingAdapter {
               ackPayload.conversationId = frame.payload.conversationId;
             }
             this.sendAck(session, frame.seq, MaxOpcode.NOTIF_CALL_START, ackPayload);
+          } else if (frame.opcode === MaxOpcode.NOTIF_STORIES_UPDATE) {
+            this.sendAck(session, frame.seq, MaxOpcode.NOTIF_STORIES_UPDATE);
           }
         }
 
@@ -987,7 +1004,7 @@ export class MaxTsAdapter implements IMessagingAdapter {
             clearSession: true,
           });
           try {
-            session.ws.close();
+            session.transport.close();
           } catch {}
           return;
         }
@@ -2456,7 +2473,7 @@ export class MaxTsAdapter implements IMessagingAdapter {
     if (sess.reconnectTimer) clearTimeout(sess.reconnectTimer);
     if (sess.heartbeatTimer) clearInterval(sess.heartbeatTimer);
     try {
-      sess.ws.close();
+      sess.transport.close();
     } catch {}
     this.sessions.delete(this.sessionKey(sess.tenantId, sess.channelAccountId));
   }
@@ -2484,7 +2501,7 @@ export class MaxTsAdapter implements IMessagingAdapter {
       if (sess.reconnectTimer) clearTimeout(sess.reconnectTimer);
       if (sess.heartbeatTimer) clearInterval(sess.heartbeatTimer);
       try {
-        sess.ws.close();
+        sess.transport.close();
       } catch {}
     }
     this.sessions.clear();
@@ -2497,6 +2514,448 @@ export class MaxTsAdapter implements IMessagingAdapter {
       } catch (err) {
         console.error("[MaxTsAdapter] Error in event subscriber:", err);
       }
+    }
+  }
+
+  /**
+   * Загрузка медиа для сторис MAX (из APK v26.46.0, Lpom.s):
+   *   - фото: PHOTO_UPLOAD (80) с { type: 1, count: 1 } -> multipart POST -> { _type: "PHOTO", photoToken }
+   *   - видео: VIDEO_UPLOAD (82) с { type: 3, count: 1, uploaderType: 0 } -> binary POST -> { _type: "VIDEO", token, videoId, videoType: 0 }
+   */
+  private async uploadStoryMediaWithRpc(
+    rpc: (opcode: number, payload: unknown, timeoutMs?: number) => Promise<Record<string, unknown>>,
+    attachWaiters: Map<string, { resolve: () => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>,
+    mediaUrl: string,
+    mediaType: "photo" | "video",
+    tenantId: string,
+  ): Promise<Record<string, unknown>> {
+    const resolved = await resolveOutboundMedia(
+      mediaUrl,
+      tenantId,
+      mediaType === "video" ? "video" : "image",
+    );
+    let rawBuffer: Buffer | null = resolved?.buffer ?? null;
+    let mime = (resolved?.mimeType ?? (mediaType === "video" ? "video/mp4" : "image/jpeg")).toLowerCase();
+    const fileName = resolved?.filename ?? (mediaType === "video" ? "story.mp4" : "story.jpg");
+
+    if (!rawBuffer && (mediaUrl.startsWith("http://") || mediaUrl.startsWith("https://"))) {
+      const fetchResp = await fetch(mediaUrl, { signal: AbortSignal.timeout(UPLOAD_WAIT_TIMEOUT_MS) });
+      if (!fetchResp.ok) {
+        throw new Error(`Не удалось скачать медиа сторис: HTTP ${fetchResp.status}`);
+      }
+      rawBuffer = Buffer.from(await fetchResp.arrayBuffer());
+      const contentType = fetchResp.headers.get("content-type");
+      if (contentType) mime = contentType.split(";")[0]!.trim().toLowerCase();
+    }
+
+    if (!rawBuffer || rawBuffer.length === 0) {
+      throw new Error("Пустое медиа для публикации сторис в MAX");
+    }
+
+    const isVideo = mediaType === "video" || mime.startsWith("video/");
+    if (!isVideo) {
+      const res = await rpc(MaxOpcode.PHOTO_UPLOAD, { type: 1, count: 1 });
+      const uploadUrl = typeof res.url === "string" ? res.url : "";
+      if (!uploadUrl) {
+        throw new Error("MAX не вернул URL для загрузки фото сторис");
+      }
+      const ext = mime.includes("png") ? "png" : mime.includes("webp") ? "webp" : "jpg";
+      const form = new FormData();
+      form.append("file", new Blob([new Uint8Array(rawBuffer)], { type: mime }), fileName || `story.${ext}`);
+
+      const uploadResp = await fetch(uploadUrl, {
+        method: "POST",
+        body: form,
+        signal: AbortSignal.timeout(UPLOAD_WAIT_TIMEOUT_MS),
+      });
+      if (!uploadResp.ok) {
+        throw new Error(`Ошибка загрузки фото сторис в MAX: HTTP ${uploadResp.status}`);
+      }
+      const uploadJson = (await uploadResp.json()) as {
+        photos?: Record<string, { token?: string }>;
+        token?: string;
+      };
+      const firstPhoto = uploadJson.photos ? Object.values(uploadJson.photos)[0] : undefined;
+      const photoToken = firstPhoto?.token ?? uploadJson.token;
+      if (!photoToken) {
+        throw new Error("MAX не вернул photoToken после загрузки фото сторис");
+      }
+      return {
+        _type: "PHOTO",
+        photoToken,
+      };
+    }
+
+    const vidRes = await rpc(MaxOpcode.VIDEO_UPLOAD, { type: 3, count: 1, uploaderType: 0 });
+    const infoList = Array.isArray(vidRes.info)
+      ? (vidRes.info as Array<{ videoId?: number | string | bigint; token?: string; url?: string }>)
+      : [];
+    const info = infoList[0];
+    if (!info?.url || (info.videoId === undefined && !info.token)) {
+      throw new Error("MAX не вернул URL/videoId для загрузки видео сторис");
+    }
+
+    const videoIdKey = info.videoId !== undefined ? asStrId(info.videoId) : "";
+    let waitAttachPromise: Promise<void> | null = null;
+    if (videoIdKey) {
+      waitAttachPromise = new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          attachWaiters.delete(videoIdKey);
+          resolve();
+        }, Math.min(UPLOAD_WAIT_TIMEOUT_MS, 25_000));
+        attachWaiters.set(videoIdKey, { resolve, reject, timer });
+      });
+    }
+
+    const uploadResp = await fetch(info.url, {
+      method: "POST",
+      headers: {
+        "Content-Type": mime || "video/mp4",
+        "Content-Disposition": `attachment; filename=${encodeURIComponent(fileName || "story.mp4")}`,
+        "Content-Length": String(rawBuffer.length),
+        "Content-Range": `bytes 0-${rawBuffer.length - 1}/${rawBuffer.length}`,
+      },
+      body: new Uint8Array(rawBuffer),
+      signal: AbortSignal.timeout(UPLOAD_WAIT_TIMEOUT_MS),
+    });
+
+    if (!uploadResp.ok) {
+      if (videoIdKey) {
+        const w = attachWaiters.get(videoIdKey);
+        if (w) {
+          clearTimeout(w.timer);
+          attachWaiters.delete(videoIdKey);
+        }
+      }
+      throw new Error(`Ошибка загрузки видео сторис в MAX: HTTP ${uploadResp.status}`);
+    }
+
+    let uploadedToken = info.token;
+    try {
+      const respText = await uploadResp.text();
+      if (respText.trim().startsWith("{")) {
+        const parsed = JSON.parse(respText) as { token?: string; videoToken?: string };
+        if (parsed.token || parsed.videoToken) {
+          uploadedToken = parsed.token ?? parsed.videoToken;
+        }
+      }
+    } catch {
+      // Некоторые upload-серверы отвечают пустым 200 OK
+    }
+
+    if (waitAttachPromise) {
+      await waitAttachPromise;
+    }
+
+    const mediaPayload: Record<string, unknown> = {
+      _type: "VIDEO",
+      videoType: 0,
+    };
+    if (uploadedToken) mediaPayload.token = uploadedToken;
+    if (videoIdKey) mediaPayload.videoId = toMaxIdValue(videoIdKey);
+    return mediaPayload;
+  }
+
+  private buildMaxStoryLayers(payload: StoryPublishPayload): Array<Record<string, unknown>> {
+    const layers: Array<Record<string, unknown>> = [];
+    const norm = (val: number | undefined, fallback: number): number => {
+      if (typeof val !== "number" || !Number.isFinite(val)) return fallback;
+      const n = val > 1 ? val / 100 : val;
+      return Math.max(0, Math.min(1, n));
+    };
+
+    const areas = payload.styling?.mediaAreas ?? [];
+    const urlAreas = areas.filter(
+      (a): a is Extract<(typeof areas)[number], { type: "url" }> =>
+        a.type === "url" && Boolean(a.url),
+    );
+
+    if (urlAreas.length > 0) {
+      for (const area of urlAreas) {
+        layers.push({
+          type: 0, // Lwvk.LINK
+          coordinates: {
+            x: norm(area.coordinates?.x, 0.5),
+            y: norm(area.coordinates?.y, 0.76),
+            w: norm(area.coordinates?.w, 0.8),
+            h: norm(area.coordinates?.h, 0.1),
+            rotation: area.coordinates?.rotation ?? 0,
+          },
+          clickableLink: { url: area.url },
+        });
+      }
+    } else if (payload.linkUrl) {
+      layers.push({
+        type: 0, // Lwvk.LINK
+        coordinates: { x: 0.5, y: 0.76, w: 0.8, h: 0.1, rotation: 0 },
+        clickableLink: { url: payload.linkUrl },
+      });
+    }
+
+    return layers;
+  }
+
+  private async runIsolatedDesktopSession<T>(
+    stored: StoredMaxSession,
+    fn: (
+      rpc: (opcode: number, payload: unknown, timeoutMs?: number) => Promise<Record<string, unknown>>,
+      attachWaiters: Map<string, { resolve: () => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>,
+    ) => Promise<T>,
+  ): Promise<T> {
+    const transport = openMaxTransport("desktop");
+    let seq = 0;
+    const pending = new Map<
+      number,
+      { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }
+    >();
+    const attachWaiters = new Map<
+      string,
+      { resolve: () => void; reject: (e: Error) => void; timer: NodeJS.Timeout }
+    >();
+
+    const rpc = (opcode: number, payload: unknown, timeoutMs = 20_000): Promise<Record<string, unknown>> => {
+      if (!transport.isOpen) {
+        return Promise.reject(new Error("MAX TLS Desktop соединение не открыто"));
+      }
+      if (seq >= MAX_SEQ_LIMIT) seq = 0;
+      const id = ++seq;
+      const frame = packMaxFrame({
+        ver: transport.protocolVersion,
+        cmd: MaxCommand.REQUEST,
+        seq: id,
+        opcode,
+        payload,
+      });
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error(`MAX TLS Desktop RPC timeout opcode=${opcode}`));
+        }, timeoutMs);
+        pending.set(id, { resolve, reject, timer });
+        transport.send(frame);
+      });
+    };
+
+    transport.onFrame((raw) => {
+      try {
+        const frame = unpackMaxFrame<Record<string, unknown>>(raw);
+        if (frame.cmd === MaxCommand.REQUEST) {
+          if (frame.opcode === MaxOpcode.PING) {
+            transport.send(
+              packMaxFrame({
+                ver: transport.protocolVersion,
+                cmd: MaxCommand.ACK,
+                seq: frame.seq,
+                opcode: MaxOpcode.PING,
+              }),
+            );
+          } else if (frame.opcode === MaxOpcode.NOTIF_ATTACH) {
+            const fid = asStrId(frame.payload?.fileId ?? frame.payload?.videoId ?? frame.payload?.audioId);
+            const waiter = fid ? attachWaiters.get(fid) : undefined;
+            if (waiter) {
+              clearTimeout(waiter.timer);
+              attachWaiters.delete(fid);
+              const attachErr =
+                typeof frame.payload?.error === "string" && frame.payload.error.trim()
+                  ? frame.payload.error.trim()
+                  : null;
+              if (attachErr) waiter.reject(new Error(attachErr));
+              else waiter.resolve();
+            }
+          }
+          return;
+        }
+        const wait = pending.get(frame.seq);
+        if (!wait) return;
+        clearTimeout(wait.timer);
+        pending.delete(frame.seq);
+        if (frame.cmd === MaxCommand.ERROR) {
+          const errCode = String(frame.payload?.error ?? "max.error");
+          const errMsg = String(frame.payload?.localizedMessage ?? frame.payload?.message ?? errCode);
+          wait.reject(new MaxProtocolError(errCode, errMsg, frame.opcode));
+        } else {
+          wait.resolve(frame.payload ?? {});
+        }
+      } catch {}
+    });
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          transport.close();
+          reject(new Error("Таймаут TLS-подключения к MAX (Desktop)"));
+        }, 12_000);
+        transport.onOpen(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+        transport.onError((err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+        transport.onClose(() => {
+          for (const [id, wait] of pending.entries()) {
+            clearTimeout(wait.timer);
+            pending.delete(id);
+            wait.reject(new Error("MAX TLS Desktop соединение закрыто"));
+          }
+        });
+      });
+
+      await rpc(MaxOpcode.SESSION_INIT, {
+        userAgent: buildMaxDesktopUserAgent(stored.userAgent),
+        deviceId: stored.deviceId,
+        clientSessionId: BigInt(Date.now()),
+      });
+
+      await rpc(MaxOpcode.LOGIN, {
+        token: stored.token,
+        chatsCount: 1,
+        interactive: false,
+        chatsSync: -1,
+        contactsSync: -1,
+        presenceSync: -1,
+        draftsSync: -1,
+      });
+
+      return await fn(rpc, attachWaiters);
+    } finally {
+      for (const w of attachWaiters.values()) clearTimeout(w.timer);
+      attachWaiters.clear();
+      transport.close();
+    }
+  }
+
+  private async publishStoryViaRpc(
+    rpc: (opcode: number, payload: unknown, timeoutMs?: number) => Promise<Record<string, unknown>>,
+    attachWaiters: Map<string, { resolve: () => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>,
+    payload: StoryPublishPayload,
+    clientMode: MaxClientMode,
+  ): Promise<StoryPublishResult> {
+    const effectiveMediaUrl = payload.burnedMediaUrl || payload.mediaUrl;
+    const media = await this.uploadStoryMediaWithRpc(
+      rpc,
+      attachWaiters,
+      effectiveMediaUrl,
+      payload.mediaType === "video" ? "video" : "photo",
+      payload.tenantId,
+    );
+
+    const ttlSeconds = payload.styling?.ttlSeconds ?? 86400;
+    const expirationMs = Math.max(3600, Math.min(172800, ttlSeconds)) * 1000;
+    const settings = buildMaxStorySettingsBitmask(
+      payload.styling?.privacy,
+      payload.styling?.noforwards,
+    );
+    const layers = this.buildMaxStoryLayers(payload);
+
+    const storyItem: Record<string, unknown> = {
+      cid: BigInt(Date.now()),
+      settings,
+      media,
+      expiration: expirationMs,
+      blacklistIds: [],
+    };
+    if (layers.length > 0) {
+      storyItem.layers = layers;
+    }
+
+    const res = await rpc(MaxOpcode.STORIES_SEND, { stories: [storyItem] });
+    const storiesArr = Array.isArray(res.stories)
+      ? (res.stories as Array<{ id?: unknown; owner?: unknown }>)
+      : [];
+    const created = storiesArr[0];
+    const storyObj = res.story as { id?: unknown; owner?: unknown } | undefined;
+    const extId = created?.id ?? storyObj?.id ?? res.id;
+
+    return {
+      ok: true,
+      externalId: extId !== undefined && extId !== null ? String(extId) : undefined,
+      externalMeta: {
+        clientMode,
+        ownerId: created?.owner !== undefined ? String(created.owner) : undefined,
+      },
+    };
+  }
+
+  /** Публикация сторис в MAX через опкоды 80(type=1)/82(type=3) -> 215 (STORIES_SEND). */
+  async publishStory(payload: StoryPublishPayload): Promise<StoryPublishResult> {
+    if (!payload.channelAccountId) {
+      return { ok: false, reason: "Не выбран аккаунт MAX для публикации сторис" };
+    }
+
+    const session = await this.getOrCreateSession(payload.tenantId, payload.channelAccountId);
+    const runRpc = (opcode: number, body: unknown, timeoutMs?: number) =>
+      this.sendRpc(session, opcode, body, { timeoutMs });
+
+    try {
+      return await this.publishStoryViaRpc(runRpc, session.attachWaiters, payload, session.clientMode);
+    } catch (err) {
+      const errCode = err instanceof MaxProtocolError ? err.code : "";
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const isWebRestriction =
+        session.clientMode === "web" &&
+        /forbidden|unsupported|disabled|not\.allowed|unknown|opcode|invalid/i.test(`${errCode} ${errMsg}`);
+
+      if (isWebRestriction) {
+        // Разовая попытка через изолированную TLS DESKTOP-сессию без сброса рабочей web-сессии
+        try {
+          return await this.runIsolatedDesktopSession(
+            {
+              token: session.token,
+              deviceId: session.deviceId,
+              userAgent: session.userAgent,
+            },
+            (rpc, attachWaiters) => this.publishStoryViaRpc(rpc, attachWaiters, payload, "desktop"),
+          );
+        } catch (fallbackErr) {
+          const fbMsg = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
+          if (/login\.token|unauthorized|forbidden/i.test(fbMsg)) {
+            return {
+              ok: false,
+              reason:
+                "Текущая веб-сессия MAX не позволяет публиковать сторис. Переподключите аккаунт MAX через QR (как приложение Desktop) или по телефону (Android) в настройках канала.",
+            };
+          }
+          return {
+            ok: false,
+            reason: `Ошибка публикации сторис MAX (TLS Desktop fallback): ${fbMsg}`,
+          };
+        }
+      }
+
+      if (/login\.token|unauthorized/i.test(`${errCode} ${errMsg}`)) {
+        return {
+          ok: false,
+          reason:
+            "Сессия MAX недействительна для публикации сторис — переподключите аккаунт через QR (Desktop) или телефон (Android).",
+        };
+      }
+
+      return {
+        ok: false,
+        reason: `Ошибка публикации сторис MAX: ${errMsg}`,
+      };
+    }
+  }
+
+  /** Удаление сторис в MAX через опкод 218 (STORIES_DELETE). */
+  async deleteStory(payload: StoryDeletePayload): Promise<StoryDeleteResult> {
+    if (!payload.channelAccountId) {
+      return { ok: false, reason: "Не указан аккаунт MAX" };
+    }
+    try {
+      const session = await this.getOrCreateSession(payload.tenantId, payload.channelAccountId);
+      const storyIdVal = toMaxIdValue(payload.externalStoryId);
+      await this.sendRpc(session, MaxOpcode.STORIES_DELETE, {
+        storyIds: [storyIdVal],
+      });
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        reason: err instanceof Error ? err.message : String(err),
+      };
     }
   }
 

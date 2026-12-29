@@ -252,7 +252,10 @@ export function StoryEditorSheet({
     }
 
     const mediaAreas: StoryMediaArea[] = [];
-    if (linkUrl.trim() && (channel === "telegram" || channel === "telegram_bot" || channel === "vk")) {
+    if (
+      linkUrl.trim() &&
+      (channel === "telegram" || channel === "telegram_bot" || channel === "vk" || channel === "max")
+    ) {
       mediaAreas.push({
         type: "url",
         url: linkUrl.trim(),
@@ -506,12 +509,18 @@ export function StoryEditorSheet({
               </div>
             </div>
 
-            {/* Адаптивный блок оформления: WhatsApp / Instagram Canvas burn-in */}
-            {(channel === "whatsapp" || channel === "instagram") && (
+            {/* Адаптивный блок оформления: WhatsApp / Instagram / MAX Canvas burn-in */}
+            {(channel === "whatsapp" || channel === "instagram" || channel === "max") && (
               <div className="space-y-2.5 rounded-[8px] border border-[#e5e5e5] bg-[#fbfbfb] p-3">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-semibold text-[#111111]">
-                    Оформление {channel === "whatsapp" ? "WhatsApp" : "Instagram"} (Canvas 9:16)
+                    Оформление{" "}
+                    {channel === "whatsapp"
+                      ? "WhatsApp"
+                      : channel === "max"
+                        ? "MAX"
+                        : "Instagram"}{" "}
+                    (Canvas 9:16)
                   </span>
                   {channel === "whatsapp" && (
                     <label className="flex items-center gap-1.5 text-xs text-[#666666]">
@@ -703,6 +712,32 @@ export function StoryEditorSheet({
                   <Switch checked={vkAddToNews} onCheckedChange={setVkAddToNews} />
                   Показывать в ленте новостей
                 </label>
+              </div>
+            )}
+
+            {/* Параметры приватности и сохранения для MAX */}
+            {channel === "max" && (
+              <div className="space-y-2 rounded-[8px] border border-[#e5e5e5] bg-[#fbfbfb] p-3">
+                <span className="block text-xs font-semibold text-[#111111]">
+                  Приватность и сохранение MAX
+                </span>
+                <div className="flex flex-wrap items-center gap-4 text-xs">
+                  <select
+                    value={privacy === "close_friends" ? "contacts" : privacy}
+                    onChange={(e) => setPrivacy(e.target.value as "all" | "contacts")}
+                    className="h-7 rounded-[6px] border border-[#e5e5e5] bg-white px-2 text-xs"
+                  >
+                    <option value="all">Все</option>
+                    <option value="contacts">Только контакты</option>
+                  </select>
+                  <label className="flex items-center gap-1.5 text-[#333333]">
+                    <Switch checked={noforwards} onCheckedChange={setNoforwards} />
+                    Запретить сохранение
+                  </label>
+                </div>
+                <p className="text-[11px] text-[#666666]">
+                  Ссылка выше отправляется как нативный кликабельный слой MAX (clickableLink). Текст и плашка впекаются поверх фото через Canvas 9:16.
+                </p>
               </div>
             )}
 

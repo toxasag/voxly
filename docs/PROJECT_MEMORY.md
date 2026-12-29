@@ -11,6 +11,18 @@
 - Внешний домен: https://getvoxly.com / https://vibecode.team-big.ru/.
 - Интеграции: Telegram bot / user api, CRM deals & contacts pipeline.
 
+## 2026-12-29: Подключение MAX в Stories Engine v2 и нативный TLS v11 транспорт приложения
+- **Источник спецификации:** реверс APK `MAX v26.46.0 (6964)` (`classes.dex`, `classes3.dex`) + живое зондирование `api.oneme.ru:443`.
+  - Raw TLS `api.oneme.ru:443` (`ver=11`): `DESKTOP` принимает QR-авторизацию (`288`), `ANDROID` проходит `SESSION_INIT (6)` (для входа по телефону; `288` отключён). WebSocket `wss://api.oneme.ru/websocket` (`ver=10`) пускает только `WEB`.
+  - Опкоды сторис: `208..220` (`STORIES_SEND=215`, `STORIES_DELETE=218`, `NOTIF_STORIES_UPDATE=216`). Загрузка медиа: `PHOTO_UPLOAD (80) { type: 1, count: 1 }`, `VIDEO_UPLOAD (82) { type: 3, count: 1, uploaderType: 0 }`.
+- **Что изменено:**
+  - `max-protocol.ts`: `MaxClientMode`, `buildMaxAndroidUserAgent`, `buildMaxDesktopUserAgent`, `resolveMaxClientMode`, `MaxRpcTransport` / `openMaxTransport` (TLS `ver=11` + WS `ver=10`), опкоды `208..220`, `MaxStorySettingBit`, `buildMaxStorySettingsBitmask`.
+  - `max-native-auth.service.ts`: QR → TLS `DESKTOP` (с fallback на `web`), телефон → TLS `ANDROID`, сохранение `user_agent` в `channel_accounts.credentials`.
+  - `MaxTsAdapter.ts`, `stories.types.ts`, `server.ts`: `uploadStoryMediaWithRpc`, `publishStory` (с разовым fallback на изолированную TLS `DESKTOP` сессию для старых `web`-сессий), `deleteStory`, включён `max` в `STORY_CHANNEL_CAPABILITIES`, зарегистрированы publisher/deleter в `server.ts`.
+  - `StoryEditorSheet.tsx`: Canvas 9:16 burn-in, `mediaAreas` `url` (`clickableLink`), приватность (`Все`/`Только контакты`) и `noforwards` для `max`.
+  - Тесты и доки: обновлены `stories-service.test.ts`, `marketing-stories.test.tsx`, `03_02_CRM_API.md`, `CHANGELOG.md`.
+- **Статус выкладки:** локальная реализация и верификация (без деплоя и коммита).
+
 ## 2026-12-29: Stories Engine v2 (`/marketing/stories` — календарь, пакетный планировщик 1–10/день, автоудаление, OAuth IG/VK)
 - **Что изменено:**
   - **БД и env:** миграция `0155_stories_scheduler_and_oauth_channels.sql` (канал `vk`, таблица `story_schedule_batches` с `ENABLE/FORCE ROW LEVEL SECURITY`, поля расписания/оформления/автоудаления/`idempotency_key` в `story_posts`), синхронизирован `backend/src/db/schema.sql`, добавлено удаление `story_schedule_batches` в `admin-tenants.routes.ts`, прописаны `META_*` и `VK_*` в `env.ts`, `.env.example`, `backend/.env.example`, `docker-compose.yml`, `docker-compose.standalone.yml`.
