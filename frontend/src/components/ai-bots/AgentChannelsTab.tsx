@@ -33,6 +33,7 @@ const CHANNEL_LABEL: Record<string, string> = {
   max: "MAX",
   avito: "Avito",
   instagram: "Instagram",
+  vk: "ВКонтакте (VK)",
   webchat: "Онлайн-чат (Сайт)",
   telegram_bot: "Telegram-бот",
   max_bot: "MAX-бот",

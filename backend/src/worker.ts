@@ -61,6 +61,25 @@ export function initBackgroundWorker(): void {
     },
   );
 
+  // 3.2. Очередь stories (публикация и автоудаление сторис)
+  queueManager.registerHandler<{ tenantId: string; storyId: string }>(
+    "stories",
+    async (job: QueueJob<{ tenantId: string; storyId: string }>) => {
+      const [{ runWithTenantContext }, { StoriesService }] = await Promise.all([
+        import("./db/client.js"),
+        import("./modules/stories/stories.service.js"),
+      ]);
+      const storiesService = new StoriesService();
+      await runWithTenantContext(job.tenantId, async () => {
+        if (job.name === "delete-story") {
+          await storiesService.processDeleteJob(job.tenantId, job.data.storyId);
+        } else {
+          await storiesService.processPublishJob(job.tenantId, job.data.storyId);
+        }
+      });
+    },
+  );
+
   // 4. Очередь task-reminders (Twenty CRM Parity)
   const remindersService = new TaskRemindersService();
   queueManager.registerHandler<{ tenantId: string }>("task-reminders", async (job: QueueJob<{ tenantId: string }>) => {

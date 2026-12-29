@@ -12,9 +12,16 @@ import { scheduleDealMaintenance } from "./modules/crm/deals/deal-maintenance.se
 import { scheduleModuleDataPurgeMaintenance } from "./modules/marketplace/module-data-purge-maintenance.service.js";
 import { scheduleInvoiceReminders } from "./modules/finance/invoice-reminders.service.js";
 import { scheduleAutoMessagesRetention } from "./modules/crm/deals/auto-messages-retention.service.js";
+import { scheduleStoriesSweep } from "./modules/stories/stories-scheduler.service.js";
+import { InstagramStoriesService } from "./modules/stories/instagram-stories.service.js";
+import { VkStoriesService } from "./modules/stories/vk-stories.service.js";
 import { initBackgroundWorker, shutdownWorker } from "./worker.js";
 import { TelegramTransportService } from "./modules/channels/telegram-transport.service.js";
-import { registerOutboundSender } from "./modules/channels/outbound-registry.js";
+import {
+  registerOutboundSender,
+  registerStoryDeleter,
+  registerStoryPublisher,
+} from "./modules/channels/outbound-registry.js";
 import { messagingRegistry } from "./modules/messaging/messaging-registry.js";
 import { WhatsappEvolutionService } from "./modules/channels/whatsapp-evolution.service.js";
 import { resolveOutboundMedia, isMeaningfulCaption } from "./modules/channels/media-resolver.js";
@@ -152,6 +159,7 @@ async function main(): Promise<void> {
   const stopModuleDataPurgeMaintenance = scheduleModuleDataPurgeMaintenance(app.log);
   const stopInvoiceReminders = scheduleInvoiceReminders(app.log);
   const stopAutoMessagesRetention = scheduleAutoMessagesRetention(app.log);
+  const stopStoriesSweep = scheduleStoriesSweep(app.log);
 
   // Транспорт входящих сообщений Telegram (M7.5.16).
   //
@@ -221,6 +229,99 @@ async function main(): Promise<void> {
     return botService.sendOutbound(message);
   });
 
+  // Регистрация публикаторов и удалителей сторис для WhatsApp / Telegram Business / Instagram / VK
+  const igStoriesService = new InstagramStoriesService();
+  const vkStoriesService = new VkStoriesService();
+
+  const unregisterWhatsappStory = registerStoryPublisher("whatsapp", async (payload) => {
+    const evo = new WhatsappEvolutionService();
+    if (!evo.isConfigured) {
+      return { ok: false, reason: "Evolution API (WhatsApp) не настроен" };
+    }
+    if (!payload.channelAccountId) {
+      return { ok: false, reason: "Не указан аккаунт WhatsApp" };
+    }
+    const account = await queryOne<{ credentials: { instanceName?: string } | null }>(
+      `SELECT credentials FROM channel_accounts
+       WHERE tenant_id = $1 AND id = $2 AND channel = 'whatsapp' AND deleted_at IS NULL`,
+      [payload.tenantId, payload.channelAccountId],
+    );
+    const instanceName = account?.credentials?.instanceName;
+    if (!instanceName) {
+      return { ok: false, reason: "Инстанс WhatsApp не найден у подключения" };
+    }
+    const waStyle = payload.styling?.whatsappStyle;
+    const effectiveUrl = payload.burnedMediaUrl || payload.mediaUrl;
+    const publicBase = (process.env.PUBLIC_API_URL || "https://api.getvoxly.ru").replace(/\/+$/, "");
+    const resolvedUrl = effectiveUrl.startsWith("/") ? `${publicBase}${effectiveUrl}` : effectiveUrl;
+    const captionWithLink =
+      payload.linkUrl && !(payload.caption ?? "").includes(payload.linkUrl)
+        ? `${payload.caption ?? ""}${payload.caption ? "\n" : ""}${payload.linkText ? `${payload.linkText}: ` : ""}${payload.linkUrl}`
+        : payload.caption;
+
+    if (waStyle?.textOnly) {
+      const res = await evo.sendStatus(instanceName, {
+        type: "text",
+        content: captionWithLink || payload.caption || "",
+        backgroundColor: waStyle.backgroundColor || "#4a38f5",
+        font: waStyle.font ?? 1,
+        allContacts: waStyle.allContacts ?? true,
+        statusJidList: waStyle.statusJidList,
+      });
+      return res.ok
+        ? { ok: true, externalId: res.externalId, externalMeta: { remoteJid: "status@broadcast" } }
+        : { ok: false, reason: res.error ?? "Ошибка отправки текстового статуса WhatsApp" };
+    }
+
+    const res = await evo.sendStatus(instanceName, {
+      type: payload.mediaType === "video" ? "video" : "image",
+      content: resolvedUrl,
+      caption: captionWithLink || undefined,
+      allContacts: waStyle?.allContacts ?? true,
+      statusJidList: waStyle?.statusJidList,
+    });
+    return res.ok
+      ? { ok: true, externalId: res.externalId, externalMeta: { remoteJid: "status@broadcast" } }
+      : { ok: false, reason: res.error ?? "Ошибка отправки медиа-статуса WhatsApp" };
+  });
+
+  const unregisterWhatsappStoryDeleter = registerStoryDeleter("whatsapp", async (payload) => {
+    const evo = new WhatsappEvolutionService();
+    if (!evo.isConfigured || !payload.channelAccountId) {
+      return { ok: false, reason: "Evolution API или аккаунт WhatsApp не настроены" };
+    }
+    const account = await queryOne<{ credentials: { instanceName?: string } | null }>(
+      `SELECT credentials FROM channel_accounts
+       WHERE tenant_id = $1 AND id = $2 AND channel = 'whatsapp' AND deleted_at IS NULL`,
+      [payload.tenantId, payload.channelAccountId],
+    );
+    const instanceName = account?.credentials?.instanceName;
+    if (!instanceName) {
+      return { ok: false, reason: "Инстанс WhatsApp не найден у подключения" };
+    }
+    const res = await evo.deleteStatus(instanceName, payload.externalStoryId);
+    return res.ok ? { ok: true } : { ok: false, reason: res.error ?? "Ошибка удаления статуса WhatsApp" };
+  });
+
+  const unregisterTelegramBotStory = registerStoryPublisher("telegram_bot", async (payload) =>
+    new TelegramBotService().publishStory(payload),
+  );
+  const unregisterTelegramBotStoryDeleter = registerStoryDeleter("telegram_bot", async (payload) =>
+    new TelegramBotService().deleteStory(payload),
+  );
+  const unregisterInstagramStory = registerStoryPublisher("instagram", async (payload) =>
+    igStoriesService.publishStory(payload),
+  );
+  const unregisterInstagramStoryDeleter = registerStoryDeleter("instagram", async (payload) =>
+    igStoriesService.deleteStory(payload),
+  );
+  const unregisterVkStory = registerStoryPublisher("vk", async (payload) =>
+    vkStoriesService.publishStory(payload),
+  );
+  const unregisterVkStoryDeleter = registerStoryDeleter("vk", async (payload) =>
+    vkStoriesService.deleteStory(payload),
+  );
+
   // Drain in-flight requests, then release DB and Redis connections.
   let isShuttingDown = false;
   const shutdown = async (signal: string): Promise<void> => {
@@ -243,11 +344,20 @@ async function main(): Promise<void> {
       stopModuleDataPurgeMaintenance();
       stopInvoiceReminders();
       stopAutoMessagesRetention();
+      stopStoriesSweep();
       await shutdownWorker();
       stopTransport();
       unregisterMaxOutbound();
       unregisterWhatsappOutbound();
       unregisterTelegramBotOutbound();
+      unregisterWhatsappStory();
+      unregisterWhatsappStoryDeleter();
+      unregisterTelegramBotStory();
+      unregisterTelegramBotStoryDeleter();
+      unregisterInstagramStory();
+      unregisterInstagramStoryDeleter();
+      unregisterVkStory();
+      unregisterVkStoryDeleter();
       messagingRegistry.destroy();
       closeAllSseStreams();
       await app.close();

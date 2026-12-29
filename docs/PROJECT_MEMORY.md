@@ -11,6 +11,16 @@
 - Внешний домен: https://getvoxly.com / https://vibecode.team-big.ru/.
 - Интеграции: Telegram bot / user api, CRM deals & contacts pipeline.
 
+## 2026-12-29: Stories Engine v2 (`/marketing/stories` — календарь, пакетный планировщик 1–10/день, автоудаление, OAuth IG/VK)
+- **Что изменено:**
+  - **БД и env:** миграция `0155_stories_scheduler_and_oauth_channels.sql` (канал `vk`, таблица `story_schedule_batches` с `ENABLE/FORCE ROW LEVEL SECURITY`, поля расписания/оформления/автоудаления/`idempotency_key` в `story_posts`), синхронизирован `backend/src/db/schema.sql`, добавлено удаление `story_schedule_batches` в `admin-tenants.routes.ts`, прописаны `META_*` и `VK_*` в `env.ts`, `.env.example`, `backend/.env.example`, `docker-compose.yml`, `docker-compose.standalone.yml`.
+  - **Каналы и OAuth:** расширен `outbound-registry.ts` (`StoryStyling`, `StoryDeleter`), реализованы `sendStatus`/`deleteStatus` в `whatsapp-evolution.service.ts`, `CanSendStory`/`MediaArea*`/`DeleteStories` в `telegram-transport.service.ts`, `postStory`/`deleteStory` в `telegram-bot.service.ts`, созданы `instagram-stories.service.ts` и `vk-stories.service.ts` (HMAC-state, AES-256-GCM токены), зарегистрирован `'vk'` в backend/frontend реестрах каналов. MAX честно возвращает `failed` (нет публичного API сторис).
+  - **Очередь и планировщик:** добавлена очередь BullMQ `stories`, `worker.ts`, минутный `stories-scheduler.service.ts`, переработаны `stories.service.ts` (реальная публикация, `delete-story`, антиспам 10/день + 10–15 мин + джиттер ±2 мин с переопределением, `previewBatch`/`createBatch`) и `stories.routes.ts` (публичные OAuth callback до `authenticatePlugin`).
+  - **Frontend:** `stories.schema.ts`, `canvas-burn-in.ts` (9:16 burn-in), `use-stories.ts`, `SocialOAuthConnectCard.tsx`, `StoryCalendarView.tsx` (День/Неделя/Месяц), `StoryEditorSheet.tsx` (адаптивное оформление + публикация/автоудаление), `StoryBatchPlanner.tsx` (1–10/день), переработана `frontend/src/app/(dashboard)/marketing/stories/page.tsx` (`Guard` + `Tabs` + `RecordTable` + `RecordCellShell`).
+  - **Тесты и доки:** обновлены `backend/src/tests/stories-service.test.ts`, `frontend/src/app/marketing-stories.test.tsx`, `docs/03_API_CONTRACTS/03_02_CRM_API.md`, `docs/04_PROJECT_STATE/CHANGELOG.md`.
+- **Где ещё используется:** `outbound-registry.ts`, `whatsapp-evolution.service.ts`, `telegram-transport.service.ts`, `telegram-bot.service.ts`, `queue.ts`, `worker.ts`, `server.ts`, `module-data*.service.ts`, `ConnectChannelModal.tsx`, `AgentChannelsTab.tsx`.
+- **Статус выкладки:** не закоммичено и не задеплоено (локальная реализация и верификация по заданию).
+
 ## 2026-12-28: Поиск клиента по частичному названию компании в форме создания наряда и связанных модулях
 - **Root Cause (подтверждено по коду, скриншоту и прод-БД `remtoua`):**
   1. В `frontend/src/components/repairs/RepairClientSection.tsx` поле «Название компании / контрагента *» было обычным `<input type="text">` без запроса к API и без выпадающего списка, поэтому ввод частичного названия (`Инжини`) не находил 3 компании в БД (`ООО "ВС-ИНЖИНИРИНГ"`, `ООО "АСТ ИНЖИНИРИНГ"`, `ООО "ЦЕНТРИНЖИНИРИНГ"`).

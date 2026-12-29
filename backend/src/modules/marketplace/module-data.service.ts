@@ -59,6 +59,7 @@ const MODULE_TABLES: Record<string, readonly string[]> = {
   max: ["channel_accounts"],
   avito: ["channel_accounts"],
   instagram: ["channel_accounts"],
+  vk: ["channel_accounts"],
 };
 
 /**

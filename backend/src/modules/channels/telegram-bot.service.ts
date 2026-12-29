@@ -7,7 +7,14 @@ import type { ChannelSlug } from "../../types/index.js";
 import { quotaService } from "../quotas/quota.service.js";
 import { channelLinksService } from "./channel-links.service.js";
 import { TelegramService } from "../auth/telegram.service.js";
-import type { OutboundMessage, OutboundSendResult } from "./outbound-registry.js";
+import type {
+  OutboundMessage,
+  OutboundSendResult,
+  StoryDeletePayload,
+  StoryDeleteResult,
+  StoryPublishPayload,
+  StoryPublishResult,
+} from "./outbound-registry.js";
 import type {
   ChannelAccountDTO,
   ChannelStatus,
@@ -1256,6 +1263,198 @@ export class TelegramBotService {
       if (log) {
         log.warn({ err }, "Failed to sync Telegram Bot webhooks on startup");
       }
+    }
+  }
+
+  /**
+   * Публикация сторис от имени подключённого Telegram Business аккаунта (`postStory` Bot API).
+   * Требует `business_connection_id` в `channel_accounts.credentials` с правом `can_manage_stories`.
+   */
+  async publishStory(payload: StoryPublishPayload): Promise<StoryPublishResult> {
+    if (!payload.channelAccountId) {
+      return { ok: false, reason: "Не указан аккаунт Telegram-бота" };
+    }
+
+    const acc = await queryOne<{
+      credentials: { token?: string; business_connection_id?: string } | null;
+    }>(
+      `SELECT credentials FROM channel_accounts
+       WHERE tenant_id = $1 AND id = $2 AND channel = 'telegram_bot' AND deleted_at IS NULL`,
+      [payload.tenantId, payload.channelAccountId],
+    );
+
+    const token = acc?.credentials?.token;
+    const businessConnectionId = acc?.credentials?.business_connection_id;
+    if (!token) {
+      return { ok: false, reason: "Токен Telegram-бота не найден" };
+    }
+    if (!businessConnectionId) {
+      return {
+        ok: false,
+        reason: "К боту не привязан Telegram Business аккаунт (нет business_connection_id)",
+      };
+    }
+
+    const styling = payload.styling;
+    const allowedPeriods = new Set([21600, 43200, 86400, 172800]);
+    const activePeriod =
+      styling?.ttlSeconds && allowedPeriods.has(styling.ttlSeconds)
+        ? styling.ttlSeconds
+        : 86400;
+
+    const effectiveUrl = payload.burnedMediaUrl || payload.mediaUrl;
+    const publicApiBase = (getEnv().PUBLIC_API_URL || "https://api.getvoxly.ru").replace(/\/+$/, "");
+    const mediaUrl = effectiveUrl.startsWith("/") ? `${publicApiBase}${effectiveUrl}` : effectiveUrl;
+
+    const content =
+      payload.mediaType === "video"
+        ? { type: "video", video: mediaUrl }
+        : { type: "photo", photo: mediaUrl };
+
+    const areas: Array<Record<string, unknown>> = [];
+    if (Array.isArray(styling?.mediaAreas)) {
+      for (const area of styling.mediaAreas) {
+        const position = {
+          x_percentage: area.coordinates?.x ?? 50,
+          y_percentage: area.coordinates?.y ?? 75,
+          width_percentage: area.coordinates?.w ?? 80,
+          height_percentage: area.coordinates?.h ?? 10,
+          rotation_angle: area.coordinates?.rotation ?? 0,
+          corner_radius_percentage: 8,
+        };
+        if (area.type === "url") {
+          areas.push({ type: { type: "link", url: area.url }, position });
+        } else if (area.type === "suggested_reaction") {
+          areas.push({
+            type: {
+              type: "suggested_reaction",
+              reaction_type: { type: "emoji", emoji: area.emoji },
+              is_dark: Boolean(area.dark),
+              is_flipped: Boolean(area.flipped),
+            },
+            position,
+          });
+        } else if (area.type === "geo_point" || area.type === "venue") {
+          areas.push({
+            type: {
+              type: "location",
+              latitude: area.lat,
+              longitude: area.long,
+            },
+            position,
+          });
+        } else if (area.type === "weather") {
+          areas.push({
+            type: {
+              type: "weather",
+              temperature: area.temperatureC,
+              emoji: area.emoji,
+              background_color: area.color ?? 0x4a38f5,
+            },
+            position,
+          });
+        }
+      }
+    }
+    if (payload.linkUrl && !styling?.mediaAreas?.some((a) => a.type === "url" && a.url === payload.linkUrl)) {
+      areas.push({
+        type: { type: "link", url: payload.linkUrl },
+        position: {
+          x_percentage: 50,
+          y_percentage: 75,
+          width_percentage: 80,
+          height_percentage: 10,
+          rotation_angle: 0,
+          corner_radius_percentage: 8,
+        },
+      });
+    }
+
+    try {
+      const res = await fetch(`${TELEGRAM_API_BASE}/bot${token}/postStory`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          business_connection_id: businessConnectionId,
+          content,
+          active_period: activePeriod,
+          caption: payload.caption?.slice(0, 2048) || undefined,
+          areas: areas.length > 0 ? areas : undefined,
+          post_to_chat_page: Boolean(styling?.pinned),
+          protect_content: Boolean(styling?.noforwards),
+        }),
+        signal: AbortSignal.timeout(30_000),
+      });
+      const json = (await res.json().catch(() => ({}))) as TelegramApiResponse<{ id?: number }>;
+      if (!res.ok || !json.ok) {
+        return {
+          ok: false,
+          reason: `Telegram Business postStory ошибка: ${json.description ?? `HTTP ${res.status}`}`,
+        };
+      }
+      return {
+        ok: true,
+        externalId: json.result?.id ? String(json.result.id) : undefined,
+        externalMeta: { businessConnectionId },
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        reason: err instanceof Error ? err.message : "Ошибка запроса к Telegram Bot API postStory",
+      };
+    }
+  }
+
+  /**
+   * Удаление сторис Telegram Business (`deleteStory` Bot API).
+   */
+  async deleteStory(payload: StoryDeletePayload): Promise<StoryDeleteResult> {
+    if (!payload.channelAccountId) {
+      return { ok: false, reason: "Не указан аккаунт Telegram-бота" };
+    }
+    const acc = await queryOne<{
+      credentials: { token?: string; business_connection_id?: string } | null;
+    }>(
+      `SELECT credentials FROM channel_accounts
+       WHERE tenant_id = $1 AND id = $2 AND channel = 'telegram_bot' AND deleted_at IS NULL`,
+      [payload.tenantId, payload.channelAccountId],
+    );
+    const token = acc?.credentials?.token;
+    const businessConnectionId =
+      (typeof payload.externalMeta?.businessConnectionId === "string"
+        ? payload.externalMeta.businessConnectionId
+        : undefined) ?? acc?.credentials?.business_connection_id;
+    if (!token || !businessConnectionId) {
+      return { ok: false, reason: "Не найдены token или business_connection_id для deleteStory" };
+    }
+    const storyId = Number(payload.externalStoryId);
+    if (!Number.isInteger(storyId) || storyId <= 0) {
+      return { ok: false, reason: `Некорректный story_id: ${payload.externalStoryId}` };
+    }
+
+    try {
+      const res = await fetch(`${TELEGRAM_API_BASE}/bot${token}/deleteStory`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          business_connection_id: businessConnectionId,
+          story_id: storyId,
+        }),
+        signal: AbortSignal.timeout(20_000),
+      });
+      const json = (await res.json().catch(() => ({}))) as TelegramApiResponse<boolean>;
+      if (!res.ok || !json.ok) {
+        return {
+          ok: false,
+          reason: `Telegram Business deleteStory ошибка: ${json.description ?? `HTTP ${res.status}`}`,
+        };
+      }
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        reason: err instanceof Error ? err.message : "Ошибка запроса к Telegram Bot API deleteStory",
+      };
     }
   }
 }

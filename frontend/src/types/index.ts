@@ -44,6 +44,7 @@ export const CHANNEL_SLUGS = [
   "max",
   "avito",
   "instagram",
+  "vk",
   "webchat",
   "telegram_bot",
   "max_bot",

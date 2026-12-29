@@ -582,4 +582,104 @@ export class WhatsappEvolutionService {
       return null;
     }
   }
+
+  /**
+   * Публикация статуса (сторис) WhatsApp через Evolution API v2 (`POST /message/sendStatus/{instance}`).
+   * Возвращает внешний id сообщения в `status@broadcast` для последующего досрочного удаления.
+   */
+  async sendStatus(
+    instanceName: string,
+    params: {
+      type: "text" | "image" | "video" | "audio";
+      content: string;
+      caption?: string;
+      backgroundColor?: string;
+      font?: 1 | 2 | 3 | 4 | 5;
+      allContacts?: boolean;
+      statusJidList?: string[];
+    },
+  ): Promise<{ ok: boolean; externalId?: string; error?: string }> {
+    try {
+      const body: Record<string, unknown> = {
+        type: params.type,
+        content: params.content,
+        allContacts: params.allContacts ?? true,
+      };
+
+      if (params.caption && params.type !== "text") {
+        body.caption = params.caption;
+      }
+      if (params.type === "text") {
+        body.backgroundColor = params.backgroundColor || "#4a38f5";
+        body.font = params.font ?? 1;
+      }
+      if (body.allContacts === false && Array.isArray(params.statusJidList) && params.statusJidList.length > 0) {
+        body.statusJidList = params.statusJidList;
+      }
+
+      const res = await this.evoFetch(`/message/sendStatus/${encodeURIComponent(instanceName)}`, {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+
+      if (!res.ok) {
+        const msg =
+          typeof res.json?.message === "string"
+            ? res.json.message
+            : typeof res.json?.error === "string"
+              ? res.json.error
+              : `HTTP ${res.status}`;
+        return { ok: false, error: `Evolution API sendStatus ошибка: ${msg}` };
+      }
+
+      const extId =
+        typeof res.json?.key?.id === "string"
+          ? res.json.key.id
+          : typeof (res.json as { data?: { key?: { id?: unknown } } }).data?.key?.id === "string"
+            ? String((res.json as { data: { key: { id: string } } }).data.key.id)
+            : undefined;
+
+      return { ok: true, externalId: extId };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : "Ошибка отправки статуса в WhatsApp",
+      };
+    }
+  }
+
+  /**
+   * Досрочное удаление статуса WhatsApp (`status@broadcast`) через Evolution API v2.
+   */
+  async deleteStatus(
+    instanceName: string,
+    externalMessageId: string,
+  ): Promise<{ ok: boolean; error?: string }> {
+    try {
+      const res = await this.evoFetch(
+        `/message/deleteMessageForEveryone/${encodeURIComponent(instanceName)}`,
+        {
+          method: "DELETE",
+          body: JSON.stringify({
+            remoteJid: "status@broadcast",
+            fromMe: true,
+            id: externalMessageId,
+          }),
+        },
+      );
+      if (!res.ok) {
+        const msg =
+          typeof res.json?.message === "string"
+            ? res.json.message
+            : `HTTP ${res.status}`;
+        return { ok: false, error: `Evolution API deleteStatus ошибка: ${msg}` };
+      }
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : "Ошибка удаления статуса в WhatsApp",
+      };
+    }
+  }
 }

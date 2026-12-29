@@ -7,6 +7,7 @@ import {
   Receipt,
   Send,
   Store,
+  Share2,
   Wrench,
   PackagePlus,
   type LucideIcon,
@@ -79,6 +80,13 @@ const CHANNEL_REGISTRY: Record<ChannelSlug, ModuleRegistryEntry> = {
     label: "Instagram",
     href: "/integrations/instagram",
     icon: Instagram,
+    permission: "tenant:admin",
+  },
+  vk: {
+    slug: "vk",
+    label: "ВКонтакте",
+    href: "/integrations/vk",
+    icon: Share2,
     permission: "tenant:admin",
   },
   webchat: {

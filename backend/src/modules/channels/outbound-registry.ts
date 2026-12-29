@@ -45,6 +45,113 @@ export interface OutboundMessage {
 
 export type OutboundSender = (message: OutboundMessage) => Promise<OutboundSendResult>;
 
+export interface StoryAreaCoordinates {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  rotation?: number;
+}
+
+export type StoryMediaArea =
+  | {
+      type: "url";
+      url: string;
+      label?: string;
+      coordinates?: StoryAreaCoordinates;
+    }
+  | {
+      type: "suggested_reaction";
+      emoji: string;
+      dark?: boolean;
+      flipped?: boolean;
+      coordinates?: StoryAreaCoordinates;
+    }
+  | {
+      type: "geo_point";
+      lat: number;
+      long: number;
+      coordinates?: StoryAreaCoordinates;
+    }
+  | {
+      type: "venue";
+      lat: number;
+      long: number;
+      title: string;
+      address: string;
+      coordinates?: StoryAreaCoordinates;
+    }
+  | {
+      type: "weather";
+      emoji: string;
+      temperatureC: number;
+      color?: number;
+      coordinates?: StoryAreaCoordinates;
+    }
+  | {
+      type: "channel_post";
+      channelPeer: string;
+      msgId: number;
+      coordinates?: StoryAreaCoordinates;
+    }
+  | {
+      type: "poll";
+      question: string;
+      answers: string[];
+      color?: string;
+      coordinates?: StoryAreaCoordinates;
+    }
+  | {
+      type: "mention";
+      mention: string;
+      coordinates?: StoryAreaCoordinates;
+    }
+  | {
+      type: "hashtag";
+      hashtag: string;
+      coordinates?: StoryAreaCoordinates;
+    };
+
+export interface StoryCaptionEntity {
+  type: "bold" | "italic" | "code" | "mention" | "hashtag" | "url";
+  offset: number;
+  length: number;
+  url?: string;
+}
+
+export interface StoryWhatsappStyle {
+  textOnly?: boolean;
+  backgroundColor?: string;
+  font?: 1 | 2 | 3 | 4 | 5;
+  allContacts?: boolean;
+  statusJidList?: string[];
+}
+
+export interface StoryVkOptions {
+  addToNews?: boolean;
+  linkText?: string;
+  linkUrl?: string;
+  groupId?: string;
+}
+
+export interface StoryStyling {
+  mediaAreas?: StoryMediaArea[];
+  captionEntities?: StoryCaptionEntity[];
+  privacy?: "all" | "contacts" | "close_friends" | "selected_users";
+  privacyUserIds?: string[];
+  pinned?: boolean;
+  noforwards?: boolean;
+  ttlSeconds?: number;
+  whatsappStyle?: StoryWhatsappStyle;
+  vkOptions?: StoryVkOptions;
+  burnInOverlay?: boolean;
+  overlayText?: string;
+  overlayStickerLabel?: string;
+  overlayPosition?: "top" | "center" | "bottom";
+  overlayBgColor?: string;
+  overlayEmoji?: string;
+}
+
 export interface StoryPublishPayload {
   tenantId: string;
   channelAccountId: string | null;
@@ -53,13 +160,28 @@ export interface StoryPublishPayload {
   caption?: string;
   linkUrl?: string | null;
   linkText?: string | null;
+  burnedMediaUrl?: string | null;
+  styling?: StoryStyling;
 }
 
 export type StoryPublishResult =
-  | { ok: true; externalId?: string }
+  | { ok: true; externalId?: string; externalMeta?: Record<string, unknown> }
   | { ok: false; reason: string };
 
 export type StoryPublisher = (payload: StoryPublishPayload) => Promise<StoryPublishResult>;
+
+export interface StoryDeletePayload {
+  tenantId: string;
+  channelAccountId: string | null;
+  externalStoryId: string;
+  externalMeta?: Record<string, unknown>;
+}
+
+export type StoryDeleteResult =
+  | { ok: true }
+  | { ok: false; reason: string };
+
+export type StoryDeleter = (payload: StoryDeletePayload) => Promise<StoryDeleteResult>;
 
 export interface TelegramPhoneResolveResult {
   exists: boolean;
@@ -92,6 +214,7 @@ export type TelegramHistorySyncer = (params: TelegramHistorySyncParams) => Promi
 
 const senders = new Map<ChannelSlug, OutboundSender>();
 const storyPublishers = new Map<ChannelSlug, StoryPublisher>();
+const storyDeleters = new Map<ChannelSlug, StoryDeleter>();
 let telegramPhoneResolver: TelegramPhoneResolver | null = null;
 let telegramHistorySyncer: TelegramHistorySyncer | null = null;
 
@@ -161,10 +284,24 @@ export function resolveStoryPublisher(channel: string): StoryPublisher | null {
   return storyPublishers.get(channel as ChannelSlug) ?? null;
 }
 
+/** Транспорт объявляет себя удалителем сторис канала. */
+export function registerStoryDeleter(channel: ChannelSlug, deleter: StoryDeleter): () => void {
+  storyDeleters.set(channel, deleter);
+  return () => {
+    if (storyDeleters.get(channel) === deleter) storyDeleters.delete(channel);
+  };
+}
+
+/** `null` — канал не умеет удалять сторис до истечения TTL в этом процессе. */
+export function resolveStoryDeleter(channel: string): StoryDeleter | null {
+  return storyDeleters.get(channel as ChannelSlug) ?? null;
+}
+
 /** Для тестов: снимает все регистрации между прогонами. */
 export function clearOutboundSenders(): void {
   senders.clear();
   storyPublishers.clear();
+  storyDeleters.clear();
   telegramPhoneResolver = null;
   telegramHistorySyncer = null;
 }
