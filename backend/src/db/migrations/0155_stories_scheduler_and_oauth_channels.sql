@@ -14,14 +14,14 @@ ALTER TABLE channel_accounts
   ));
 
 INSERT INTO marketplace_modules (
-  slug, name, description, price_monthly, billing_mode, price_base,
-  price_per_unit, included_units, unit_label, is_active, category, icon,
-  trial_days, features, sort_order
+  slug, name, description, price_monthly, billing_kind, base_price,
+  unit_price, included_units, unit_label, is_multi, is_available,
+  category, icon, trial_days, features, sort_order
 )
 VALUES (
   'vk', 'ВКонтакте (VK)',
   'Публикация историй ВКонтакте (профиль и сообщества) через VK OAuth.',
-  500, 'per_unit', 0, 500, 0, 'аккаунт', true, 'integration', 'Share2', 14,
+  500, 'per_unit', 0, 500, 0, 'аккаунт', true, true, 'integration', 'Share2', 14,
   ARRAY['Мульти-аккаунт', 'Сторис профиля и групп', 'Ссылки и стикеры', 'Автоудаление'], 92
 )
 ON CONFLICT (slug) DO NOTHING;

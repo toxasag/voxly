@@ -175,8 +175,11 @@ export default async function storiesRoutes(app: FastifyInstance): Promise<void>
     return reply.redirect(`${res.returnUrl}${sep}oauth=vk&status=ok&count=${res.connectedCount}`);
   });
 
-  // Все остальные роуты сторис требуют JWT авторизации тенанта
-  await app.register(authenticatePlugin);
+  // Все остальные роуты сторис требуют JWT авторизации тенанта (изолированный scope,
+  // чтобы authenticatePlugin не затрагивал публичные OAuth callback выше)
+  await app.register(async (protectedApp) => {
+    const app = protectedApp;
+    await app.register(authenticatePlugin);
 
   // Статические маршруты регистрируются ДО "/:id"
   app.get(
@@ -446,4 +449,5 @@ export default async function storiesRoutes(app: FastifyInstance): Promise<void>
       return reply.status(deleted ? 204 : 404).send();
     },
   );
+  });
 }

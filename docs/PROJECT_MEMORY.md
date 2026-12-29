@@ -19,7 +19,10 @@
   - **Frontend:** `stories.schema.ts`, `canvas-burn-in.ts` (9:16 burn-in), `use-stories.ts`, `SocialOAuthConnectCard.tsx`, `StoryCalendarView.tsx` (День/Неделя/Месяц), `StoryEditorSheet.tsx` (адаптивное оформление + публикация/автоудаление), `StoryBatchPlanner.tsx` (1–10/день), переработана `frontend/src/app/(dashboard)/marketing/stories/page.tsx` (`Guard` + `Tabs` + `RecordTable` + `RecordCellShell`).
   - **Тесты и доки:** обновлены `backend/src/tests/stories-service.test.ts`, `frontend/src/app/marketing-stories.test.tsx`, `docs/03_API_CONTRACTS/03_02_CRM_API.md`, `docs/04_PROJECT_STATE/CHANGELOG.md`.
 - **Где ещё используется:** `outbound-registry.ts`, `whatsapp-evolution.service.ts`, `telegram-transport.service.ts`, `telegram-bot.service.ts`, `queue.ts`, `worker.ts`, `server.ts`, `module-data*.service.ts`, `ConnectChannelModal.tsx`, `AgentChannelsTab.tsx`.
-- **Статус выкладки:** не закоммичено и не задеплоено (локальная реализация и верификация по заданию).
+- **Статус выкладки:** задеплоено на прод (`150.241.98.135`, релиз `20261229T141838Z-1243494`, все 5 контейнеров `healthy`), применена миграция `0155_stories_scheduler_and_oauth_channels` (`158 применено, 0 ожидает`), запушено в `origin/main` и `origin/vtm/1-rol-ty-senior-14`. По ходу выкладки исправлены:
+  - имена колонок `INSERT INTO marketplace_modules` в `0155_stories_scheduler_and_oauth_channels.sql` (`billing_kind`, `base_price`, `unit_price`, `is_multi`, `is_available`);
+  - изоляция `authenticatePlugin` в отдельном Fastify scope в `backend/src/modules/stories/stories.routes.ts`, чтобы публичные `/oauth/instagram/callback` и `/oauth/vk/callback` возвращали `400 OAUTH_ERROR` вместо `401`.
+  - Проверены HTTP-гейты: `api.getvoxly.ru/health` (200), `getvoxly.ru/login` (200), `remtoua.getvoxly.ru/login` (200), `remtoua.getvoxly.ru/marketing/stories` (307), `/api/v1/stories/capabilities` (401 без токена), `/api/v1/stories/oauth/{instagram,vk}/callback` (400 `OAUTH_ERROR`).
 
 ## 2026-12-28: Поиск клиента по частичному названию компании в форме создания наряда и связанных модулях
 - **Root Cause (подтверждено по коду, скриншоту и прод-БД `remtoua`):**
