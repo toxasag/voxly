@@ -1,366 +1,358 @@
 "use client";
 
-import React, { useState } from "react";
-import {
-  Send,
-  Smartphone,
-  Calendar,
-  Eye,
-  Heart,
-  Loader2,
-  Trash2,
-} from "lucide-react";
-import { cn } from "@/lib/utils";
-import {
-  useStories,
-  useCreateStory,
-  usePublishStory,
-  useDeleteStory,
-  type StoryChannel,
-} from "@/lib/api/use-stories";
+import React, { useMemo, useState } from "react";
+import { Calendar, CalendarRange, History, Plus, Sparkles, Trash2 } from "lucide-react";
 import { toast } from "sonner";
+import { Guard } from "@/components/shared/Guard";
+import { Button } from "@/components/ui/button";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { TagPill, type TagColor } from "@/components/ui/tag";
+import {
+  RecordTable,
+  TableEmptyState,
+  type RecordColumn,
+} from "@/components/crm/shared/RecordTable";
+import { RecordCellShell } from "@/components/crm/shared/RecordCell";
+import { SocialOAuthConnectCard } from "@/components/marketing/stories/SocialOAuthConnectCard";
+import { StoryCalendarView } from "@/components/marketing/stories/StoryCalendarView";
+import { StoryBatchPlanner } from "@/components/marketing/stories/StoryBatchPlanner";
+import { StoryEditorSheet } from "@/components/marketing/stories/StoryEditorSheet";
+import {
+  useDeleteStory,
+  useDeleteStoryRemote,
+  usePublishStory,
+  useStories,
+  useStoryCapabilities,
+  type StoryPostDTO,
+  type StoryStatus,
+} from "@/lib/api/use-stories";
+
+const STATUS_META: Record<StoryStatus, { label: string; color: TagColor }> = {
+  draft: { label: "Черновик", color: "slate" },
+  scheduled: { label: "Запланировано", color: "sky" },
+  publishing: { label: "Публикуется", color: "violet" },
+  published: { label: "Опубликовано", color: "emerald" },
+  deleting: { label: "Удаляется", color: "amber" },
+  deleted: { label: "Удалено", color: "slate" },
+  failed: { label: "Ошибка", color: "rose" },
+  cancelled: { label: "Отменено", color: "slate" },
+};
+
+function formatDateTime(iso: string | null | undefined): string {
+  if (!iso) return "—";
+  try {
+    return new Date(iso).toLocaleString("ru-RU", {
+      day: "2-digit",
+      month: "2-digit",
+      year: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return iso;
+  }
+}
 
 export default function MarketingStoriesPage() {
-  const [channel, setChannel] = useState<StoryChannel>("telegram");
-  const [text, setText] = useState("");
-  const [mediaUrl, setMediaUrl] = useState(
-    "https://storage.getvoxly.ru/stories/promo-banner.jpg",
-  );
-  const [mediaType, setMediaType] = useState<"photo" | "video">("photo");
-  const [linkUrl, setLinkUrl] = useState("");
-  const [linkText, setLinkText] = useState("");
-  const [scheduledAt, setScheduledAt] = useState("");
+  const [activeTab, setActiveTab] = useState<"calendar" | "batch" | "log">("calendar");
+  const [channelFilter, setChannelFilter] = useState("");
+  const [accountFilter, setAccountFilter] = useState("");
+  const [statusFilter, setStatusFilter] = useState("");
 
-  const { data, isLoading } = useStories();
-  const createMutation = useCreateStory();
+  const [sheetOpen, setSheetOpen] = useState(false);
+  const [editingStory, setEditingStory] = useState<StoryPostDTO | null>(null);
+  const [createDate, setCreateDate] = useState<string | null>(null);
+
+  const { data: capsData } = useStoryCapabilities();
+  const { data: storiesData, isLoading } = useStories({
+    channel: channelFilter || undefined,
+    channelAccountId: accountFilter || undefined,
+    status: statusFilter || undefined,
+    limit: 200,
+    offset: 0,
+  });
+
   const publishMutation = usePublishStory();
+  const deleteRemoteMutation = useDeleteStoryRemote();
   const deleteMutation = useDeleteStory();
 
-  const stories = data?.items ?? [];
+  const accounts = capsData?.accounts ?? [];
+  const stories = storiesData?.items ?? [];
 
-  const handlePublish = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!text.trim()) return;
-
-    try {
-      await createMutation.mutateAsync({
-        channel,
-        mediaUrl: mediaUrl.trim() || "https://storage.getvoxly.ru/stories/promo-banner.jpg",
-        mediaType,
-        text,
-        linkUrl: linkUrl.trim() || null,
-        linkText: linkText.trim() || null,
-        scheduledAt: scheduledAt ? new Date(scheduledAt).toISOString() : null,
-      });
-
-      setText("");
-      setLinkUrl("");
-      setLinkText("");
-      setScheduledAt("");
-      toast.success(
-        scheduledAt
-          ? "История успешно запланирована!"
-          : "История успешно опубликована в канале!",
-      );
-    } catch (err: unknown) {
-      toast.error(
-        err instanceof Error ? err.message : "Не удалось опубликовать историю",
-      );
-    }
+  const handleOpenNew = (dateStr?: string) => {
+    setEditingStory(null);
+    setCreateDate(dateStr ?? null);
+    setSheetOpen(true);
   };
 
-  const handleImmediatePublish = async (id: string) => {
-    try {
-      await publishMutation.mutateAsync(id);
-      toast.success("История отправлена на публикацию");
-    } catch (err: unknown) {
-      toast.error(
-        err instanceof Error ? err.message : "Ошибка публикации истории",
-      );
-    }
+  const handleOpenStory = (story: StoryPostDTO) => {
+    setEditingStory(story);
+    setCreateDate(null);
+    setSheetOpen(true);
   };
 
-  const handleDelete = async (id: string) => {
-    try {
-      await deleteMutation.mutateAsync(id);
-      toast.success("История удалена");
-    } catch (err: unknown) {
-      toast.error(
-        err instanceof Error ? err.message : "Не удалось удалить историю",
-      );
-    }
-  };
+  const columns: RecordColumn<StoryPostDTO>[] = useMemo(
+    () => [
+      {
+        id: "scheduledAt",
+        header: "Публикация",
+        width: 136,
+        hideable: false,
+        render: (s) => (
+          <RecordCellShell isLabelIdentifier>
+            <span className="font-mono text-xs tabular-nums text-[#111111]">
+              {formatDateTime(s.scheduledAt ?? s.postedAt)}
+            </span>
+          </RecordCellShell>
+        ),
+      },
+      {
+        id: "deleteAt",
+        header: "Автоудаление",
+        width: 132,
+        render: (s) => (
+          <RecordCellShell>
+            <span className="font-mono text-xs tabular-nums text-[#666666]">
+              {s.deleteAt ? formatDateTime(s.deleteAt) : "По TTL"}
+            </span>
+          </RecordCellShell>
+        ),
+      },
+      {
+        id: "channel",
+        header: "Площадка / аккаунт",
+        width: 185,
+        render: (s) => (
+          <RecordCellShell>
+            <div className="flex min-w-0 items-center gap-1.5">
+              <TagPill color="slate" className="shrink-0 uppercase text-[10px]">
+                {s.channel}
+              </TagPill>
+              <span className="truncate text-xs text-[#333333]">
+                {s.channelAccountLabel ?? "—"}
+              </span>
+            </div>
+          </RecordCellShell>
+        ),
+      },
+      {
+        id: "text",
+        header: "Текст / ошибка",
+        width: 280,
+        render: (s) => (
+          <RecordCellShell>
+            {s.status === "failed" && s.errorMessage ? (
+              <span
+                className="truncate text-xs font-medium text-rose-600"
+                title={s.errorMessage}
+              >
+                {s.errorMessage}
+              </span>
+            ) : (
+              <span
+                className="truncate text-xs text-[#111111]"
+                title={s.text || s.mediaUrl}
+              >
+                {s.text || (s.mediaType === "video" ? "Видео сторис" : "Фото сторис")}
+              </span>
+            )}
+          </RecordCellShell>
+        ),
+      },
+      {
+        id: "status",
+        header: "Статус",
+        width: 140,
+        render: (s) => {
+          const meta = STATUS_META[s.status] ?? {
+            label: s.status,
+            color: "slate" as TagColor,
+          };
+          return (
+            <RecordCellShell>
+              <TagPill color={meta.color}>{meta.label}</TagPill>
+            </RecordCellShell>
+          );
+        },
+      },
+      {
+        id: "actions",
+        header: "Действия",
+        width: 180,
+        align: "right",
+        render: (s) => (
+          <RecordCellShell align="right">
+            <div
+              className="flex items-center justify-end gap-1.5"
+              onClick={(e) => e.stopPropagation()}
+            >
+              {(s.status === "draft" || s.status === "scheduled" || s.status === "failed") && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void publishMutation
+                      .mutateAsync(s.id)
+                      .then(() => toast.success("Сторис опубликована"))
+                      .catch((err) =>
+                        toast.error(err instanceof Error ? err.message : "Ошибка публикации"),
+                      );
+                  }}
+                  className="rounded-[4px] bg-[#4a38f5] px-2 py-0.5 text-[11px] font-medium text-white hover:bg-[#3d2ee0] cursor-pointer"
+                >
+                  Опубликовать
+                </button>
+              )}
+              {s.status === "published" && s.externalStoryId && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void deleteRemoteMutation
+                      .mutateAsync(s.id)
+                      .then(() => toast.success("Удалено с площадки"))
+                      .catch((err) =>
+                        toast.error(err instanceof Error ? err.message : "Ошибка удаления"),
+                      );
+                  }}
+                  className="rounded-[4px] border border-rose-200 px-2 py-0.5 text-[11px] font-medium text-rose-700 hover:bg-rose-50 cursor-pointer"
+                >
+                  Снять
+                </button>
+              )}
+              <button
+                type="button"
+                aria-label="Удалить запись"
+                onClick={() => {
+                  void deleteMutation
+                    .mutateAsync(s.id)
+                    .then(() => toast.success("Запись удалена"))
+                    .catch((err) =>
+                      toast.error(err instanceof Error ? err.message : "Ошибка"),
+                    );
+                }}
+                className="rounded p-1 text-[#888888] hover:text-rose-600 cursor-pointer"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </RecordCellShell>
+        ),
+      },
+    ],
+    [deleteMutation, deleteRemoteMutation, publishMutation],
+  );
 
   return (
-    <div className="flex-1 bg-white min-h-[calc(100vh-3rem)] text-[#111111] font-sans">
-      <div className="max-w-5xl mx-auto space-y-4">
-        <div>
-          <h1 className="text-[16px] font-semibold text-[#000000] tracking-tight">
-            Истории (Stories)
-          </h1>
-          <p className="text-[12px] text-[#666666] mt-0.5">
-            Публикация и планирование мультимедийных историй в Telegram (MTProto), MAX и WhatsApp
-          </p>
-        </div>
-
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          {/* Левая часть: Форма создания */}
-          <div className="lg:col-span-7 bg-white rounded-[8px] border border-[#e5e5e5] p-5 shadow-2xs">
-            <h2 className="text-[13px] font-semibold text-[#000000] mb-3.5 flex items-center gap-2">
-              <Send className="w-3.5 h-3.5 text-[#111111]" /> Создать публикацию
-            </h2>
-
-            <form onSubmit={handlePublish} className="space-y-3.5">
-              <div>
-                <label className="block text-[11px] font-medium text-[#666666] uppercase tracking-wider mb-1.5">
-                  Канал публикации
-                </label>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                  {(["telegram", "max", "whatsapp"] as const).map((ch) => (
-                    <button
-                      key={ch}
-                      type="button"
-                      onClick={() => setChannel(ch)}
-                      className={cn(
-                        "h-8 px-2 text-[12px] font-medium rounded-[8px] border text-center transition-colors",
-                        channel === ch
-                          ? "bg-[#4a38f5] border-[#4a38f5] text-white"
-                          : "bg-white border-[#e5e5e5] text-[#666666] hover:bg-[#fafafa]",
-                      )}
-                    >
-                      {ch === "telegram"
-                        ? "Telegram"
-                        : ch === "max"
-                          ? "MAX"
-                          : "WhatsApp"}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-[11px] font-medium text-[#666666] uppercase tracking-wider mb-1">
-                  Медиафайл (URL фото или видео)
-                </label>
-                <div className="flex gap-2">
-                  <input
-                    type="url"
-                    value={mediaUrl}
-                    onChange={(e) => setMediaUrl(e.target.value)}
-                    placeholder="https://.../photo.jpg"
-                    className="h-8 flex-1 text-[13px] rounded-[8px] border border-[#e5e5e5] px-2.5 focus:border-[#4a38f5] focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/20 bg-white text-[#111111] placeholder:text-[#888888]"
-                    required
-                  />
-                  <select
-                    value={mediaType}
-                    onChange={(e) => setMediaType(e.target.value as "photo" | "video")}
-                    className="h-8 text-[12px] rounded-[8px] border border-[#e5e5e5] px-2 bg-white text-[#111111]"
-                  >
-                    <option value="photo">Фото</option>
-                    <option value="video">Видео</option>
-                  </select>
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-[11px] font-medium text-[#666666] uppercase tracking-wider mb-1">
-                  Текст истории
-                </label>
-                <textarea
-                  value={text}
-                  onChange={(e) => setText(e.target.value)}
-                  rows={4}
-                  placeholder="Введите текст истории или призыв к действию..."
-                  className="w-full text-[13px] rounded-[8px] border border-[#e5e5e5] p-2.5 focus:border-[#4a38f5] focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/20 bg-white text-[#111111] placeholder:text-[#888888]"
-                  required
-                />
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-[11px] font-medium text-[#666666] uppercase tracking-wider mb-1">
-                    Ссылка перехода (URL)
-                  </label>
-                  <input
-                    type="url"
-                    value={linkUrl}
-                    onChange={(e) => setLinkUrl(e.target.value)}
-                    placeholder="https://getvoxly.ru/promo"
-                    className="h-8 w-full text-[13px] rounded-[8px] border border-[#e5e5e5] px-2.5 focus:border-[#4a38f5] focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/20 bg-white text-[#111111] placeholder:text-[#888888]"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-medium text-[#666666] uppercase tracking-wider mb-1">
-                    Текст кнопки
-                  </label>
-                  <input
-                    type="text"
-                    value={linkText}
-                    onChange={(e) => setLinkText(e.target.value)}
-                    placeholder="Подробнее / Записаться"
-                    className="h-8 w-full text-[13px] rounded-[8px] border border-[#e5e5e5] px-2.5 focus:border-[#4a38f5] focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/20 bg-white text-[#111111] placeholder:text-[#888888]"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-[11px] font-medium text-[#666666] uppercase tracking-wider mb-1 flex items-center gap-1.5">
-                  <Calendar className="w-3.5 h-3.5 text-[#888888]" /> Отложенная публикация
-                </label>
-                <input
-                  type="datetime-local"
-                  value={scheduledAt}
-                  onChange={(e) => setScheduledAt(e.target.value)}
-                  className="h-8 w-full text-[13px] rounded-[8px] border border-[#e5e5e5] px-2.5 focus:border-[#4a38f5] focus:outline-none focus:ring-1 focus:ring-[#4a38f5]/20 bg-white text-[#111111]"
-                />
-              </div>
-
-              <div className="pt-1">
-                <button
-                  type="submit"
-                  disabled={createMutation.isPending || !text.trim()}
-                  className="h-8 px-4 bg-[#4a38f5] hover:bg-[#3d2ee0] text-white font-medium rounded-[8px] text-[13px] shadow-xs transition-colors disabled:opacity-50 flex items-center justify-center gap-1.5"
-                >
-                  {createMutation.isPending ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Send className="w-3.5 h-3.5" />
-                  )}
-                  {scheduledAt ? "Запланировать историю" : "Опубликовать сейчас"}
-                </button>
-              </div>
-            </form>
-          </div>
-
-          {/* Правая часть: Мобильное превью 9:16 */}
-          <div className="lg:col-span-5 flex flex-col items-center">
-            <div className="text-[11px] font-medium text-[#888888] uppercase tracking-wider mb-2.5 flex items-center gap-1.5">
-              <Smartphone className="w-3.5 h-3.5 text-[#888888]" /> Предпросмотр (9:16)
-            </div>
-
-            <div className="w-[240px] h-[430px] bg-black rounded-[32px] p-2.5 shadow-md border border-[#e5e5e5] relative flex flex-col overflow-hidden">
-              <div className="w-full h-full rounded-[22px] bg-gradient-to-br from-[#4a38f5] to-[#1e1b4b] p-3.5 flex flex-col justify-between text-white relative overflow-hidden">
-                <div className="flex items-center gap-2 z-10">
-                  <div className="w-7 h-7 rounded-full bg-blue-600 flex items-center justify-center text-[10px] font-bold text-white shadow-xs">
-                    GV
-                  </div>
-                  <div className="text-xs">
-                    <p className="font-medium text-[11px] leading-tight">GETVOXLY</p>
-                    <p className="text-[9px] text-white/70">Только что</p>
-                  </div>
-                </div>
-
-                <div className="my-auto z-10 text-center py-4 px-1">
-                  <p className="text-[12px] font-medium leading-relaxed drop-shadow-sm">
-                    {text || "Ваш текст истории будет отображаться здесь..."}
-                  </p>
-                </div>
-
-                {linkUrl && (
-                  <div className="z-10 pb-1 flex justify-center">
-                    <span className="px-3 py-1 bg-white text-black rounded-full text-[11px] font-medium shadow-xs">
-                      {linkText || "Перейти"}
-                    </span>
-                  </div>
-                )}
-              </div>
+    <Guard requiredPermission="stories:read">
+      <div className="flex min-w-0 flex-1 flex-col gap-4 bg-white text-[#111111]">
+        {/* Шапка */}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#e5e5e5] pb-3">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <Sparkles className="h-4 w-4 shrink-0 text-[#4a38f5]" />
+            <div className="min-w-0">
+              <h1 className="truncate text-[13px] font-semibold text-[#111111]">
+                Истории (Stories)
+              </h1>
+              <p className="hidden truncate text-[11px] text-[#666666] md:block">
+                Календарь, пакетный планировщик (1–10/день), оформление и автоудаление для Telegram, WhatsApp, Instagram и VK
+              </p>
             </div>
           </div>
+
+          <Button
+            type="button"
+            onClick={() => handleOpenNew()}
+            className="h-8 shrink-0 rounded-[8px] bg-[#4a38f5] px-3 text-[13px] font-medium text-white hover:bg-[#3d2ee0]"
+          >
+            <Plus className="mr-1.5 h-3.5 w-3.5" />
+            Новая сторис
+          </Button>
         </div>
 
-        {/* Список опубликованных историй */}
-        <div className="bg-white rounded-[8px] border border-[#e5e5e5] overflow-hidden shadow-2xs">
-          <div className="px-4 py-3 border-b border-[#e5e5e5] flex items-center justify-between">
-            <h3 className="text-[13px] font-semibold text-[#111111]">Журнал историй</h3>
-            <span className="text-xs text-[#888888]">{stories.length} записей</span>
-          </div>
+        {/* Подключение Instagram / VK OAuth */}
+        <SocialOAuthConnectCard
+          instagramOAuthConfigured={Boolean(capsData?.oauthConfigured.instagram)}
+          vkOAuthConfigured={Boolean(capsData?.oauthConfigured.vk)}
+        />
 
-          {isLoading ? (
-            <div className="p-8 text-center text-xs text-[#888888] flex items-center justify-center gap-2">
-              <Loader2 className="w-4 h-4 animate-spin text-[#4a38f5]" />
-              Загрузка историй...
-            </div>
-          ) : stories.length === 0 ? (
-            <div className="p-8 text-center text-xs text-[#888888]">
-              Истории ещё не публиковались. Создайте первую публикацию выше.
-            </div>
-          ) : (
-            <div className="divide-y divide-[#f0f0f0]">
-              {stories.map((story) => (
-                <div
-                  key={story.id}
-                  className="p-3.5 flex items-center justify-between hover:bg-[#fafafa] transition-colors"
-                >
-                  <div className="space-y-0.5">
-                    <div className="flex items-center gap-2">
-                      <span className="text-[10px] font-medium uppercase px-1.5 py-0.5 rounded bg-black/[0.05] text-[#333333]">
-                        {story.channel}
-                      </span>
-                      <span
-                        className={cn(
-                          "text-[10px] px-2 py-0.5 rounded-full font-medium",
-                          story.status === "published"
-                            ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
-                            : story.status === "scheduled"
-                              ? "bg-amber-50 text-amber-700 border border-amber-200"
-                              : story.status === "failed"
-                                ? "bg-rose-50 text-rose-700 border border-rose-200"
-                                : "bg-[#f4f4f5] text-[#666666]",
-                        )}
-                      >
-                        {story.status === "published"
-                          ? "Опубликовано"
-                          : story.status === "scheduled"
-                            ? "Запланировано"
-                            : story.status === "failed"
-                              ? "Ошибка отправки"
-                              : story.status}
-                      </span>
-                      {story.scheduledAt && (
-                        <span className="text-[11px] text-[#888888]">
-                          {new Date(story.scheduledAt).toLocaleString("ru-RU")}
-                        </span>
-                      )}
-                    </div>
-                    <p className="text-[13px] text-[#111111] font-medium line-clamp-1">
-                      {story.text}
-                    </p>
-                  </div>
+        {/* Основные вкладки */}
+        <Tabs
+          value={activeTab}
+          onValueChange={(v) => setActiveTab(v as "calendar" | "batch" | "log")}
+        >
+          <TabsList>
+            <TabsTrigger value="calendar">
+              <span className="inline-flex items-center gap-1.5">
+                <Calendar className="h-3.5 w-3.5" />
+                Календарь
+              </span>
+            </TabsTrigger>
+            <TabsTrigger value="batch">
+              <span className="inline-flex items-center gap-1.5">
+                <CalendarRange className="h-3.5 w-3.5" />
+                Пакетный планировщик
+              </span>
+            </TabsTrigger>
+            <TabsTrigger value="log">
+              <span className="inline-flex items-center gap-1.5">
+                <History className="h-3.5 w-3.5" />
+                Журнал ({stories.length})
+              </span>
+            </TabsTrigger>
+          </TabsList>
 
-                  <div className="flex items-center gap-3.5 text-xs text-[#888888]">
-                    <span className="flex items-center gap-1">
-                      <Eye className="w-3.5 h-3.5 text-[#888888]" /> {story.viewsCount}
-                    </span>
-                    <span className="flex items-center gap-1">
-                      <Heart className="w-3.5 h-3.5 text-rose-500" /> {story.reactionsCount}
-                    </span>
+          <TabsContent value="calendar">
+            <StoryCalendarView
+              stories={stories}
+              accounts={accounts}
+              channelFilter={channelFilter}
+              accountFilter={accountFilter}
+              statusFilter={statusFilter}
+              onChannelFilterChange={setChannelFilter}
+              onAccountFilterChange={setAccountFilter}
+              onStatusFilterChange={setStatusFilter}
+              onSelectStory={handleOpenStory}
+              onCreateForDate={handleOpenNew}
+            />
+          </TabsContent>
 
-                    {story.status !== "published" && (
-                      <button
-                        onClick={() => handleImmediatePublish(story.id)}
-                        disabled={publishMutation.isPending}
-                        className="px-2 py-1 text-[11px] bg-[#4a38f5] hover:bg-[#3d2ee0] text-white rounded-[4px] transition-colors"
-                        title="Опубликовать сейчас"
-                      >
-                        Опубликовать
-                      </button>
-                    )}
+          <TabsContent value="batch">
+            <StoryBatchPlanner
+              accounts={accounts}
+              onBatchCreated={() => setActiveTab("calendar")}
+            />
+          </TabsContent>
 
-                    <button
-                      onClick={() => handleDelete(story.id)}
-                      disabled={deleteMutation.isPending}
-                      className="p-1 hover:text-rose-600 transition-colors"
-                      title="Удалить"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
+          <TabsContent value="log">
+            {isLoading && stories.length === 0 ? (
+              <div className="rounded-[8px] border border-[#e5e5e5] bg-[#fafafa] px-6 py-12 text-center text-[13px] text-[#666666]">
+                Загрузка журнала историй...
+              </div>
+            ) : (
+              <RecordTable<StoryPostDTO>
+                rows={stories}
+                columns={columns}
+                getRowId={(row) => row.id}
+                onRowClick={(row) => handleOpenStory(row)}
+                emptyState={
+                  <TableEmptyState
+                    icon={Sparkles}
+                    title="Сторис ещё не создавались"
+                    description="Создайте одиночную сторис или запустите пакетное расписание на неделю/месяц."
+                  />
+                }
+              />
+            )}
+          </TabsContent>
+        </Tabs>
+
+        <StoryEditorSheet
+          open={sheetOpen}
+          onClose={() => setSheetOpen(false)}
+          accounts={accounts}
+          initialStory={editingStory}
+          initialDate={createDate}
+        />
       </div>
-    </div>
+    </Guard>
   );
 }

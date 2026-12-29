@@ -20,10 +20,14 @@ import { resolveOutboundMedia, isMeaningfulCaption } from "./media-resolver.js";
 import {
   registerOutboundSender,
   registerStoryPublisher,
+  registerStoryDeleter,
   registerTelegramPhoneResolver,
   registerTelegramHistorySyncer,
   type TelegramHistorySyncParams,
   type TelegramPhoneResolveResult,
+  type StoryDeletePayload,
+  type StoryDeleteResult,
+  type StoryMediaArea,
   type StoryPublishPayload,
   type StoryPublishResult,
 } from "./outbound-registry.js";
@@ -166,6 +170,8 @@ export class TelegramTransportService {
   private unregisterOutbound: (() => void) | null = null;
   /** Снятие регистрации в реестре сторис; ставится в `start()`. */
   private unregisterStory: (() => void) | null = null;
+  /** Снятие регистрации удалителя сторис; ставится в `start()`. */
+  private unregisterStoryDeleter: (() => void) | null = null;
   /** Снятие регистрации резолвера поиска по номеру телефона */
   private unregisterPhoneResolver: (() => void) | null = null;
   /** Снятие регистрации синхронизатора истории диалога */
@@ -220,6 +226,9 @@ export class TelegramTransportService {
     this.unregisterStory = registerStoryPublisher("telegram", (payload) =>
       this.sendStory(payload),
     );
+    this.unregisterStoryDeleter = registerStoryDeleter("telegram", (payload) =>
+      this.deleteStory(payload),
+    );
     this.unregisterPhoneResolver = registerTelegramPhoneResolver((tenantId, phoneDigits, options) =>
       this.resolveUserByPhone(tenantId, phoneDigits, options),
     );
@@ -252,6 +261,11 @@ export class TelegramTransportService {
     if (this.unregisterStory !== null) {
       this.unregisterStory();
       this.unregisterStory = null;
+    }
+
+    if (this.unregisterStoryDeleter !== null) {
+      this.unregisterStoryDeleter();
+      this.unregisterStoryDeleter = null;
     }
 
     if (this.unregisterPhoneResolver !== null) {
@@ -1617,7 +1631,6 @@ export class TelegramTransportService {
     }
 
     if (!connection) {
-      // Ищем любое активное соединение этого арендатора
       for (const conn of this.connections.values()) {
         if (conn.tenantId === payload.tenantId) {
           connection = conn;
@@ -1634,10 +1647,39 @@ export class TelegramTransportService {
     }
 
     try {
+      // Pre-check квоты и возможности публикации сторис для текущего аккаунта
+      try {
+        const canSend = await connection.client.invoke(
+          new Api.stories.CanSendStory({ peer: new Api.InputPeerSelf() }),
+        );
+        if (!canSend) {
+          return {
+            ok: false,
+            reason: "Telegram ограничил публикацию сторис для этого аккаунта (лимит квоты или требуется Premium)",
+          };
+        }
+      } catch (checkErr) {
+        this.log.warn(
+          { checkErr, accountId: connection.accountId },
+          "stories.canSendStory check failed, proceeding with sendStory",
+        );
+      }
+
+      const effectiveMediaUrl = payload.burnedMediaUrl || payload.mediaUrl;
       let toUpload: CustomFile;
 
-      if (payload.mediaUrl.startsWith("http://") || payload.mediaUrl.startsWith("https://")) {
-        const res = await fetch(payload.mediaUrl, { signal: AbortSignal.timeout(30_000) });
+      if (effectiveMediaUrl.startsWith("/uploads/") || effectiveMediaUrl.startsWith("uploads/")) {
+        const resolved = await resolveOutboundMedia(
+          effectiveMediaUrl,
+          payload.tenantId,
+          payload.mediaType,
+        );
+        if (!resolved) {
+          return { ok: false, reason: `Не удалось прочитать медиафайл ${effectiveMediaUrl}` };
+        }
+        toUpload = new CustomFile(resolved.filename, resolved.buffer.length, "", resolved.buffer);
+      } else if (effectiveMediaUrl.startsWith("http://") || effectiveMediaUrl.startsWith("https://")) {
+        const res = await fetch(effectiveMediaUrl, { signal: AbortSignal.timeout(30_000) });
         if (!res.ok) {
           return { ok: false, reason: `Не удалось скачать медиафайл по URL: HTTP ${res.status}` };
         }
@@ -1646,16 +1688,16 @@ export class TelegramTransportService {
         }
         const arrayBuf = await res.arrayBuffer();
         const buf = Buffer.from(arrayBuf);
-        const urlPath = new URL(payload.mediaUrl).pathname;
+        const urlPath = new URL(effectiveMediaUrl).pathname;
         const filename = path.basename(urlPath) || (payload.mediaType === "video" ? "story.mp4" : "story.jpg");
         toUpload = new CustomFile(filename, buf.length, "", buf);
       } else {
-        if (!fs.existsSync(payload.mediaUrl)) {
-          return { ok: false, reason: `Локальный файл ${payload.mediaUrl} не найден` };
+        if (!fs.existsSync(effectiveMediaUrl)) {
+          return { ok: false, reason: `Локальный файл ${effectiveMediaUrl} не найден` };
         }
-        const stat = await fs.promises.stat(payload.mediaUrl);
-        const filename = path.basename(payload.mediaUrl);
-        toUpload = new CustomFile(filename, stat.size, payload.mediaUrl);
+        const stat = await fs.promises.stat(effectiveMediaUrl);
+        const filename = path.basename(effectiveMediaUrl);
+        toUpload = new CustomFile(filename, stat.size, effectiveMediaUrl);
       }
 
       const inputFile = await connection.client.uploadFile({
@@ -1683,31 +1725,140 @@ export class TelegramTransportService {
         });
       }
 
-      let mediaAreas: Api.TypeMediaArea[] | undefined;
-      if (payload.linkUrl) {
-        mediaAreas = [
+      const styling = payload.styling;
+      const toCoords = (coords?: { x: number; y: number; w: number; h: number; rotation?: number }, defaultY = 75) =>
+        new Api.MediaAreaCoordinates({
+          x: coords?.x ?? 50,
+          y: coords?.y ?? defaultY,
+          w: coords?.w ?? 80,
+          h: coords?.h ?? 10,
+          rotation: coords?.rotation ?? 0,
+        });
+
+      const buildArea = (area: StoryMediaArea): Api.TypeMediaArea | null => {
+        if (area.type === "url") {
+          return new Api.MediaAreaUrl({
+            coordinates: toCoords(area.coordinates, 75),
+            url: area.url,
+          });
+        }
+        if (area.type === "suggested_reaction") {
+          return new Api.MediaAreaSuggestedReaction({
+            coordinates: toCoords(area.coordinates, 62),
+            reaction: new Api.ReactionEmoji({ emoticon: area.emoji }),
+            dark: area.dark,
+            flipped: area.flipped,
+          });
+        }
+        if (area.type === "geo_point") {
+          return new Api.MediaAreaGeoPoint({
+            coordinates: toCoords(area.coordinates, 25),
+            geo: new Api.GeoPoint({ lat: area.lat, long: area.long, accessHash: bigInt(0) }),
+          });
+        }
+        if (area.type === "venue") {
+          return new Api.MediaAreaVenue({
+            coordinates: toCoords(area.coordinates, 25),
+            geo: new Api.GeoPoint({ lat: area.lat, long: area.long, accessHash: bigInt(0) }),
+            title: area.title,
+            address: area.address,
+            provider: "custom",
+            venueId: `${area.lat},${area.long}`,
+            venueType: "place",
+          });
+        }
+        if (area.type === "weather") {
+          return new Api.MediaAreaWeather({
+            coordinates: toCoords(area.coordinates, 15),
+            emoji: area.emoji,
+            temperatureC: area.temperatureC,
+            color: area.color ?? 0x4a38f5,
+          });
+        }
+        if (area.type === "channel_post" && area.channelPeer && area.msgId > 0) {
+          return new Api.MediaAreaChannelPost({
+            coordinates: toCoords(area.coordinates, 50),
+            channelId: bigInt(area.channelPeer.replace(/\D/g, "") || "0"),
+            msgId: area.msgId,
+          });
+        }
+        return null;
+      };
+
+      const mediaAreas: Api.TypeMediaArea[] = [];
+      if (Array.isArray(styling?.mediaAreas)) {
+        let urlCount = 0;
+        for (const area of styling.mediaAreas) {
+          if (area.type === "url") {
+            if (urlCount >= 3) continue;
+            urlCount += 1;
+          }
+          const built = buildArea(area);
+          if (built) mediaAreas.push(built);
+        }
+      }
+      if (payload.linkUrl && !styling?.mediaAreas?.some((a) => a.type === "url" && a.url === payload.linkUrl)) {
+        mediaAreas.push(
           new Api.MediaAreaUrl({
-            coordinates: new Api.MediaAreaCoordinates({
-              x: 50,
-              y: 75,
-              w: 80,
-              h: 10,
-              rotation: 0,
-            }),
+            coordinates: toCoords(undefined, 75),
             url: payload.linkUrl,
           }),
-        ];
+        );
       }
+
+      const entities: Api.TypeMessageEntity[] = [];
+      if (Array.isArray(styling?.captionEntities)) {
+        for (const ent of styling.captionEntities) {
+          if (ent.type === "bold") {
+            entities.push(new Api.MessageEntityBold({ offset: ent.offset, length: ent.length }));
+          } else if (ent.type === "italic") {
+            entities.push(new Api.MessageEntityItalic({ offset: ent.offset, length: ent.length }));
+          } else if (ent.type === "code") {
+            entities.push(new Api.MessageEntityCode({ offset: ent.offset, length: ent.length }));
+          } else if (ent.type === "mention") {
+            entities.push(new Api.MessageEntityMention({ offset: ent.offset, length: ent.length }));
+          } else if (ent.type === "hashtag") {
+            entities.push(new Api.MessageEntityHashtag({ offset: ent.offset, length: ent.length }));
+          } else if (ent.type === "url" && ent.url) {
+            entities.push(
+              new Api.MessageEntityTextUrl({
+                offset: ent.offset,
+                length: ent.length,
+                url: ent.url,
+              }),
+            );
+          }
+        }
+      }
+
+      const privacyRules: Api.TypeInputPrivacyRule[] = (() => {
+        switch (styling?.privacy) {
+          case "contacts":
+            return [new Api.InputPrivacyValueAllowContacts()];
+          case "close_friends":
+            return [new Api.InputPrivacyValueAllowCloseFriends()];
+          default:
+            return [new Api.InputPrivacyValueAllowAll()];
+        }
+      })();
+
+      const allowedPeriods = new Set([21600, 43200, 86400, 172800]);
+      const period =
+        styling?.ttlSeconds && allowedPeriods.has(styling.ttlSeconds)
+          ? styling.ttlSeconds
+          : 86400;
 
       const updates = await connection.client.invoke(
         new Api.stories.SendStory({
           peer: new Api.InputPeerSelf(),
           media,
           caption: payload.caption || undefined,
-          mediaAreas,
-          privacyRules: [new Api.InputPrivacyValueAllowAll()],
-          pinned: false,
-          period: 86400,
+          entities: entities.length > 0 ? entities : undefined,
+          mediaAreas: mediaAreas.length > 0 ? mediaAreas : undefined,
+          privacyRules,
+          pinned: Boolean(styling?.pinned),
+          noforwards: Boolean(styling?.noforwards),
+          period,
         }),
       );
 
@@ -1722,11 +1873,11 @@ export class TelegramTransportService {
       }
 
       this.log.info(
-        { tenantId: payload.tenantId, channelAccountId: connection.accountId, storyId },
+        { tenantId: payload.tenantId, channelAccountId: connection.accountId, storyId, period },
         "Story successfully published to Telegram",
       );
 
-      return { ok: true, externalId: storyId };
+      return { ok: true, externalId: storyId, externalMeta: { peer: "self" } };
     } catch (error) {
       this.log.error(
         { error, tenantId: payload.tenantId, channelAccountId: payload.channelAccountId },
@@ -1734,6 +1885,49 @@ export class TelegramTransportService {
       );
       const reason = error instanceof Error ? error.message : "Неизвестная ошибка Telegram MTProto";
       return { ok: false, reason: `Telegram отклонил публикацию сторис: ${reason}` };
+    }
+  }
+
+  /**
+   * Удаление опубликованной сторис Telegram MTProto до истечения TTL.
+   */
+  async deleteStory(payload: StoryDeletePayload): Promise<StoryDeleteResult> {
+    let connection: ActiveConnection | undefined;
+    if (payload.channelAccountId) {
+      connection = this.connections.get(payload.channelAccountId);
+    }
+    if (!connection) {
+      for (const conn of this.connections.values()) {
+        if (conn.tenantId === payload.tenantId) {
+          connection = conn;
+          break;
+        }
+      }
+    }
+    if (!connection) {
+      return { ok: false, reason: "Нет активного подключения Telegram MTProto для удаления сторис" };
+    }
+
+    const numericId = Number(payload.externalStoryId);
+    if (!Number.isInteger(numericId) || numericId <= 0) {
+      return { ok: false, reason: `Некорректный ID сторис Telegram: ${payload.externalStoryId}` };
+    }
+
+    try {
+      await connection.client.invoke(
+        new Api.stories.DeleteStories({
+          peer: new Api.InputPeerSelf(),
+          id: [numericId],
+        }),
+      );
+      this.log.info(
+        { tenantId: payload.tenantId, channelAccountId: connection.accountId, storyId: numericId },
+        "Story deleted from Telegram",
+      );
+      return { ok: true };
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : "Неизвестная ошибка Telegram MTProto";
+      return { ok: false, reason: `Telegram не удалил сторис: ${reason}` };
     }
   }
 

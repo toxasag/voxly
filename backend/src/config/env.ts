@@ -197,6 +197,22 @@ const baseSchema = z.object({
     .transform((val) => val.toLowerCase() === "true" || val === "1"),
   ROBOKASSA_HASH_ALGO: z.enum(["MD5", "SHA256"]).default("SHA256"),
   ROBOKASSA_TAX: z.enum(["none", "vat0", "vat10", "vat20", "vat22", "vat5", "vat7"]).default("none"),
+
+  /**
+   * Meta / Instagram Graph API OAuth для публикации и удаления сторис.
+   * Опционально: без ключей доступен ручной ввод токена и остальные каналы.
+   */
+  META_APP_ID: optionalNonEmpty(z.string()),
+  META_APP_SECRET: optionalNonEmpty(z.string()),
+  META_OAUTH_REDIRECT_URI: optionalNonEmpty(z.string().url()),
+
+  /**
+   * VK API OAuth для публикации и удаления сторис (профиль и сообщества).
+   * Опционально: без ключей доступен ручной ввод токена.
+   */
+  VK_APP_ID: optionalNonEmpty(z.string()),
+  VK_APP_SECRET: optionalNonEmpty(z.string()),
+  VK_OAUTH_REDIRECT_URI: optionalNonEmpty(z.string().url()),
 });
 
 /**

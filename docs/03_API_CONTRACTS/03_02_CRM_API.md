@@ -722,3 +722,28 @@ upsert по `(tenant_id, user_id, table_id)`.
 | `PATCH` | `/:id/toggle` | Быстрое переключение `{ isActive: boolean }`. |
 | `DELETE` | `/:id` | Мягкое удаление (`deleted_at = now()`, `is_active = false`). |
 
+---
+
+## Модуль «Маркетинг → Истории (Stories)» (`/api/v1/stories`)
+
+Права: чтение — `stories:read`, редактирование/удаление/пакеты — `stories:write`, публикация — `stories:publish`, OAuth-подключение — `tenant:admin`.
+
+| Метод | Путь | Назначение |
+|---|---|---|
+| `GET` | `/capabilities` | Список подключённых аккаунтов с матрицей возможностей (`telegram`, `telegram_bot`, `whatsapp`, `instagram`, `vk`, `max`), суточным использованием и флагами `oauthConfigured`. |
+| `GET` | `/calendar` | Выборка сторис за диапазон (`?from=`, `?to=`, `?channel=`, `?channelAccountId=`, `?status=`, до 500 записей). |
+| `GET` | `/` | Журнал сторис с пагинацией и фильтрами. |
+| `GET` | `/:id` | Одна сторис. |
+| `POST` | `/` | Создание сторис: черновик (`saveAsDraft`), отложенная публикация (`scheduledAt` → BullMQ `stories`), либо немедленная публикация через адаптер площадки (при отсутствии адаптера, напр. MAX, честный `failed`). Поддерживаются `styling`, `burnedMediaUrl`, `ttlSeconds`, `autoDeleteAfterMinutes`, `deleteAt`, `overrideAntiSpam`. |
+| `PATCH` | `/:id` | Редактирование черновика / запланированной сторис. |
+| `POST` | `/:id/publish` | Немедленная публикация через зарегистрированный адаптер площадки с планированием `delete-story` при заданном `deleteAt` / `autoDeleteAfterMinutes`. |
+| `POST` | `/:id/delete-remote` | Досрочное удаление опубликованной сторис на площадке (`StoryDeleter`). |
+| `DELETE` | `/:id` | Удаление записи (при наличии `externalStoryId` пытается снять на площадке). |
+| `GET` | `/batches` | Список пакетных расписаний (`story_schedule_batches`). |
+| `POST` | `/batch/preview` | Предпросмотр сетки 1–10 сторис/день (до 90 дней, `all_accounts`/`round_robin`/`sequential`, джиттер ±2 мин) с предупреждениями антиспама. |
+| `POST` | `/batch` | Создание пакетного расписания и отложенных слотов в `story_posts` с идемпотентностью (`idempotency_key`). |
+| `DELETE` | `/batches/:id` | Отмена пакета и всех его `scheduled`-сторис. |
+| `GET` | `/oauth/instagram/start`, `/oauth/vk/start` | Генерация URL OAuth с HMAC-подписанным `state`. |
+| `GET` | `/oauth/instagram/callback`, `/oauth/vk/callback` | Публичные callback (без JWT; проверка HMAC `state` через `timingSafeEqual`), обмен кода и сохранение токенов с AES-256-GCM. |
+| `POST` | `/oauth/instagram/manual`, `/oauth/vk/manual` | Ручное подключение по `accessToken` (`tenant:admin`). |
+

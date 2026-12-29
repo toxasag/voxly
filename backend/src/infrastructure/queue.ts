@@ -21,6 +21,7 @@ export type QueueName =
   | "timeline-sync"
   | "broadcasts"
   | "auto-messages"
+  | "stories"
   | "task-reminders"
   | "notifications"
   | "invoice_reminders"

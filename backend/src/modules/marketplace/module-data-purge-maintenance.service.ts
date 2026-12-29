@@ -20,6 +20,7 @@ const DELETE_ORDER: Record<string, readonly string[]> = {
   max: ["channel_accounts"],
   avito: ["channel_accounts"],
   instagram: ["channel_accounts"],
+  vk: ["channel_accounts"],
 };
 
 function channelCondition(slug: string, table: string): { sql: string; params: string[] } {

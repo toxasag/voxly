@@ -1138,6 +1138,10 @@ VALUES
    'Direct-переписка Instagram. Несколько аккаунтов в одном портале.',
    500, 'per_unit', 0, 500, 0, 'аккаунт', true, 'integration', 'Instagram', 14,
    ARRAY['Мульти-аккаунт', 'Direct и комментарии', 'Автоответы', 'Лид в сделку'], 90),
+  ('vk', 'ВКонтакте (VK)',
+   'Публикация историй ВКонтакте (профиль и сообщества) через VK OAuth.',
+   500, 'per_unit', 0, 500, 0, 'аккаунт', true, 'integration', 'Share2', 14,
+   ARRAY['Мульти-аккаунт', 'Сторис профиля и групп', 'Ссылки и стикеры', 'Автоудаление'], 92),
   ('webchat', 'Онлайн-чат на сайт',
    'Виджет чата для сайтов с AI-ассистентом. 1 сайт включен бесплатно в базовый тариф, дополнительные сайты — по тарифу.',
    500, 'per_unit', 0, 500, 1, 'сайт', true, 'integration', 'MessageSquareText', 0,
@@ -1249,7 +1253,7 @@ CREATE INDEX IF NOT EXISTS idx_analytics_integrations_tenant_site_url ON analyti
 CREATE TABLE IF NOT EXISTS channel_accounts (
   id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
   tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-  channel TEXT NOT NULL CHECK (channel IN ('telegram', 'whatsapp', 'max', 'avito', 'instagram', 'webchat', 'telegram_bot', 'max_bot')),
+  channel TEXT NOT NULL CHECK (channel IN ('telegram', 'whatsapp', 'max', 'avito', 'instagram', 'vk', 'webchat', 'telegram_bot', 'max_bot')),
   label TEXT NOT NULL,
   -- Идентификатор на стороне канала: @username, номер телефона, id профиля.
   external_id TEXT NOT NULL,
@@ -1435,15 +1439,56 @@ CREATE TABLE IF NOT EXISTS story_posts (
   link_text TEXT,
   views_count INT NOT NULL DEFAULT 0,
   reactions_count INT NOT NULL DEFAULT 0,
-  status TEXT NOT NULL DEFAULT 'published' CHECK (status IN ('draft', 'scheduled', 'published', 'failed')),
+  status TEXT NOT NULL DEFAULT 'published' CHECK (status IN ('draft', 'scheduled', 'publishing', 'published', 'deleting', 'deleted', 'failed', 'cancelled')),
   scheduled_at TIMESTAMPTZ,
   posted_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  batch_id UUID,
+  slot_index INT,
+  timezone TEXT NOT NULL DEFAULT 'Europe/Moscow',
+  external_story_id TEXT,
+  external_meta JSONB NOT NULL DEFAULT '{}'::jsonb,
+  styling JSONB NOT NULL DEFAULT '{}'::jsonb,
+  ttl_seconds INT NOT NULL DEFAULT 86400,
+  auto_delete_after_minutes INT,
+  delete_at TIMESTAMPTZ,
+  deleted_at TIMESTAMPTZ,
+  burned_media_url TEXT,
+  error_message TEXT,
+  idempotency_key TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+CREATE TABLE IF NOT EXISTS story_schedule_batches (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  start_date DATE NOT NULL,
+  end_date DATE NOT NULL,
+  posts_per_day INT NOT NULL CHECK (posts_per_day BETWEEN 1 AND 10),
+  slot_times TEXT[] NOT NULL DEFAULT '{}',
+  channel_account_ids UUID[] NOT NULL DEFAULT '{}',
+  rotation_mode TEXT NOT NULL DEFAULT 'all_accounts'
+    CHECK (rotation_mode IN ('all_accounts', 'round_robin', 'sequential')),
+  ttl_seconds INT NOT NULL DEFAULT 86400,
+  auto_delete_after_minutes INT,
+  daily_limit_override INT,
+  min_interval_minutes INT,
+  jitter_minutes INT NOT NULL DEFAULT 2,
+  timezone TEXT NOT NULL DEFAULT 'Europe/Moscow',
+  status TEXT NOT NULL DEFAULT 'active'
+    CHECK (status IN ('active', 'paused', 'completed', 'cancelled')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_story_schedule_batches_tenant ON story_schedule_batches(tenant_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_story_posts_tenant_posted ON story_posts(tenant_id, posted_at DESC);
 CREATE INDEX IF NOT EXISTS idx_story_posts_tenant_status ON story_posts(tenant_id, status);
+CREATE INDEX IF NOT EXISTS idx_story_posts_scheduled_due ON story_posts(tenant_id, scheduled_at) WHERE status = 'scheduled';
+CREATE INDEX IF NOT EXISTS idx_story_posts_delete_due ON story_posts(tenant_id, delete_at) WHERE status = 'published' AND delete_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_story_posts_batch ON story_posts(tenant_id, batch_id) WHERE batch_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_story_posts_idem ON story_posts(tenant_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS mailing_stage_rules (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -1748,7 +1793,7 @@ BEGIN
     'ai_agents', 'ai_usage_log', 'ai_balance_topups',
     'knowledge_base_documents', 'knowledge_base_chunks', 'ai_agent_channel_bindings',
     'subscriptions', 'billing_payments',
-    'story_posts', 'mailing_stage_rules', 'auto_message_deliveries', 'ai_sales_examples'
+    'story_posts', 'story_schedule_batches', 'mailing_stage_rules', 'auto_message_deliveries', 'ai_sales_examples'
   ]
   LOOP
     EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', target_table);
